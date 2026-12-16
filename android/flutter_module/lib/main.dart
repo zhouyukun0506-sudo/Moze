@@ -38,6 +38,7 @@ import 'workspace_desktop_shell.dart';
 import 'app_message_card.dart';
 import 'webhook_tasks_page.dart';
 import 'moze_assets.dart';
+import 'widgets/moze_startup.dart';
 import 'moze_boards_page.dart';
 import 'moze_layout.dart';
 import 'vps_sites_page.dart';
@@ -196,7 +197,6 @@ Widget _boardInteractivePreview(BoardData data) => FlutterIuiCard(
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final assetsReady = MozeAssets.initialize(rootBundle);
   _installFrameTimingProbe();
   _native.setMethodCallHandler((call) async {
     if (call.method == 'openVirtualScreen') {
@@ -212,11 +212,15 @@ Future<void> main() async {
     if (kDebugMode && details.stack != null)
       debugPrintStack(stackTrace: details.stack);
   };
-  final page = Platform.isAndroid
-      ? await _native.invokeMethod<String>('getFlutterWindow')
-      : null;
-  await assetsReady;
-  runApp(OpenMausBotApp(window: page == null ? null : jsonDecode(page) as Map<String, Object?>));
+  runApp(MozeStartup(load: () async {
+    final (_, page) = await (
+      MozeAssets.initialize(rootBundle),
+      Platform.isAndroid
+          ? _native.invokeMethod<String>('getFlutterWindow')
+          : Future<String?>.value(),
+    ).wait.timeout(const Duration(seconds: 8));
+    return OpenMausBotApp(window: page == null ? null : jsonDecode(page) as Map<String, Object?>);
+  }));
 }
 
 // Android acknowledges the persisted bool (including false); macOS returns
@@ -271,9 +275,10 @@ class _OpenMausBotAppState extends State<OpenMausBotApp>
     await _preferenceWrite;
     if (!mounted || revision != _preferenceRevision) return;
     try {
-      final value =
-          await _native.invokeMapMethod<String, Object?>('getAppearance');
-      final language = await _native.invokeMethod<String>('getLanguage');
+      final (value, language) = await (
+        _native.invokeMapMethod<String, Object?>('getAppearance'),
+        _native.invokeMethod<String>('getLanguage'),
+      ).wait;
       if (mounted && revision == _preferenceRevision && value != null) {
         setState(() {
           _mode = '${value['mode'] ?? 'dark'}';
@@ -954,6 +959,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   Timer? _coldRetryTimer;
   int _warmupAttempts = 0;
   int _coldRetries = 0;
+  // Retry early refusals promptly, keeping the same total 7.5 s retry budget.
+  static const _retryMs = [300, 700, 1500, 2000, 3000];
 
   List<Map<String, Object?>> get _bots => _maps(_snapshot['bots']);
   List<Map<String, Object?>> get _threads => _maps(_snapshot['threads']);
@@ -1163,6 +1170,31 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         await _openRoute(page);
       } else if (launch['newBot'] == true) {
         await _createBot();
+      } else if (launch['showWelcome'] == true) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+            _manualWorkspaceRevision != 0) {
+          return;
+        }
+        final action = await showDialog<WelcomeAction>(
+          context: context,
+          barrierDismissible: false,
+          builder: (_) => const MozeWelcome(),
+        );
+        if (!mounted) return;
+        try {
+          await _native.invokeMethod<bool>('completeWelcome');
+        } on PlatformException {
+          // Local preference failure must not block the chosen destination.
+        }
+        if (!mounted) return;
+        if (action == WelcomeAction.models) {
+          await _openAiSettings();
+        } else if (action == WelcomeAction.devices) {
+          await _openRoute('devices-add');
+        } else {
+          await _restorePreferredCore();
+        }
       } else {
         await _restorePreferredCore();
       }
@@ -1214,14 +1246,14 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         });
         return;
       }
-      if (!isMacMode && bots.isEmpty && (!running || error != null) && _coldRetries < 5) {
+      if (!isMacMode && bots.isEmpty && (!running || error != null) && _coldRetries < _retryMs.length) {
         _coldRetries++;
         setState(() {
           _snapshot = value ?? _snapshot;
           _loading = true;
           _error = null;
         });
-        _coldRetryTimer = Timer(const Duration(milliseconds: 1500), () {
+        _coldRetryTimer = Timer(Duration(milliseconds: _retryMs[_coldRetries - 1]), () {
           if (mounted) unawaited(_refresh());
         });
         return;
@@ -1263,13 +1295,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         });
         return;
       }
-      if (_bots.isEmpty && _coldRetries < 5) {
+      if (_bots.isEmpty && _coldRetries < _retryMs.length) {
         _coldRetries++;
         setState(() {
           _loading = true;
           _error = null;
         });
-        _coldRetryTimer = Timer(const Duration(milliseconds: 1500), () {
+        _coldRetryTimer = Timer(Duration(milliseconds: _retryMs[_coldRetries - 1]), () {
           if (mounted) unawaited(_refresh());
         });
         return;

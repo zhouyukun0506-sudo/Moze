@@ -1629,6 +1629,11 @@ open class FlutterHomeActivity : FlutterActivity() {
                 applyLanguage(language)
                 result.success(null)
             }
+            "completeWelcome" -> {
+                getSharedPreferences("moze_startup", MODE_PRIVATE).edit()
+                    .putBoolean("welcomePending", false).apply()
+                result.success(true)
+            }
             "getLaunchTarget" -> result.success(launchTarget())
             "getHomeSnapshot" -> lifecycleScope.launch {
                 try {
@@ -3535,7 +3540,14 @@ open class FlutterHomeActivity : FlutterActivity() {
 
     private fun launchTarget(): Map<String, Any?> {
         val chat = ShellIntentRouter.chatTargetOf(intent)
+        val startup = getSharedPreferences("moze_startup", MODE_PRIVATE)
+        if (!startup.contains("welcomePending")) {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getPackageInfo(packageName, 0)
+            startup.edit().putBoolean("welcomePending", info.firstInstallTime == info.lastUpdateTime).apply()
+        }
         return mapOf(
+            "showWelcome" to startup.getBoolean("welcomePending", false),
             "surface" to intent?.getStringExtra(EXTRA_OPEN_SURFACE),
             "page" to intent?.getStringExtra(EXTRA_OPEN_PAGE),
             "settingsPage" to intent?.getStringExtra(EXTRA_OPEN_SETTINGS_PAGE),

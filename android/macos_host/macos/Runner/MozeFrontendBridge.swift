@@ -461,6 +461,13 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   func install(on controller: FlutterViewController, detached: Bool = false,
                scope: MozeDetachedScope? = nil) {
     if !detached {
+      let prefs = UserDefaults.standard
+      if prefs.object(forKey: "moze.welcome.pending") == nil,
+         ProcessInfo.processInfo.environment["MOZE_QA_ISOLATED"] != "1",
+         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+        let existing = FileManager.default.fileExists(atPath: support.appendingPathComponent("MozeMac").path)
+        prefs.set(!existing, forKey: "moze.welcome.pending")
+      }
       controller.registrar(forPlugin: "MozeAppFramePlugin")
         .register(MozeAppFrameFactory(), withId: "moze/app-frame")
     }
@@ -474,6 +481,19 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         }
         // Local display preferences must also work before the server is ready.
         // Keep these after the detached-window allowlist and on AppKit's thread.
+        if call.method == "getLanguage" {
+          result(UserDefaults.standard.string(forKey: "moze.language") ?? "system")
+          return
+        }
+        if call.method == "getLaunchTarget" && !detached {
+          result(["showWelcome": UserDefaults.standard.bool(forKey: "moze.welcome.pending")])
+          return
+        }
+        if call.method == "completeWelcome" && !detached {
+          UserDefaults.standard.set(false, forKey: "moze.welcome.pending")
+          result(true)
+          return
+        }
         if call.method == "getAppearance" {
           let mode = UserDefaults.standard.string(forKey: "moze.appearance") ?? "dark"
           var response: [String: Any] = ["mode": mode, "dark": mode != "light", "amoled": mode == "amoled"]
@@ -1661,8 +1681,6 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "setLanguage":
       UserDefaults.standard.set(args["language"] ?? "system", forKey: "moze.language"); return true
     case "setShowToolCalls": return try request("PUT", "/api/config", body: ["features": ["showToolCalls": args["enabled"] ?? false]])
-    case "getLanguage": return UserDefaults.standard.string(forKey: "moze.language") ?? "system"
-    case "getLaunchTarget": return NSNull()
     case "getActiveWorkspace", "setActiveWorkspace":
       return [
         "id": NSNull(),
