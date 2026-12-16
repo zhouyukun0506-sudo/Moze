@@ -46,3 +46,14 @@
 *.aab
 *.dmg
 *.log
+**/.kotlin/
+**/ephemeral/
+**/__pycache__/
+*.pyc
+*.sqlite*
+*.db
+.idea/
+.vscode/
+*.iml
+*.gguf
+*.safetensors

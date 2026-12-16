@@ -14,7 +14,7 @@ def git(*args):
 def forbidden(name):
     path = PurePosixPath(name.lower())
     excluded = {
-        "private", ".git", ".gradle", ".android", ".ios", ".dart_tool", "node_modules",
+        "private", ".git", ".gradle", ".android", ".ios", ".dart_tool", "node_modules", "ephemeral", ".kotlin", "__pycache__",
         "enterprise", "dist", "dist-server", "dist-companion", "build", "pods",
         "staged", "outputs", "rescue503", "flutter-sdk", "sources", "jnilibs",
     }
