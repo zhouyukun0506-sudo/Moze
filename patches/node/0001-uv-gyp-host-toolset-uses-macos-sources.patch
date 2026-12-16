@@ -1,0 +1,31 @@
+--- a/deps/uv/uv.gyp
++++ b/deps/uv/uv.gyp
+@@ -287,7 +287,7 @@
+             'libraries': [ '-ldl', '-lrt' ],
+           },
+         }],
+-        [ 'OS=="android"', {
++        [ 'OS=="android" and _toolset!="host"', {
+           'defines': [
+             '_GNU_SOURCE',
+           ],
+@@ -298,6 +298,19 @@
+             'libraries': [ '-ldl' ],
+           },
+         }],
++        # OpenMausBot: Node.js is cross-compiled for Android from a macOS
++        # host.  GYP's OS variable is global, so libuv#host (needed by the
++        # node_js2c host tool) must explicitly pick the macOS sources.
++        [ 'OS=="android" and _toolset=="host"', {
++          'defines': [
++            '_DARWIN_USE_64_BIT_INODE=1',
++            '_DARWIN_UNLIMITED_SELECT=1',
++          ],
++          'sources': [
++            '<@(uv_sources_apple)',
++            '<@(uv_sources_bsd_common)',
++          ],
++        }],
+         [ 'OS=="solaris"', {
+           'sources': [
+             '<@(uv_sources_solaris)',

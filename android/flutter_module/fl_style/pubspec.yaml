@@ -1,0 +1,10 @@
+name: fl_clash
+publish_to: none
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.12.0
+  material_color_utilities: ^0.13.0
+  path_parsing: ^1.1.0

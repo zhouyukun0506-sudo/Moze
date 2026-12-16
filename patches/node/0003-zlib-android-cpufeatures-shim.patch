@@ -1,0 +1,70 @@
+--- a/deps/zlib/zlib.gyp
++++ b/deps/zlib/zlib.gyp
+@@ -201,6 +201,15 @@
+                 'USE_FILE32API'
+               ],
+             }],
++            ['OS=="android" and arm_fpu=="neon"', {
++              # GYP's Android flavour adds the NDK's `sources/android/
++              # cpufeatures` include directory but never compiles the
++              # implementation of android_getCpuFeatures(), which zlib's
++              # cpu_features.c calls. Compile a tiny HWCAP-based shim.
++              'sources': [
++                '<(ZLIB_ROOT)/omb-android-cpufeatures.c',
++              ],
++            }],
+             # Incorporate optimizations where possible.
+             ['(target_arch in "ia32 x64" and OS!="ios") or arm_fpu=="neon"', {
+               'dependencies': [ 'zlib_data_chunk_simd' ],
+--- a/deps/zlib/omb-android-cpufeatures.c
++++ b/deps/zlib/omb-android-cpufeatures.c
+@@ -0,0 +1,49 @@
++/*
++ * omb-android-cpufeatures.c — minimal `android_getCpuFeatures()` for the
++ * Node.js Android cross build.
++ *
++ * deps/zlib/cpu_features.c (compiled with ARMV8_OS_ANDROID because GYP's
++ * Android flavour sets it) calls android_getCpuFeatures() to probe CRC32 /
++ * PMULL.  The NDK ships `sources/android/cpufeatures/cpu-features.c` for that,
++ * but GYP only adds its *include* directory, never compiles it, and the
++ * sysroot's libandroid.so stub does not export the symbol either.
++ *
++ * Reading the kernel HWCAP is exactly what the NDK helper does under the
++ * hood for arm64, without pulling in the legacy (1.2 kLOC) /proc parser.
++ * Only zlib's cpu_features.c consumes this symbol.
++ */
++
++#include <stdint.h>
++
++#if defined(__aarch64__)
++
++#include <sys/auxv.h>
++#include <cpu-features.h>
++
++/* asm/hwcap.h is not part of the NDK sysroot; values are from the ARM ELF
++ * ABI (HWCAP_PMULL = 1 << 4, HWCAP_CRC32 = 1 << 7). */
++#ifndef OMB_HWCAP_PMULL
++#define OMB_HWCAP_PMULL (1UL << 4)
++#endif
++#ifndef OMB_HWCAP_CRC32
++#define OMB_HWCAP_CRC32 (1UL << 7)
++#endif
++
++uint64_t android_getCpuFeatures(void) {
++  uint64_t features = 0;
++  unsigned long hwcap = getauxval(AT_HWCAP);
++
++  if (hwcap & OMB_HWCAP_CRC32) {
++    features |= ANDROID_CPU_ARM64_FEATURE_CRC32;
++  }
++  if (hwcap & OMB_HWCAP_PMULL) {
++    features |= ANDROID_CPU_ARM64_FEATURE_PMULL;
++  }
++  return features;
++}
++
++#else /* !__aarch64__ */
++
++uint64_t android_getCpuFeatures(void) { return 0; }
++
++#endif

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_camera"
+        android:shortcutId="snap_and_ask"
+        android:shortcutLongLabel="@string/shortcut_snap_long"
+        android:shortcutShortLabel="@string/shortcut_snap_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.openmausbot.android.MainActivity"
+            android:targetPackage="@string/moze_application_id">
+            <extra
+                android:name="omb_action"
+                android:value="snap_and_ask" />
+        </intent>
+    </shortcut>
+</shortcuts>

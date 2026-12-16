@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Page/sheet enter. One motion spec for the whole app: 180ms fade + 8dp
+     rise, cubic-bezier(0.2, 0, 0, 1). Mirrors SettingsTheme.Motion.pageMs /
+     pageOffsetDp and the web shell motion var. -->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@interpolator/omb_standard">
+    <alpha
+        android:duration="180"
+        android:fromAlpha="0.0"
+        android:toAlpha="1.0" />
+    <translate
+        android:duration="180"
+        android:fromYDelta="0.45%"
+        android:toYDelta="0" />
+</set>

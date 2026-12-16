@@ -1,0 +1,8 @@
+{
+  "product": "Moze",
+  "basedOn": "OpenMausBot",
+  "upstream": "https://github.com/milind-soni/OpenMausBot",
+  "upstreamBase": "desktop app (web UI + local server + harnesses)",
+  "lastGoodTag": "",
+  "updatedAt": "2026-12-05"
+}

@@ -1,0 +1,328 @@
+diff --git a/codex-rs/Cargo.toml b/codex-rs/Cargo.toml
+index 7c2c77f..387297f 100644
+--- a/codex-rs/Cargo.toml
++++ b/codex-rs/Cargo.toml
+@@ -29,9 +29,7 @@ members = [
+     "install-context",
+     "codex-backend-openapi-models",
+     "code-mode",
+-    "code-mode-host",
+     "code-mode-protocol",
+-    "code-mode-runtime",
+     "plugin-host",
+     "codex-home",
+     "cloud-config",
+@@ -122,7 +120,6 @@ members = [
+     "user-verification",
+     "tool-call-id",
+     "tools",
+-    "v8-poc",
+     "websocket-auth",
+     "websocket-client",
+     "windows-sandbox-rs/tests/support",
+@@ -218,7 +215,6 @@ codex-collaboration-mode-templates = { path = "collaboration-mode-templates" }
+ codex-cloud-config = { path = "cloud-config" }
+ codex-code-mode = { path = "code-mode" }
+ codex-code-mode-protocol = { path = "code-mode-protocol" }
+-codex-code-mode-runtime = { path = "code-mode-runtime" }
+ codex-plugin-host = { path = "plugin-host" }
+ codex-home = { path = "codex-home" }
+ codex-http-client = { path = "http-client" }
+@@ -492,7 +488,14 @@ regex = "1.12.3"
+ regex-automata = { version = "0.4.13", default-features = false, features = ["std", "syntax", "unicode", "nfa-pikevm"] }
+ regex-lite = "0.1.8"
+ regex-syntax = "0.8.8"
+-reqwest = { version = "0.12", features = ["cookies"] }
++# No default TLS: Android has no native-tls/OpenSSL, and every HTTP client here
++# already selects rustls (with the process-wide aws-lc provider).
++reqwest = { version = "0.12", default-features = false, features = [
++    "charset",
++    "cookies",
++    "http2",
++    "system-proxy",
++] }
+ rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "b11a40d889e022087d7f2b8cd23aa28e19ceaf5b", version = "=3.6.0", default-features = false }
+ runfiles = { git = "https://github.com/dzbarsky/rules_rust", rev = "b56cbaa8465e74127f1ea216f813cd377295ad81" }
+ rustix = { version = "1.1.4", features = ["net"] }
+@@ -590,7 +593,6 @@ unicode-width = "0.2"
+ url = "2"
+ urlencoding = "2.1"
+ uuid = "1"
+-v8 = "=152.2.0"
+ vt100 = "0.16.2"
+ vtparse = "0.6.2"
+ walkdir = "2.5.0"
+@@ -711,7 +713,6 @@ sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c
+ sqlx-sqlite = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
+ tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+ tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+-v8 = { git = "https://github.com/openai-oss-forks/rusty_v8.git", rev = "90a65f887a0c0f048f3784afbcb320b373c8a2e0" }
+ 
+ # Uncomment to debug local changes.
+ # rmcp = { path = "../../rust-sdk/crates/rmcp" }
+diff --git a/codex-rs/arg0/src/lib.rs b/codex-rs/arg0/src/lib.rs
+index 6da9f5a..7ba3f07 100644
+--- a/codex-rs/arg0/src/lib.rs
++++ b/codex-rs/arg0/src/lib.rs
+@@ -109,6 +109,7 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
+     }
+ 
+     let argv1 = args.next().unwrap_or_default();
++    #[cfg(windows)]
+     if argv1 == codex_sandboxing::CODEX_WINDOWS_MXC_ARG1 {
+         codex_sandboxing::run_windows_mxc_main();
+     }
+diff --git a/codex-rs/http-client/Cargo.toml b/codex-rs/http-client/Cargo.toml
+index 3f3ead3..70058ae 100644
+--- a/codex-rs/http-client/Cargo.toml
++++ b/codex-rs/http-client/Cargo.toml
+@@ -11,7 +11,6 @@ futures = { workspace = true }
+ http = { workspace = true }
+ http-body = "1.0.1"
+ httpdate = { workspace = true }
+-native-tls = "0.2"
+ opentelemetry = { workspace = true }
+ ref-cast = "1.0.25"
+ reqwest = { workspace = true, features = ["gzip", "json", "rustls-tls", "rustls-tls-native-roots", "stream", "zstd"] }
+@@ -29,6 +28,10 @@ tracing-opentelemetry = { workspace = true }
+ url = { workspace = true }
+ zstd = { workspace = true }
+ 
++# Android has no OpenSSL native-tls backend; requests there are always rustls.
++[target.'cfg(not(target_os = "android"))'.dependencies]
++native-tls = "0.2"
++
+ [target.'cfg(target_os = "macos")'.dependencies]
+ system-configuration = { workspace = true }
+ 
+diff --git a/codex-rs/http-client/src/route_aware_client_pool.rs b/codex-rs/http-client/src/route_aware_client_pool.rs
+index df8e598..11f3fcf 100644
+--- a/codex-rs/http-client/src/route_aware_client_pool.rs
++++ b/codex-rs/http-client/src/route_aware_client_pool.rs
+@@ -109,6 +109,18 @@ pub enum RouteAwareRequestError {
+     Timeout,
+ }
+ 
++fn is_native_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
++    #[cfg(not(target_os = "android"))]
++    {
++        error.downcast_ref::<native_tls::Error>().is_some()
++    }
++    #[cfg(target_os = "android")]
++    {
++        let _ = error;
++        false
++    }
++}
++
+ impl RouteAwareRequestError {
+     /// Classifies transport, proxy, and certificate failures without exposing request details.
+     pub fn failure_class(&self) -> Option<RouteFailureClass> {
+@@ -120,9 +132,7 @@ impl RouteAwareRequestError {
+         }
+         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(self);
+         while let Some(error) = source {
+-            if error.downcast_ref::<rustls::Error>().is_some()
+-                || error.downcast_ref::<native_tls::Error>().is_some()
+-            {
++            if error.downcast_ref::<rustls::Error>().is_some() || is_native_tls_error(error) {
+                 return Some(RouteFailureClass::TlsError);
+             }
+             if error.to_string() == "tunnel error: proxy authorization required" {
+diff --git a/codex-rs/keyring-store/src/lib.rs b/codex-rs/keyring-store/src/lib.rs
+index 7d0be87..13f4473 100644
+--- a/codex-rs/keyring-store/src/lib.rs
++++ b/codex-rs/keyring-store/src/lib.rs
+@@ -77,10 +77,29 @@ pub trait KeyringStore: Debug + Send + Sync {
+ #[derive(Debug, Clone, Copy)]
+ pub struct DefaultKeyringStore;
+ 
++// Android apps have no desktop keyring (no Secret Service, Keychain, or Credential Manager
++// bridge). keyring's no-feature fallback is an in-process mock whose writes vanish when
++// app-server exits, so report unavailable and let Auto mode keep the file credential store.
++#[cfg(target_os = "android")]
++fn android_keyring_unavailable() -> CredentialStoreError {
++    CredentialStoreError::new(KeyringError::NoStorageAccess(Box::new(std::io::Error::new(
++        std::io::ErrorKind::Unsupported,
++        "no platform keyring is available on Android",
++    ))))
++}
++
++
+ impl KeyringStore for DefaultKeyringStore {
+     fn load(&self, service: &str, account: &str) -> Result<Option<String>, CredentialStoreError> {
+         trace!("keyring.load start");
+-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
++        #[cfg(target_os = "android")]
++        let entry: Result<Entry, CredentialStoreError> = {
++            let _ = (service, account);
++            Err(android_keyring_unavailable())
++        };
++        #[cfg(not(target_os = "android"))]
++        let entry = Entry::new(service, account).map_err(CredentialStoreError::new);
++        let entry = entry?;
+         #[cfg(target_os = "linux")]
+         let password = secret_service_read::get_password(&entry, service, account);
+         #[cfg(not(target_os = "linux"))]
+@@ -103,7 +122,14 @@ impl KeyringStore for DefaultKeyringStore {
+ 
+     fn save(&self, service: &str, account: &str, value: &str) -> Result<(), CredentialStoreError> {
+         trace!("keyring.save start");
+-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
++        #[cfg(target_os = "android")]
++        let entry: Result<Entry, CredentialStoreError> = {
++            let _ = (service, account, value);
++            Err(android_keyring_unavailable())
++        };
++        #[cfg(not(target_os = "android"))]
++        let entry = Entry::new(service, account).map_err(CredentialStoreError::new);
++        let entry = entry?;
+         match entry.set_password(value) {
+             Ok(()) => {
+                 trace!("keyring.save success");
+@@ -118,7 +144,14 @@ impl KeyringStore for DefaultKeyringStore {
+ 
+     fn delete(&self, service: &str, account: &str) -> Result<bool, CredentialStoreError> {
+         trace!("keyring.delete start");
+-        let entry = Entry::new(service, account).map_err(CredentialStoreError::new)?;
++        #[cfg(target_os = "android")]
++        let entry: Result<Entry, CredentialStoreError> = {
++            let _ = (service, account);
++            Err(android_keyring_unavailable())
++        };
++        #[cfg(not(target_os = "android"))]
++        let entry = Entry::new(service, account).map_err(CredentialStoreError::new);
++        let entry = entry?;
+         match entry.delete_credential() {
+             Ok(()) => {
+                 trace!("keyring.delete success");
+diff --git a/codex-rs/network-proxy/src/native_certs.rs b/codex-rs/network-proxy/src/native_certs.rs
+index 6c8d450..00ecaf9 100644
+--- a/codex-rs/network-proxy/src/native_certs.rs
++++ b/codex-rs/network-proxy/src/native_certs.rs
+@@ -138,7 +138,7 @@ fn dedupe_certs(result: &mut CertificateResult) {
+     result.certs.dedup();
+ }
+ 
+-#[cfg(all(unix, not(target_os = "macos")))]
++#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+ fn platform_cert_file() -> Option<std::path::PathBuf> {
+     PLATFORM_CERTIFICATE_FILE_NAMES
+         .iter()
+@@ -147,6 +147,24 @@ fn platform_cert_file() -> Option<std::path::PathBuf> {
+         .map(std::path::Path::to_path_buf)
+ }
+ 
++// Android has no system CA bundle path. Respect the bundle the app exports (BoringSSL and
++// Node both do), then Termux's path for development shells.
++#[cfg(all(unix, not(target_os = "macos"), target_os = "android"))]
++fn platform_cert_file() -> Option<std::path::PathBuf> {
++    ["CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"]
++        .iter()
++        .filter_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
++        .map(std::path::PathBuf::from)
++        .find(|path| path.is_file())
++        .or_else(|| {
++            PLATFORM_CERTIFICATE_FILE_NAMES
++                .iter()
++                .map(std::path::Path::new)
++                .find(|path| path.exists())
++                .map(std::path::Path::to_path_buf)
++        })
++}
++
+ #[cfg(all(unix, not(target_os = "macos")))]
+ fn platform_cert_dirs() -> impl Iterator<Item = std::path::PathBuf> {
+     PLATFORM_CERTIFICATE_DIRS
+diff --git a/codex-rs/sandboxing/Cargo.toml b/codex-rs/sandboxing/Cargo.toml
+index d7a02b5..a276927 100644
+--- a/codex-rs/sandboxing/Cargo.toml
++++ b/codex-rs/sandboxing/Cargo.toml
+@@ -14,7 +14,6 @@ workspace = true
+ 
+ [dependencies]
+ anyhow = { workspace = true }
+-codex-mxc-sandbox = { workspace = true }
+ codex-network-proxy = { workspace = true }
+ codex-protocol = { workspace = true }
+ codex-uds = { workspace = true }
+@@ -34,6 +33,7 @@ which = { workspace = true }
+ codex-shell-command = { workspace = true }
+ 
+ [target.'cfg(windows)'.dependencies]
++codex-mxc-sandbox = { workspace = true }
+ codex-otel = { workspace = true }
+ codex-utils-home-dir = { workspace = true }
+ 
+diff --git a/codex-rs/sandboxing/src/lib.rs b/codex-rs/sandboxing/src/lib.rs
+index c00afe7..d336ef7 100644
+--- a/codex-rs/sandboxing/src/lib.rs
++++ b/codex-rs/sandboxing/src/lib.rs
+@@ -14,6 +14,7 @@ mod spawn;
+ mod terminal_queries;
+ mod violation;
+ mod windows;
++#[cfg(windows)]
+ mod windows_mxc;
+ 
+ #[cfg(target_os = "linux")]
+@@ -24,9 +25,16 @@ pub use bwrap::find_pre_sandbox_executable_in_path;
+ pub use bwrap::find_system_bwrap_in_path;
+ #[cfg(target_os = "linux")]
+ pub use bwrap::system_bwrap_warning;
++#[cfg(windows)]
+ pub use codex_mxc_sandbox::CODEX_WINDOWS_MXC_ARG1;
++#[cfg(windows)]
+ pub use codex_mxc_sandbox::is_available as windows_mxc_available;
++#[cfg(windows)]
+ pub use codex_mxc_sandbox::run_main as run_windows_mxc_main;
++#[cfg(not(windows))]
++pub fn windows_mxc_available() -> bool {
++    false
++}
+ pub use codex_protocol::permissions::compatibility_sandbox_policy_for_permission_profile;
+ pub use codex_windows_sandbox::WindowsSandboxProxySettingsMode;
+ pub use denial::is_likely_executor_managed_sandbox_denied;
+diff --git a/codex-rs/sandboxing/src/manager.rs b/codex-rs/sandboxing/src/manager.rs
+--- a/codex-rs/sandboxing/src/manager.rs
++++ b/codex-rs/sandboxing/src/manager.rs
+@@ -642,20 +642,29 @@ impl SandboxManager {
+             #[cfg(not(target_os = "macos"))]
+             SandboxType::MacosSeatbelt => return Err(SandboxTransformError::SeatbeltUnavailable),
+             SandboxType::WindowsMxc => {
+-                if !codex_mxc_sandbox::is_available() {
+-                    return Err(SandboxTransformError::WindowsMxcPreparation(
+-                        "native MXC is unavailable on this executor".into(),
+-                    ));
++                #[cfg(windows)]
++                {
++                    if !codex_mxc_sandbox::is_available() {
++                        return Err(SandboxTransformError::WindowsMxcPreparation(
++                            "native MXC is unavailable on this executor".into(),
++                        ));
++                    }
++                    if enforce_managed_network && managed_network.is_none() {
++                        return Err(SandboxTransformError::WindowsMxcPreparation(
++                            "managed networking requires an executor-local proxy".into(),
++                        ));
++                    }
++                    &mut crate::windows_mxc::Mxc {
++                        sandbox_exe,
++                        route: managed_network.as_ref(),
++                    }
+                 }
+-                if enforce_managed_network && managed_network.is_none() {
++                #[cfg(not(windows))]
++                {
+                     return Err(SandboxTransformError::WindowsMxcPreparation(
+-                        "managed networking requires an executor-local proxy".into(),
++                        "native MXC is only available on Windows".into(),
+                     ));
+                 }
+-                &mut crate::windows_mxc::Mxc {
+-                    sandbox_exe,
+-                    route: managed_network.as_ref(),
+-                }
+             }
+             #[cfg(not(windows))]
+             SandboxType::WindowsRestrictedToken => {

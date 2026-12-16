@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome Lucide-style key glyph (20dp line icon). Tint at the call site. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp"
+    android:height="20dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M21,2 L19,4 M15.5,7.5 L19,4 M16,11 A5,5 0 1 1 6,11 A5,5 0 1 1 16,11 M12.5,9.5 L15.5,6.5 M21,2 L21,5 M18,2 L21,5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.8" />
+</vector>

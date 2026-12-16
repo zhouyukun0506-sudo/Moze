@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="omb_background">#141414</color>
+    <color name="omb_surface">#17171B</color>
+    <color name="omb_hairline">#2A2A31</color>
+    <color name="omb_text">#F4F4F6</color>
+    <color name="omb_text_dim">#9A9AA5</color>
+    <color name="omb_accent">#8B7CFF</color>
+    <color name="launcher_background">#142131</color>
+</resources>

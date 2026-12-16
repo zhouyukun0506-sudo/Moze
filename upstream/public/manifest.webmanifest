@@ -1,0 +1,11 @@
+{
+  "id": "/",
+  "name": "Moze Community",
+  "short_name": "Moze",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "icons": [{ "src": "/app-icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

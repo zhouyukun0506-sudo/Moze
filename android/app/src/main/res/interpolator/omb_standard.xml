@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app easing curve, cubic-bezier(0.2, 0, 0, 1), matching
+     SettingsTheme.Motion.standard() and the shim's motion easing var. -->
+<pathInterpolator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:pathData="M0,0 C0.2,0 0,1 1,1" />

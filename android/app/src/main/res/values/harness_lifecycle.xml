@@ -1,0 +1,4 @@
+<resources>
+    <string name="harness_foreground_denied">Android blocked the background backend. Open Moze and retry.</string>
+    <string name="harness_foreground_timeout">Android stopped the background backend. Open Moze and retry.</string>
+</resources>

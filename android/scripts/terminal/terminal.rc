@@ -1,0 +1,3 @@
+# A short prompt keeps the command editable on narrow displays.
+PS1='moze $ '
+unset ENV

@@ -1,0 +1,27 @@
+--- a/tools/v8_gypfiles/v8.gyp
++++ b/tools/v8_gypfiles/v8.gyp
+@@ -1488,12 +1488,22 @@
+             ],
+           },
+           'target_conditions': [
+-            ['_toolset=="host"', {
++            # OpenMausBot: Node.js is cross-compiled for Android from a macOS
++            # host, so v8_libbase#host must compile the darwin platform sources
++            # (V8 upstream only handles a Linux host here).
++            ['_toolset=="host" and host_os!="linux"', {
++              'sources': [
++                '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',
++                '<(V8_ROOT)/src/base/platform/platform-darwin.cc',
++              ],
++            }],
++            ['_toolset=="host" and host_os=="linux"', {
+               'sources': [
+                 '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',
+                 '<(V8_ROOT)/src/base/platform/platform-linux.cc',
+               ],
+-            }, {
++            }],
++            ['_toolset!="host"', {
+               'sources': [
+                 '<(V8_ROOT)/src/base/debug/stack_trace_android.cc',
+                 '<(V8_ROOT)/src/base/platform/platform-linux.cc',

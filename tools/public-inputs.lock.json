@@ -1,0 +1,74 @@
+[
+  {
+    "path": "android/flutter_module/assets/fonts/GoogleSans-Variable.ttf",
+    "bytes": 4974940,
+    "sha256": "d0a87d835a944b8b40d0e82a5651bb59ab97b936a2aeed5946eb57e7b2a3a90a",
+    "url": "https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl/googlesans/GoogleSans%5BGRAD%2Copsz%2Cwght%5D.ttf"
+  },
+  {
+    "path": "android/flutter_module/assets/fonts/GoogleSans-Italic-Variable.ttf",
+    "bytes": 5079424,
+    "sha256": "b6662abd2131cad1b248750149a7f2b644f871ebcc9af7fe4cd1135cd290b6d1",
+    "url": "https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl/googlesans/GoogleSans-Italic%5BGRAD%2Copsz%2Cwght%5D.ttf"
+  },
+  {
+    "path": "android/flutter_module/assets/fonts/NotoSansSC-Variable.ttf",
+    "bytes": 17772300,
+    "sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+    "url": "https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf"
+  },
+  {
+    "path": "android/flutter_module/assets/fonts/GoogleSans-OFL.txt",
+    "bytes": 4488,
+    "sha256": "2b75ef20f13d83a7514aee452c4782c20cdc9ff2dee17600f44d37a06d4fb958",
+    "url": "https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl/googlesans/OFL.txt"
+  },
+  {
+    "path": "android/flutter_module/assets/fonts/NotoSansSC-OFL.txt",
+    "bytes": 4388,
+    "sha256": "1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9",
+    "url": "https://raw.githubusercontent.com/google/fonts/99c71a05dd6b9e1224bd42d3ecef52ad91f72f65/ofl/notosanssc/OFL.txt"
+  },
+  {
+    "path": "android/app/src/main/assets/fonts/OpenMono-Regular.ttf",
+    "bytes": 1188492,
+    "sha256": "4c3f6c78487ec5c8fce902696f6a3500cf180142288653bf03eeb3cd5d7f23ef",
+    "url": "https://raw.githubusercontent.com/anomalyco/openmono/3eeaab3859c4bc7e4bb1a3502900fcdb6c6cffff/fonts/OpenMono/ttf/OpenMono-Regular.ttf"
+  },
+  {
+    "path": "android/app/src/main/assets/fonts/OpenMono-Bold.ttf",
+    "bytes": 1172308,
+    "sha256": "6435449680d059347ced35a45387fec151f28fbca37c450025cba45ec582bec3",
+    "url": "https://raw.githubusercontent.com/anomalyco/openmono/3eeaab3859c4bc7e4bb1a3502900fcdb6c6cffff/fonts/OpenMono/ttf/OpenMono-Bold.ttf"
+  },
+  {
+    "path": "android/app/src/main/assets/fonts/OFL.txt",
+    "bytes": 4464,
+    "sha256": "1cd7104eb5b154ededc31554380a42d73aff422da1be1e726e3317581b6b4962",
+    "url": "https://raw.githubusercontent.com/anomalyco/openmono/3eeaab3859c4bc7e4bb1a3502900fcdb6c6cffff/OFL.txt"
+  },
+  {
+    "path": "android/gradle/wrapper/gradle-wrapper.jar",
+    "bytes": 43705,
+    "sha256": "81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f",
+    "url": "https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradle/wrapper/gradle-wrapper.jar"
+  },
+  {
+    "path": "docs/gradle-LICENSE.txt",
+    "bytes": 23622,
+    "sha256": "9536d88ea948603d18e232a13f5958d67807cd80828036b082bff171d2cf0703",
+    "url": "https://raw.githubusercontent.com/gradle/gradle/v8.13.0/LICENSE"
+  },
+  {
+    "path": "android/gradlew",
+    "bytes": 8774,
+    "sha256": "c76f16038b4e70b84ed0b3b9e08e82a8ecaf66ec0efdfdecdece92520fa3cecb",
+    "url": "https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradlew"
+  },
+  {
+    "path": "android/gradlew.bat",
+    "bytes": 2894,
+    "sha256": "0f3ed8f03b50934cb8c48b15a470d5c20a30a5385825e48b55bcc8ea3d8f8e18",
+    "url": "https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradlew.bat"
+  }
+]

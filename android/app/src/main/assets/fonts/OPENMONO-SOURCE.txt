@@ -1,0 +1,10 @@
+OpenMono 1.001
+
+Official source: https://github.com/anomalyco/openmono
+Release tag: v1.001
+License: SIL Open Font License 1.1 (see OFL.txt)
+
+OpenMono-Regular.ttf and OpenMono-Bold.ttf are the official 1.001 files from
+fonts/OpenMono/ttf. The normal sans-serif system font remains in use for
+prose, including Chinese text; OpenMono is reserved for code and technical
+values so missing CJK glyphs use Android's system fallback.

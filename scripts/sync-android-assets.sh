@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# sync-android-assets.sh — mirror the staged Android runtime into the Gradle project.
+#
+# Inputs (built by scripts/build-node-android.sh, build-codex-android.sh and
+# build-harnesses-android.sh):
+#
+#   staged/jniLibs/arm64-v8a/lib{node,codex,dsh_cli,opencode_cli,llama_server}.so
+#   staged/assets/app/{dist,dist-server,android-bootstrap.mjs}
+#   staged/assets/harnesses/{dsh,opencode,android-mcp}
+#   staged/assets/cacert.pem
+#
+# Outputs (gitignored, regenerated on every run):
+#
+#   android/app/src/main/jniLibs/arm64-v8a/lib*.so
+#   android/app/src/main/assets/{app,harnesses,cacert.pem}
+#   android/app/src/main/assets/asset-manifest.json   (extraction stamp)
+#   android/local.properties                          (sdk.dir)
+#
+# The mirror uses hardlinks by default: ~640 MB of inputs cost no extra disk
+# and Gradle/AAPT see ordinary files (no symlink-following surprises). Use
+# --copy when the staged tree and android/ live on different filesystems, or
+# when you want a self-contained copy.
+#
+# Usage:
+#   scripts/sync-android-assets.sh            # hardlink mirror + manifest
+#   scripts/sync-android-assets.sh --copy     # real copy instead of hardlinks
+#   scripts/sync-android-assets.sh --check    # verify only, change nothing
+#   scripts/sync-android-assets.sh --clean    # remove generated mirrors
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STAGED="$ROOT_DIR/staged"
+ANDROID="$ROOT_DIR/android"
+MAIN="$ANDROID/app/src/main"
+ASSETS="$MAIN/assets"
+JNI="$MAIN/jniLibs/arm64-v8a"
+
+GRADLE_FILE="$ANDROID/app/build.gradle.kts"
+VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$GRADLE_FILE" | head -n 1)"
+VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$GRADLE_FILE" | head -n 1)"
+VERSION_CODE="${VERSION_CODE:-196}"
+VERSION_NAME="${VERSION_NAME:-0.1.197+android.1}"
+ABI="arm64-v8a"
+
+PROFILE="${MOZE_RUNTIME_PROFILE:-community-byo}"
+case "$PROFILE" in daily|community-byo) ;; *) echo "Unknown runtime profile" >&2; exit 2 ;; esac
+MODE="link"
+for arg in "$@"; do
+  case "$arg" in
+    --copy) MODE="copy" ;;
+    --check) MODE="check" ;;
+    --clean) MODE="clean" ;;
+    -h|--help) sed -n '2,40p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+say()  { printf '  %s\n' "$*"; }
+info() { printf '\n== %s\n' "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Darwin" ] || die "this script uses BSD stat/cp flags; run it on macOS (the host this port targets)"
+
+require_staged() {
+  if [ "$PROFILE" = "daily" ]; then
+    [ -f "$STAGED/jniLibs/$ABI/libllama_server.so" ] || die "missing libllama_server.so"
+  else
+    [ ! -e "$STAGED/jniLibs/$ABI/libllama_server.so" ] && [ ! -L "$STAGED/jniLibs/$ABI/libllama_server.so" ] ||
+      die "Community profile forbids bundled inference runtime; use a fresh staged tree"
+    [ ! -e "$JNI/libllama_server.so" ] && [ ! -L "$JNI/libllama_server.so" ] ||
+      die "Community profile forbids stale bundled inference runtime; use a fresh Android input tree"
+  fi
+  [ -f "$STAGED/jniLibs/$ABI/libnode.so" ] || die "missing staged/jniLibs/$ABI/libnode.so"
+  [ -f "$STAGED/assets/app/dist-server/index.js" ] || die "missing staged/assets/app/dist-server/index.js"
+  [ -f "$STAGED/assets/app/dist/index.html" ] || die "missing staged/assets/app/dist/index.html"
+  [ -f "$STAGED/assets/app/android-bootstrap.mjs" ] || die "missing staged/assets/app/android-bootstrap.mjs"
+  [ -f "$STAGED/assets/harnesses/android-mcp/server.mjs" ] || die "missing staged/assets/harnesses/android-mcp/server.mjs"
+  [ -f "$STAGED/assets/cacert.pem" ] || die "missing staged/assets/cacert.pem"
+  if [ "$PROFILE" = "daily" ]; then
+    for name in libcodex.so libdsh_cli.so libopencode_cli.so; do
+      [ -f "$STAGED/jniLibs/$ABI/$name" ] || die "missing staged/jniLibs/$ABI/$name"
+    done
+    for name in dsh opencode; do
+      [ -f "$STAGED/assets/harnesses/$name/entry.mjs" ] || die "missing staged/assets/harnesses/$name/entry.mjs"
+    done
+  else
+    for name in codex dsh opencode claude kimi hermes gemini; do
+      [ ! -e "$STAGED/assets/harnesses/$name" ] && [ ! -L "$STAGED/assets/harnesses/$name" ] ||
+        die "Community stages the Android MCP bridge only, not optional CLI: $name"
+    done
+    for name in libcodex.so libdsh_cli.so libopencode_cli.so; do
+      [ ! -e "$STAGED/jniLibs/$ABI/$name" ] && [ ! -L "$STAGED/jniLibs/$ABI/$name" ] &&
+      [ ! -e "$JNI/$name" ] && [ ! -L "$JNI/$name" ] ||
+        die "Community requires a fresh stage and app input without optional CLI: $name"
+    done
+  fi
+}
+
+write_local_properties() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+  [ -d "$sdk" ] || die "Android SDK not found at $sdk (set ANDROID_HOME)"
+  cat > "$ANDROID/local.properties" <<EOF
+## Generated by scripts/sync-android-assets.sh. Gradle reads sdk.dir here.
+sdk.dir=$sdk
+EOF
+  say "local.properties -> sdk.dir=$sdk"
+}
+
+asset_hash() {
+  # Path + size + mtime of every staged input: changes when a rebuild changes
+  # the tree, without hashing 640 MB on every sync.
+  ( cd "$STAGED" && find assets jniLibs -type f ! -name '*.readobj.txt' -print0 \
+      | xargs -0 stat -f '%N|%z|%m' \
+      | LC_ALL=C sort \
+      | shasum -a 256 \
+      | awk '{print $1}' )
+}
+
+write_manifest() {
+  local hash files bytes manifest tmp
+  hash="$(asset_hash)"
+  files="$(cd "$STAGED" && find assets -type f | wc -l | tr -d ' ')"
+  bytes="$(cd "$STAGED" && find assets -type f -exec stat -f '%z' {} + | awk '{s+=$1} END {print s+0}')"
+  manifest="$ASSETS/asset-manifest.json"
+  tmp="$manifest.tmp"
+  cat > "$tmp" <<EOF
+{
+  "versionCode": $VERSION_CODE,
+  "versionName": "$VERSION_NAME",
+  "abi": "$ABI",
+  "assetHash": "$hash",
+  "fileCount": $files,
+  "totalBytes": $bytes,
+  "generatedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+  mv "$tmp" "$manifest"
+  say "asset-manifest.json: $files files, $((bytes / 1024 / 1024)) MB, hash ${hash:0:16}…"
+}
+
+mirror_tree() {
+  local src="$1" dst="$2"
+  rm -rf "$dst"
+  mkdir -p "$(dirname "$dst")"
+  if [ "$PROFILE" = "community-byo" ]; then
+    rsync -a --exclude=.DS_Store --exclude='._*' --exclude=__MACOSX/ "$src/" "$dst/"
+  elif [ "$MODE" = "copy" ]; then
+    cp -R "$src" "$dst"
+  else
+    # macOS BSD cp: -l links instead of copying; fall back to a real copy on
+    # any filesystem that refuses hardlinks.
+    if ! cp -R -l "$src" "$dst" 2>/dev/null; then
+      rm -rf "$dst"
+      cp -R "$src" "$dst"
+      say "hardlinks unavailable for ${dst#$ROOT_DIR/}; copied instead"
+    fi
+  fi
+}
+
+mirror_files() {
+  local dst_dir="$1"; shift
+  mkdir -p "$dst_dir"
+  local src
+  for src in "$@"; do
+    [ -f "$src" ] || die "missing $src"
+    rm -f "$dst_dir/$(basename "$src")"
+    if [ "$MODE" = "copy" ]; then
+      cp "$src" "$dst_dir/"
+    else
+      ln "$src" "$dst_dir/" 2>/dev/null || cp "$src" "$dst_dir/"
+    fi
+  done
+}
+
+check_mirror() {
+  local ok=0
+  local native_names=(libmozepty.so libmozeexec.so libnode.so)
+  local app_names=(app/dist-server/index.js app/dist-server/cloud/cloud-routes.mjs app/dist-server/cloud-manifest.json app/dist/index.html app/android-bootstrap.mjs app/npm/moze-npm.cjs app/npm/moze-npx.cjs harnesses/android-mcp/server.mjs cacert.pem)
+  if [ "$PROFILE" = "daily" ]; then
+    native_names+=(libllama_server.so libcodex.so libdsh_cli.so libopencode_cli.so)
+    app_names+=(harnesses/dsh/entry.mjs harnesses/opencode/entry.mjs)
+  fi
+  for name in "${native_names[@]}"; do
+    if [ -f "$JNI/$name" ]; then say "ok  jniLibs/$ABI/$name"; else say "MISSING jniLibs/$ABI/$name"; ok=1; fi
+  done
+  for path in "${app_names[@]}"; do
+    if [ -f "$ASSETS/$path" ]; then say "ok  assets/$path"; else say "MISSING assets/$path"; ok=1; fi
+  done
+  if [ -f "$ASSETS/app/dist-server/cloud/cloud-routes.mjs" ] \
+    && python3 "$ROOT_DIR/android/scripts/stage-android-cloud.py" --check --dest "$ASSETS/app/dist-server" >/dev/null 2>&1; then
+    say "ok  assets/app/dist-server/cloud (hash-verified)"
+  else
+    say "MISMATCH assets/app/dist-server/cloud (does not match android/cloud/manifest.json)"
+    python3 "$ROOT_DIR/android/scripts/stage-android-cloud.py" --check --dest "$ASSETS/app/dist-server" || true
+    ok=1
+  fi
+  if [ -f "$ASSETS/asset-manifest.json" ]; then
+    say "ok  assets/asset-manifest.json"
+  else
+    say "MISSING assets/asset-manifest.json"; ok=1
+  fi
+  if [ -f "$ANDROID/local.properties" ] && grep -q '^sdk.dir=' "$ANDROID/local.properties"; then
+    say "ok  local.properties"
+  else
+    say "MISSING local.properties"; ok=1
+  fi
+  return $ok
+}
+
+info "OpenMausBot Android asset sync"
+require_staged
+say "staged: $STAGED"
+say "mode:   $MODE"
+
+if [ "$MODE" != "clean" ] && [ "$PROFILE" = "daily" ]; then
+  "$ROOT_DIR/scripts/build-codex-android.sh" --check-staged-release
+fi
+
+# The staged dist-server must carry the Android guards + Intelligence UI
+# teaching before it is mirrored. Apply is idempotent; check verifies only.
+if [ "$MODE" = "check" ]; then
+  python3 "$ROOT_DIR/scripts/patch-android-server.py" --check "$STAGED/assets/app/dist-server" \
+    || die "patch-android-server.py --check failed; run it without --check on the staged tree"
+else
+  python3 "$ROOT_DIR/scripts/patch-android-server.py" "$STAGED/assets/app/dist-server" \
+    || die "patch-android-server.py failed"
+  python3 "$ROOT_DIR/scripts/patch-android-server.py" --check "$STAGED/assets/app/dist-server" \
+    || die "patch-android-server.py --check failed after patching"
+fi
+
+# The staged dist-server must also carry the tracked Android Cloud account port
+# (android/cloud/ + verbatim upstream/electron modules). Its manifest pins every
+# file hash; stage restores it, --check only verifies.
+CLOUD_STAGE="$ROOT_DIR/android/scripts/stage-android-cloud.py"
+if [ "$MODE" = "check" ]; then
+  python3 "$CLOUD_STAGE" --check --dest "$STAGED/assets/app/dist-server" \
+    || die "Android Cloud port is missing or does not match android/cloud/manifest.json; run scripts/build-harnesses-android.sh --assets"
+else
+  python3 "$CLOUD_STAGE" --dest "$STAGED/assets/app/dist-server" \
+    || die "stage-android-cloud.py failed"
+fi
+
+# The staged dist-server must mount the MausBot Cloud account routes
+# (index.js -> cloud/cloud-routes.mjs). Apply is idempotent; check verifies only.
+if [ "$MODE" = "check" ]; then
+  python3 "$ROOT_DIR/scripts/patch-android-cloud.py" --check "$STAGED/assets/app/dist-server" \
+    || die "patch-android-cloud.py --check failed; run it without --check on the staged tree"
+else
+  python3 "$ROOT_DIR/scripts/patch-android-cloud.py" "$STAGED/assets/app/dist-server" \
+    || die "patch-android-cloud.py failed"
+  python3 "$ROOT_DIR/scripts/patch-android-cloud.py" --check "$STAGED/assets/app/dist-server" \
+    || die "patch-android-cloud.py --check failed after patching"
+fi
+
+if [ "$MODE" = "check" ]; then
+  check_mirror || exit 1
+  info "mirror is complete"
+  exit 0
+fi
+
+if [ "$MODE" = "clean" ]; then
+  rm -rf "$ASSETS/app" "$ASSETS/harnesses" "$ASSETS/cacert.pem" "$ASSETS/asset-manifest.json" "$JNI"
+  info "removed generated asset mirrors"
+  exit 0
+fi
+
+mkdir -p "$ASSETS" "$JNI"
+write_local_properties
+
+bash "$ANDROID/scripts/terminal/build.sh"
+info "mirroring native libraries"
+mirror_files "$JNI" \
+  "$STAGED/jniLibs/$ABI/libmozepty.so" \
+  "$STAGED/jniLibs/$ABI/libmozeexec.so" \
+  "$STAGED/jniLibs/$ABI/libnode.so"
+if [ "$PROFILE" = "daily" ]; then
+  mirror_files "$JNI" "$STAGED/jniLibs/$ABI/libcodex.so" "$STAGED/jniLibs/$ABI/libdsh_cli.so" \
+    "$STAGED/jniLibs/$ABI/libopencode_cli.so" "$STAGED/jniLibs/$ABI/libllama_server.so"
+fi
+if [ -f "$STAGED/jniLibs/$ABI/libc++_shared.so" ]; then
+  mirror_files "$JNI" "$STAGED/jniLibs/$ABI/libc++_shared.so"
+fi
+
+info "mirroring JavaScript runtime and harnesses"
+mirror_tree "$STAGED/assets/app" "$ASSETS/app"
+if [ "$PROFILE" = "daily" ]; then
+  mirror_tree "$STAGED/assets/harnesses" "$ASSETS/harnesses"
+else
+  if [ -d "$ASSETS/harnesses" ] && find "$ASSETS/harnesses" -mindepth 1 -maxdepth 1 ! -name android-mcp -print | grep -q .; then
+    die "Community requires a fresh harness mirror with no optional CLI"
+  fi
+  mirror_tree "$STAGED/assets/harnesses/android-mcp" "$ASSETS/harnesses/android-mcp"
+fi
+mirror_files "$ASSETS" "$STAGED/assets/cacert.pem"
+
+# The shim is authored in this repo, not staged; never overwrite it.
+[ -f "$ASSETS/ogb-shim.js" ] || die "assets/ogb-shim.js is missing"
+
+write_manifest
+
+info "verifying"
+check_mirror
+du -sh "$ASSETS" "$JNI" | sed 's/^/  /'
+info "done — run: (cd android && ./gradlew assembleDebug)"

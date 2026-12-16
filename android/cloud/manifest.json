@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "description": "Android port of the MausBot Cloud account server modules. Upstream files are copied verbatim from upstream/electron; android-cloud files are the Android-specific port (cloud-routes, safeStorage stand-in, patched locale lookup, filtered locale strings). Run android/scripts/stage-android-cloud.py to materialize dist-server/cloud.",
+  "files": [
+    {
+      "path": "android-storage.mjs",
+      "origin": "android-cloud/android-storage.mjs",
+      "sha256": "b439ef69e4ee869a62453808d679abccf21a1e12be35e825c36f847548332314",
+      "size": 5708
+    },
+    {
+      "path": "cloud-account.mjs",
+      "origin": "upstream/electron/cloud-account.mjs",
+      "sha256": "c2b66848113fe98431b2bbb6ff733b97d8a94ecf1b869054f650ab78593dc058",
+      "size": 73381
+    },
+    {
+      "path": "cloud-home.mjs",
+      "origin": "upstream/electron/cloud-home.mjs",
+      "sha256": "79bf8157fedfbeacde93cda6eb15aebeea1dc04ec1a1550a842886d3087affa6",
+      "size": 24073
+    },
+    {
+      "path": "cloud-list.mjs",
+      "origin": "upstream/electron/cloud-list.mjs",
+      "sha256": "2581bdc80532dc9224bed1908296638eb7534e8308161f9eefae64cbe5df8296",
+      "size": 17155
+    },
+    {
+      "path": "cloud-operation.mjs",
+      "origin": "upstream/electron/cloud-operation.mjs",
+      "sha256": "a530ad8be2906443847029c82b14df6ee8b0b9c69399c148e5da10032b2dc829",
+      "size": 4802
+    },
+    {
+      "path": "cloud-power.mjs",
+      "origin": "upstream/electron/cloud-power.mjs",
+      "sha256": "e1a665257c60f1fd153aaeaf4e3fb43e824c1be1f130a1b84d4c540e349e40fd",
+      "size": 4145
+    },
+    {
+      "path": "cloud-routes.mjs",
+      "origin": "android-cloud/cloud-routes.mjs",
+      "sha256": "63dc7ee41665023055c03d0ce2a403d2920a711b5740b9397f271afb9fd13fe2",
+      "size": 13063
+    },
+    {
+      "path": "cloud-signin.mjs",
+      "origin": "upstream/electron/cloud-signin.mjs",
+      "sha256": "9a097333599e221dabc408889f79c6505d58caaaf2677869671128a866f0af0f",
+      "size": 6579
+    },
+    {
+      "path": "cloud-team-plan.mjs",
+      "origin": "upstream/electron/cloud-team-plan.mjs",
+      "sha256": "817a37668485e49d83c7b95dfc7695d27fb7ac462051e820752dfae86d4e8c97",
+      "size": 953
+    },
+    {
+      "path": "environments.cjs",
+      "origin": "upstream/electron/environments.cjs",
+      "sha256": "4f13af432f97f3849cce16423451dd045364d52eeac9ab2e8b9fabc4ed38e92c",
+      "size": 28494
+    },
+    {
+      "path": "locales/en.json",
+      "origin": "android-cloud/locales/en.json",
+      "sha256": "a788ba2cd87113055985fd3f311ff8d3846e3365e5c22c0fd04337fb544c0d79",
+      "size": 32320
+    },
+    {
+      "path": "managed-desktop.mjs",
+      "origin": "upstream/electron/managed-desktop.mjs",
+      "sha256": "4cfb06143f86a702000fecda0e3f70a7ddcf0768ebe5351b44a0a23fb7bb29ff",
+      "size": 35659
+    },
+    {
+      "path": "native-text.cjs",
+      "origin": "android-cloud/native-text.cjs",
+      "sha256": "5b2c30ef6481821be3319ab85eef96b84764f38a06e4a06391c2bbeb2d40a6b0",
+      "size": 4536
+    },
+    {
+      "path": "org-library.mjs",
+      "origin": "upstream/electron/org-library.mjs",
+      "sha256": "2ad2e4ca6916b25196774fd4ca6b806e15baedc0118d10cbdb40a1e5272a0f65",
+      "size": 22314
+    },
+    {
+      "path": "organization-branding.mjs",
+      "origin": "upstream/electron/organization-branding.mjs",
+      "sha256": "b31e4c80f132ec09fa4eb9d41e9bf9815a066f552681b077619b7e9b2ccc739a",
+      "size": 1524
+    }
+  ]
+}

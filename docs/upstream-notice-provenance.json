@@ -1,0 +1,110 @@
+{
+  "upstreamCommit": "f750ddc7ab2a3938c017389197335c23b8d82b6c",
+  "files": [
+    {
+      "file": "third_party/browser/LICENSE-axe-core-THIRD-PARTY.txt",
+      "gitBlob": "df5a2c2780baaab2a61128b64f2be5ab7cecf90b",
+      "sha256": "cadf92d5df0bf94bb4d74f906d5207f6198923e4f96aff0b6793d793f5f80e77"
+    },
+    {
+      "file": "third_party/browser/LICENSE-axe-core.txt",
+      "gitBlob": "be2cc4dfb609fb6c38f6365ec345bded3350dd63",
+      "sha256": "af175b9d96ee93c21a036152e1b905b0b95304d4ae8c2c921c7609100ba8df7e"
+    },
+    {
+      "file": "third_party/browser/agent-browser-LICENSE.txt",
+      "gitBlob": "8226d363f88a734e52cc79ead7a5588cc55e76f7",
+      "sha256": "014bb31e83d5c2e76aea1cc6e82217346ab41362f32cb355ad0f5c10aa0aeaff"
+    },
+    {
+      "file": "third_party/cache-tax/LICENSE",
+      "gitBlob": "56b1020e65c54b8c336f6f4db6cec581a1a49678",
+      "sha256": "6b62504504986af42306255895e7c1c233ec981718144e4660d2016f85552a2c"
+    },
+    {
+      "file": "third_party/cua-driver/Inter-OFL-1.1.txt",
+      "gitBlob": "a1178f4a8a8235b58fca285e267866b3bf2dc46c",
+      "sha256": "ecfea75d8a36217d19528567070745a516072ffe907c9fffecbab92eb3b6fc59"
+    },
+    {
+      "file": "third_party/cua-driver/LICENSE.md",
+      "gitBlob": "b8b198ce3ebaa22c9f59588a80f9f1875d85b34a",
+      "sha256": "c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9"
+    },
+    {
+      "file": "third_party/cua-driver/THIRD_PARTY_LICENSES.html",
+      "gitBlob": "14a308d900bf766c63b244fbcf656d6de590b88f",
+      "sha256": "6abd894815a446c07e263c6783e479d839a40bdd9b0930fe66b162885d850e07"
+    },
+    {
+      "file": "third_party/cua-driver/THIRD_PARTY_NOTICES.md",
+      "gitBlob": "638eb69cbe4d42f23b698e6145077e78bf17be83",
+      "sha256": "198b8081e4811830a21ba2964b56d8ce8c4f671443c23c04ddf0cfb21490763f"
+    },
+    {
+      "file": "third_party/hermes-agent/LICENSE",
+      "gitBlob": "75410e73319c72cd3e991a501c5455eb78f38375",
+      "sha256": "821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6"
+    },
+    {
+      "file": "third_party/hpke-js/common-LICENSE.txt",
+      "gitBlob": "b909019a7e8b65d0aba2f08dea3a9d9e8aa8febe",
+      "sha256": "95e193aa2d18b52a542e5ad897ffff83d0d68a1bb045b5a9c370e853ca6d0e4d"
+    },
+    {
+      "file": "third_party/hpke-js/core-LICENSE.txt",
+      "gitBlob": "3d8da597353817070d28bdd11a398360a9f9bd23",
+      "sha256": "ab49bdfb96b9c0117f908b82eb1f690be42028658f5a52fba5553b95fa90cd35"
+    },
+    {
+      "file": "third_party/minimock/LICENSE",
+      "gitBlob": "9b7f30fb48cf4ecad63cd64cff472703cdce899a",
+      "sha256": "a1c7bb7afb72c2f6d1d69b33fa54baefed8e22f0ed5cf820d88002c670201429"
+    },
+    {
+      "file": "third_party/models-dev/LICENSE",
+      "gitBlob": "9ef000844a07a1a97ff56b74e4cd9af12776a7a6",
+      "sha256": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"
+    },
+    {
+      "file": "third_party/onepassword-sdk/LICENSE",
+      "gitBlob": "67bad5e05776a33a1b414c10afe3a7f31d491d52",
+      "sha256": "73640cd487337718201bbec4ae0b9bcdac152192ddf263d927e27a98a30da6b1"
+    },
+    {
+      "file": "third_party/opencode/LICENSE",
+      "gitBlob": "6439474beed8e0271df9862eff97ffd70ec2464c",
+      "sha256": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b"
+    },
+    {
+      "file": "third_party/orca/LICENSE",
+      "gitBlob": "fbf46fc17dacb1f65e03e2b6290eb53ba94b149d",
+      "sha256": "ff1b611f80580d49f4b97e93a97b24eb050b0671b26b8afe16341fab699112f3"
+    },
+    {
+      "file": "third_party/playwright-injected/LICENSE",
+      "gitBlob": "df112373eb2e23e459bf93ec412be1764dc5a38b",
+      "sha256": "45873d00a0dd243596deb4aa23b2493b3d1f0671921bf2538ea431d7380220eb"
+    },
+    {
+      "file": "third_party/provider-icons/LICENSE-Lobe-Icons.txt",
+      "gitBlob": "1dd53d2a9d99e5f91113831a850276ef530cb9d2",
+      "sha256": "add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a"
+    },
+    {
+      "file": "third_party/puppeteer/LICENSE",
+      "gitBlob": "afdfe50e72e0e63f3b2bd373e6147a170277ffdc",
+      "sha256": "a1e4522979cd422b42d0b464072eb7d0d218651659f56bf09f8c147384e3f105"
+    },
+    {
+      "file": "third_party/t3-code/LICENSE",
+      "gitBlob": "55ee675bb1de9e580b69f3dd68684df2a4dffba7",
+      "sha256": "935d8f2af0c703f9c39517ee57cc4930b19d02d533be930b63f0e82f93614b43"
+    },
+    {
+      "file": "third_party/vexa/LICENSE",
+      "gitBlob": "e9be1b3641acdc0916d59a2d285fdc7632c0edfd",
+      "sha256": "e58134de0f8ed66fe200dc1fe87af18e0a0650044d31bc0288e68a32ccf78c67"
+    }
+  ]
+}

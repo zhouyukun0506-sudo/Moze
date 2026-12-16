@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Empty-state illustration: error (danger role). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,3.4 C16.8,3.4 20.6,7.2 20.6,12 C20.6,16.8 16.8,20.6 12,20.6 C7.2,20.6 3.4,16.8 3.4,12 C3.4,7.2 7.2,3.4 12,3.4 Z"
+        android:strokeColor="#FF888888"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M12,7.4 V13"
+        android:strokeColor="#FF888888"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.8" />
+    <path
+        android:fillColor="#FF888888"
+        android:pathData="M12,15.4 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0" />
+</vector>

@@ -1,0 +1,330 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Connected-device foreground type; Moze never changes the user's Wi-Fi or routes. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Terminal & CLI update channel: the person may pick a locally downloaded
+         APK of this same app; the app verifies package + signer + newer version,
+         then hands that file to the system package installer. The permission
+         unlocks nothing on its own — every install still needs the person's
+         confirmation in the OS installer, and the app never downloads APKs or
+         the CLIs it ships. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Phone File Organizer: granular media reads (API 33+) plus the legacy
+         read permission for API <= 32. Nothing is granted automatically: every
+         scope is granted by the user through the standard system flows, and
+         SafetyPolicy still denies system/credential paths even when
+         MANAGE_EXTERNAL_STORAGE is on. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Live Updates / 流体云. Verified against the API-37 (ColorOS) runtime:
+         `pm list permissions` lists android.permission.POST_PROMOTED_NOTIFICATIONS.
+         The name is not (yet) a constant in the SDK jar, so it is spelled out. -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <queries>
+        <package android:name="com.carriez.flutter_hbb" />
+        <!-- Android 11+ package visibility: without this, SpeechRecognizer
+             .isRecognitionAvailable() returns false even when a recognizer is
+             installed, and the app reports "dictation unavailable". -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+        <!-- DeviceBridgeServer.android_launch_app resolves installed apps
+             (e.g. 拼多多 / com.xunmeng.pinduoduo) through the launcher list on
+             Android 11+ package visibility: queryIntentActivities(MAIN/LAUNCHER)
+             sees every launchable app without QUERY_ALL_PACKAGES. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
+    <!--
+      extractNativeLibs + packaging.jniLibs.useLegacyPackaging: PackageManager
+      extracts libnode.so/libcodex.so/libdsh_cli.so/libopencode_cli.so into
+      nativeLibraryDir, which is executable under targetSdk 35. filesDir is not.
+    -->
+    <application
+        android:name=".OmbApplication"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:largeHeap="true"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:resizeableActivity="true"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.OpenMausBot"
+        android:usesCleartextTraffic="false"
+        tools:targetApi="36">
+
+        <meta-data
+            android:name="android.app.shortcuts"
+            android:resource="@xml/shortcuts" />
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <!-- Native chat deep link (NativeChatFlags.NATIVE_CHAT): ombnative://chat?botId=...
+                     MainActivity is the exported entry; it forwards to ChatNativeActivity when the
+                     flag is on and ignores the link when it is off. -->
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="ombnative" android:host="chat" />
+            </intent-filter>
+        </activity>
+
+        <!-- Native chat (first wave): one activity hosting the thread list and the
+             thread view. Behind NativeChatFlags.NATIVE_CHAT, off in shipped builds. -->
+        <activity
+            android:name=".feature.chat.ChatNativeActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Native app shell (migration wave 1). Opt-in behind
+             AppFlags.NATIVE_SHELL_V2 (default off): MainActivity starts it only
+             for a launch that asks for the shell, or for the fallback WebView
+             when it is started from the shell. Not exported. -->
+        <activity
+            android:name=".app.AppShellActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Flutter Material 3 first-party frontend. Native chat, browser,
+             Settings and surface activities remain the platform integrations. -->
+        <activity
+            android:name=".feature.flutter.FlutterHomeActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".feature.flutter.FlutterPageActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".WebBackActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ControlCenterActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot" />
+
+        <!-- Native Settings shell (milestone 14). A separate activity so the
+             chat WebView's lifecycle and its back handling stay untouched while
+             Settings is open; the page list comes from SettingsCatalog.kt. -->
+        <activity
+            android:name=".SettingsActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- OmbUi component gallery (design-system proof surface).
+             Debug-only: the activity finishes immediately in a release build and
+             it is not in the launcher. Exported so the smoke script can drive it
+             with an explicit `am start` (adb shell cannot start non-exported
+             activities); there is no intent filter, so nothing resolves to it
+             implicitly. Reached from Settings > Advanced mode > Design system. -->
+        <activity
+            android:name=".OmbUiGalleryActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="true"
+            android:label="@string/settings_row_design_system"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Native phone-first screens (Inbox, Rooms, Routines, Files, Usage).
+             One activity hosts them because they share the Settings token layer
+             and a one-level back stack; entry points live in SurfacesEntry. -->
+        <activity
+            android:name=".SurfacesActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot" />
+
+        <!-- Milestone 12 Part 3: human takeover / peek window for the in-app
+             virtual browser. Reparents the live VirtualWebController WebView
+             while the person enters login / 2FA / payment steps. -->
+        <activity
+            android:name=".TakeoverWebActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot" />
+
+        <!-- Milestone 12 Part 4: live viewer for the shell-hosted controlled
+             VirtualDisplay (watch / tap-through / close). -->
+        <activity
+            android:name=".VirtualDisplayViewerActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.OpenMausBot" />
+
+        <!-- Virtual Browser: the phone's native browser surface for the agent.
+             Agent-controlled through window.ogb.browser (BrowserBridge); its
+             pages live in their own WebView profile, never the app's session. -->
+        <activity
+            android:name=".BrowserActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="false"
+            android:label="@string/browser_title"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!--
+          Accessibility Phone Control. Nothing here is self-granted: the
+          service only runs after the user enables it in the system
+          Accessibility settings (1-tap button in the Control Center), and
+          SafetyPolicy blocks sensitive screens (permission dialogs, password
+          fields, payment/banking packages) before any gesture or inspection.
+          It shares the :harness process with the device bridge so the safety
+          guard reads the Live Update pause flag and the overlay state in-process.
+        -->
+        <service
+            android:name=".MausBotAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:process=":harness">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!--
+          The server, Node and every harness live in their own process so a
+          WebView crash or a renderer OOM never takes the harness down.
+        -->
+        <service
+            android:name="com.openmausbot.android.PhoneCollaborationService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="true" />
+
+        <service
+            android:name=".HarnessService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":harness"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-visible on-device assistant runtime hosts the local backend and continues active tasks when Moze is backgrounded; an ongoing notification provides a stop control." />
+        </service>
+
+        <!-- Milestone 12 Part 4: pairing quick reply from the notification
+             shade (Developer options -> Wireless debugging shows the code). -->
+        <receiver
+            android:name=".AdbPairReceiver"
+            android:exported="false" />
+    </application>
+
+</manifest>

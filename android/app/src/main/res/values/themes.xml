@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OpenMausBot" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/omb_accent</item>
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="colorSecondary">@color/omb_accent</item>
+        <item name="colorOnSecondary">@android:color/white</item>
+        <item name="colorSurface">@color/omb_surface</item>
+        <item name="colorOnSurface">@color/omb_text</item>
+        <item name="colorSurfaceVariant">@color/omb_hairline</item>
+        <item name="colorOnSurfaceVariant">@color/omb_text_dim</item>
+        <item name="colorError">#FF5667</item>
+        <item name="colorOnError">@android:color/white</item>
+        <item name="android:windowBackground">@color/omb_background</item>
+        <item name="android:colorBackground">@color/omb_background</item>
+        <item name="android:statusBarColor">@color/omb_background</item>
+        <item name="android:navigationBarColor">@color/omb_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:textColorPrimary">@color/omb_text</item>
+        <item name="android:textColorSecondary">@color/omb_text_dim</item>
+        <item name="android:colorAccent">@color/omb_accent</item>
+    </style>
+
+    <style name="SnapAskSheet" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>
