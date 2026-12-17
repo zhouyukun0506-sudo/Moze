@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 /// Mount a frame before the asset manifest and optional Android route arrive.
 /// The app mounts as soon as it is ready. The outgoing mark cannot eat taps.
 class MozeStartup extends StatefulWidget {
-  const MozeStartup({super.key, required this.load});
+  const MozeStartup({super.key, required this.load, this.homeReady});
+
+  /// Completed after the first accepted assistant list has been laid out.
+  final Future<void>? homeReady;
   final Future<Widget> Function() load;
 
   @override
@@ -14,11 +18,39 @@ class MozeStartup extends StatefulWidget {
 class _MozeStartupState extends State<MozeStartup> {
   late Future<Widget> _ready;
   bool _hidden = false;
+  bool _homeReady = false;
+  bool _introPlayed = false;
+  Timer? _intro;
+  Timer? _deadline;
 
   @override
   void initState() {
     super.initState();
     _ready = widget.load();
+    if (widget.homeReady != null) {
+      widget.homeReady!.then((_) => _reveal());
+      // The logo starts on the first painted frame, alongside service startup.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _intro = Timer(const Duration(milliseconds: 460), () {
+          if (mounted) setState(() => _introPlayed = true);
+        });
+        _deadline = Timer(const Duration(seconds: 12), _reveal);
+      });
+    }
+  }
+
+  void _reveal() {
+    if (!mounted || _homeReady) return;
+    _deadline?.cancel();
+    setState(() => _homeReady = true);
+  }
+
+  @override
+  void dispose() {
+    _intro?.cancel();
+    _deadline?.cancel();
+    super.dispose();
   }
 
   @override
@@ -48,20 +80,33 @@ class _MozeStartupState extends State<MozeStartup> {
               ))),
             );
           }
+          final ready = snapshot.hasData &&
+              (widget.homeReady == null ||
+                  (_homeReady && (still || _introPlayed)));
           return Stack(fit: StackFit.expand, children: [
-            snapshot.data ?? const SizedBox.shrink(),
-            if (!_hidden && (!still || !snapshot.hasData))
+            ExcludeSemantics(
+              excluding: !ready,
+              child: IgnorePointer(
+                ignoring: !ready,
+                child: snapshot.data ?? const SizedBox.shrink(),
+              ),
+            ),
+            if (!_hidden && (!still || !ready))
               IgnorePointer(
-                  child: AnimatedOpacity(
-                duration: const Duration(milliseconds: 150),
-                curve: Curves.easeOutCubic,
-                opacity: snapshot.hasData ? 0 : 1,
-                onEnd: () => setState(() => _hidden = true),
-                child: const ColoredBox(
-                  color: Color(0xff141414),
-                  child: Center(child: _Mark(size: 78, loop: true)),
+                child: AnimatedOpacity(
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  opacity: ready ? 0 : 1,
+                  onEnd: () {
+                    if (mounted && ready) setState(() => _hidden = true);
+                  },
+                  child: const ColoredBox(
+                    key: ValueKey('moze-startup-cover'),
+                    color: Color(0xff141414),
+                    child: Center(child: _Mark(size: 84, loop: true)),
+                  ),
                 ),
-              )),
+              ),
           ]);
         },
       ),
@@ -137,8 +182,8 @@ class _Logo extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final phase = clock.value;
-    final lift = 1 - math.cos(phase * 2 * math.pi);
-    final blink = (1 - (phase - .34).abs() * 18).clamp(0.0, 1.0);
+    final lift = 1.5 * (1 - math.cos(phase * 2 * math.pi));
+    final blink = (1 - (phase - .16).abs() * 18).clamp(0.0, 1.0);
     final paint = Paint()..color = const Color(0xff142131);
     canvas.save();
     canvas.scale(size.width / 68);

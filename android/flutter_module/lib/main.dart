@@ -212,14 +212,22 @@ Future<void> main() async {
     if (kDebugMode && details.stack != null)
       debugPrintStack(stackTrace: details.stack);
   };
-  runApp(MozeStartup(load: () async {
+  final home = Completer<void>();
+  void reveal() {
+    if (!home.isCompleted) home.complete();
+  }
+  runApp(MozeStartup(homeReady: home.future, load: () async {
     final (_, page) = await (
       MozeAssets.initialize(rootBundle),
       Platform.isAndroid
           ? _native.invokeMethod<String>('getFlutterWindow')
           : Future<String?>.value(),
     ).wait.timeout(const Duration(seconds: 8));
-    return OpenMausBotApp(window: page == null ? null : jsonDecode(page) as Map<String, Object?>);
+    if (page != null) {
+      reveal();
+      return OpenMausBotApp(window: jsonDecode(page) as Map<String, Object?>);
+    }
+    return OpenMausBotApp(onHomeReady: reveal);
   }));
 }
 
@@ -232,7 +240,8 @@ bool? _confirmedToolCalls(Object? value) => switch (value) {
     };
 
 class OpenMausBotApp extends StatefulWidget {
-  const OpenMausBotApp({this.window, super.key});
+  const OpenMausBotApp({this.window, this.onHomeReady, super.key});
+  final VoidCallback? onHomeReady;
   final Map<String, Object?>? window;
 
   @override
@@ -334,6 +343,7 @@ class _OpenMausBotAppState extends State<OpenMausBotApp>
   @override
   Widget build(BuildContext context) {
     final shell = HomeShell(
+        onHomeReady: widget.onHomeReady,
         window: widget.window,
         onThemeChanged: _setAppearance,
         appearanceMode: _mode,
@@ -733,8 +743,9 @@ class _HomePinnedBoardState extends State<_HomePinnedBoard>
 }
 
 class HomeShell extends StatefulWidget {
+  final VoidCallback? onHomeReady;
   const HomeShell(
-      {this.window, required this.onThemeChanged,
+      {this.window, this.onHomeReady, required this.onThemeChanged,
       required this.appearanceMode,
       required this.language,
       required this.onLanguageChanged,
@@ -843,6 +854,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       _desktopChat = null;
       _clearWorkspaceSurfaces();
     });
+    _revealHomeIfReady(direct: true);
   }
 
   void _clearWorkspaceSurfaces() {
@@ -1023,7 +1035,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       }
       unawaited(_refresh());
     });
-    _applyLaunchRoute();
+    unawaited(_applyLaunchRoute().whenComplete(() {
+      _routeResolved = true;
+      _revealHomeIfReady();
+    }));
   }
 
   @override
@@ -1137,6 +1152,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
+  bool _routeResolved = false;
+  bool _revealed = false;
+
+  void _revealHomeIfReady({bool direct = false}) {
+    if (!mounted || _revealed || widget.onHomeReady == null) return;
+    if (!direct && (!_routeResolved || _loading || _brainSwitching)) return;
+    final request = _homeRequest;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _revealed) return;
+      if (!direct && (request != _homeRequest || _loading || _brainSwitching)) return;
+      _revealed = true;
+      widget.onHomeReady?.call();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   Future<void> _applyLaunchRoute() async {
     try {
       final launch =
@@ -1152,6 +1183,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       final botId = launch['botId'] as String?;
       final groupId = launch['groupId'] as String?;
       final threadId = launch['threadId'] as String?;
+      // A welcome dialog or notification must remain usable even offline.
+      if (launch['showWelcome'] == true || launch['newBot'] == true ||
+          [botId, groupId, surface, page, settingsPage].any((v) => v?.isNotEmpty == true)) {
+        _revealHomeIfReady(direct: true);
+      }
       if (botId != null && botId.isNotEmpty) {
         await _openChat(botId, threadId);
       } else if (groupId != null && groupId.isNotEmpty) {
@@ -1246,7 +1282,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         });
         return;
       }
-      if (!isMacMode && bots.isEmpty && (!running || error != null) && _coldRetries < _retryMs.length) {
+      if (!isMacMode && bots.isEmpty &&
+          (!running || error != null || value?['loading'] == true) &&
+          _coldRetries < _retryMs.length) {
         _coldRetries++;
         setState(() {
           _snapshot = value ?? _snapshot;
@@ -1310,6 +1348,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         _loading = false;
         _error = error.message ?? 'Home could not be loaded.';
       });
+    } finally {
+      if (current()) _revealHomeIfReady();
     }
   }
 

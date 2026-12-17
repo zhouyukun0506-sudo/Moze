@@ -180,4 +180,98 @@ void main() {
     expect(find.text('Light'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+  const cover = ValueKey('moze-startup-cover');
+  Future<void> start(WidgetTester tester, Future<Object?> Function() home,
+      {Map<String, Object?>? launch}) async {
+    const events =
+        MethodChannel('com.openmausbot.android/frontend/chat-events');
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(events, null));
+    messenger.setMockMethodCallHandler(native, (call) async {
+      switch (call.method) {
+        case 'getLaunchTarget':
+          return launch;
+        case 'getHomeSnapshot':
+          return home();
+        case 'getLanguage':
+          return 'en';
+        case 'getAppearance':
+          return {'mode': 'dark'};
+        default:
+          return null;
+      }
+    });
+    final ready = Completer<void>();
+    await tester.pumpWidget(MozeStartup(
+      homeReady: ready.future,
+      load: () async => OpenMausBotApp(onHomeReady: () => ready.complete()),
+    ));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump();
+    }
+  }
+
+  testWidgets('home stays covered through cold retries until assistants paint',
+      (tester) async {
+    final bots = Completer<Object?>();
+    var reads = 0;
+    await start(tester, () async {
+      if (++reads == 1) return {'running': true, 'loading': true, 'bots': []};
+      return bots.future;
+    });
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.pump(const Duration(seconds: 2));
+    expect(reads, 2);
+    expect(find.byKey(cover), findsOneWidget);
+    bots.complete({
+      'running': true,
+      'bots': [
+        {'id': 'a', 'name': 'Test Assistant'}
+      ],
+      'threads': []
+    });
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Test Assistant'), findsWidgets);
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(find.byKey(cover), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an empty loaded workspace can open after the short intro',
+      (tester) async {
+    await start(tester, () async => {'running': true, 'bots': []});
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.byKey(cover), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 210));
+    await tester.pump();
+    expect(find.byKey(cover), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a hung home cannot block access indefinitely', (tester) async {
+    final pending = Completer<Object?>();
+    await start(tester, () => pending.future);
+    await tester.pump(const Duration(seconds: 12));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(find.byKey(cover), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    pending.complete(null);
+  });
+
+  testWidgets('first-use guide is available while the server warms up',
+      (tester) async {
+    final pending = Completer<Object?>();
+    await start(tester, () => pending.future, launch: {'showWelcome': true});
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(find.byType(MozeWelcome), findsOneWidget);
+    expect(find.byKey(cover), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    pending.complete(null);
+  });
 }
