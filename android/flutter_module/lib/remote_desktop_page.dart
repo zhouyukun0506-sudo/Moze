@@ -8,15 +8,22 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_icon.dart';
+import 'features/v070/island_shell_700.dart';
 import 'remote_keyboard.dart';
+import 'remote_two_finger_gesture.dart';
 import 'remote_edit.dart';
 import 'remote_file_transfer.dart';
 import 'remote_session_controls_501.dart';
 import 'widgets/moze_privacy_curtain.dart';
+import 'widgets/moze_liquid_surface.dart';
+import 'workspace_scope.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
-const _desktopStream = EventChannel('com.openmausbot.android/frontend/desktop-stream');
-const _desktopVideoEvents = EventChannel('com.openmausbot.android/frontend/desktop-video-events');
+const _desktopStream =
+    EventChannel('com.openmausbot.android/frontend/desktop-stream');
+const _desktopVideoEvents =
+    EventChannel('com.openmausbot.android/frontend/desktop-video-events');
 
 String _t(BuildContext context, String english, String chinese) =>
     Localizations.localeOf(context).languageCode.toLowerCase().startsWith('zh')
@@ -25,20 +32,22 @@ String _t(BuildContext context, String english, String chinese) =>
 
 /// A selected Mac is a binding, not a preference. Never substitute another
 /// paired device merely because a connection expired or a list was reordered.
-Future<Map<String, Object?>?> chooseDesktopTarget(
-    BuildContext context,
-    Map<String, Object?>? workspace,
-    List<Map<String, Object?>> computers, {String? displayedId}) async {
+Future<Map<String, Object?>?> chooseDesktopTarget(BuildContext context,
+    Map<String, Object?>? workspace, List<Map<String, Object?>> computers,
+    {String? displayedId}) async {
   final mode = workspace?['mode'];
   final id = workspace?['id']?.toString();
   // A one-tap shortcut is bound to the ID that was visible when tapped.
   // If the pairing changed in the meantime, never fall through to another Mac.
   if (displayedId != null) {
     final matches = computers.where((c) => c['id'] == displayedId);
-    if (displayedId.isNotEmpty && (mode == 'local' || mode == 'mac' && id == displayedId) &&
-        matches.length == 1 && matches.single['online'] == true) return matches.single;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(_t(context,
-        'Selected Mac unavailable. Check Devices.', '所选电脑暂不可用，请检查设备。'))));
+    if (displayedId.isNotEmpty &&
+        (mode == 'local' || mode == 'mac' && id == displayedId) &&
+        matches.length == 1 &&
+        matches.single['online'] == true) return matches.single;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+        content: Text(_t(context, 'Selected Mac unavailable. Check Devices.',
+            '所选电脑暂不可用，请检查设备。'))));
     return null;
   }
   if (mode == 'mac' && id != null && id.isNotEmpty) {
@@ -64,7 +73,8 @@ Future<Map<String, Object?>?> chooseDesktopTarget(
           if ((computer['id']?.toString() ?? '').isNotEmpty)
             ListTile(
               key: ValueKey('remote-pick-${computer['id']}'),
-              title: Text('${computer['label'] ?? computer['serverName'] ?? 'Mac'}'),
+              title: Text(
+                  '${computer['label'] ?? computer['serverName'] ?? 'Mac'}'),
               subtitle: Text(computer['online'] == true
                   ? '${computer['address'] ?? _t(sheet, 'Online', '在线')}'
                   : _t(sheet, 'Offline', '离线')),
@@ -83,11 +93,14 @@ Future<Map<String, Object?>?> chooseDesktopTarget(
 /// gestures through the already-paired Companion connection. No second app is
 /// installed and no public listener is added.
 class RemoteDesktopPage extends StatefulWidget {
+  /// Open remote desktop pages in this process (switch preview impact).
+  static int activeSessions = 0;
   const RemoteDesktopPage({
     required this.computer,
     this.embedded = false,
     this.onExit,
     this.onOpenDevices,
+    this.clock,
     super.key,
   });
 
@@ -95,6 +108,11 @@ class RemoteDesktopPage extends StatefulWidget {
   final bool embedded;
   final VoidCallback? onExit;
   final VoidCallback? onOpenDevices;
+
+  /// Monotonic session time used for input latency and link-quality windows.
+  /// Defaults to the page's own stopwatch; tests can pass a replayable clock.
+  @visibleForTesting
+  final Duration Function()? clock;
 
   @override
   State<RemoteDesktopPage> createState() => _RemoteDesktopPageState();
@@ -106,16 +124,35 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   final Map<int, Offset> _pointers = <int, Offset>{};
   final List<Map<String, Object?>> _pending = <Map<String, Object?>>[];
   final _receipts = Map<Map<String, Object?>, Completer<bool>>.identity();
+  final _frameImage = ValueNotifier<ui.Image?>(null);
+  late final RemoteLinkStatus _linkStatus = RemoteLinkStatus();
+  bool _inputNoticeCooling = false;
+  Timer? _inputNoticeCooldown;
+  Timer? _statusTick;
+  int _flushToken = 0;
+  int _activeFlush = 0;
+  List<Map<String, Object?>>? _inFlightBatch;
+  bool _controlRevoked = false;
+  bool _sessionMayHoldInput = false;
+  bool _inputSessionRegistered = false;
+  String _inputSession = '';
+  // The accepted picture and all queued input must belong to the same input
+  // session. A frame from a previous switch/reconnect never unlocks input.
+  String _frameSession = '';
+  bool _sessionHasFrame = false;
+  Size? _metricsSize;
+  static const _inputRequestTimeout = Duration(seconds: 12);
 
   Map<String, Object?> _info = const {};
-  ui.Image? _uiImage;
   Map<Object?, Object?>? _queuedFrame;
   bool _decoding = false;
   int? _textureId;
   int _streamMaxWidth = 2560;
   final _linkQuality = RemoteLinkQuality();
   final _sessionClock = Stopwatch()..start();
+  Duration get _now => widget.clock?.call() ?? _sessionClock.elapsed;
   bool _autoQuality = false;
+  int? _lastVideoSeq;
   bool _privacyMask = false;
   Timer? _qualityIdle;
   String _customKey = 'tab';
@@ -139,6 +176,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   Timer? _staleVideoTimer;
   bool get _pictureReady => !_privacyMask && _streaming && !_waitingForFrame;
   Rect _imageRect = Rect.zero;
+  bool _keyboardPannable = false;
   double _viewportAspect = 9 / 16;
   bool _streaming = false;
   bool _frameBusy = false;
@@ -163,14 +201,15 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   bool _fitPhoneAspect = true;
   BoxFit _fit = BoxFit.contain;
   double _zoom = 1;
-  double _pinchBase = 1;
-  double _pinchDistance = 0;
   Offset _pan = Offset.zero;
   bool _pinching = false;
+  TwoFingerGestureTracker? _twoFingerTracker;
+  bool _multiTouchHold = false;
+  int _textFailStreak = 0;
   bool _selectingWindow = false;
   Timer? _videoRecovery;
   int _retries = 0;
-  final _queuedAt = Map<Map<String, Object?>, Stopwatch>.identity();
+  final _queuedAt = Map<Map<String, Object?>, Duration>.identity();
   bool _loadingWindows = false;
   Timer? _flushTimer;
   Timer? _fpsTimer;
@@ -202,17 +241,98 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   Timer? _holdTimer;
   Offset? _tapRing;
   Timer? _tapRingTimer;
-  bool _hudExpanded = true;
+  bool _hudExpanded = false;
+  bool _windowsOpen = false;
   bool _showShortcuts = false;
   bool _showKeyboard = false;
+  int _inlineUploadSession = 0;
+  List<Map>? _inlineUploadFiles;
+  String? _inlineUploadResumePendingId;
+  bool _uploadCollapsed = false;
+  bool _uploadIslandRegistered = false;
+  MozeRemoteTransferSnapshot? _transferSnapshot;
+  final FocusNode _statusExpandFocus =
+      FocusNode(debugLabel: 'remote-status-expand');
+  final FocusNode _statusPanelFocus =
+      FocusNode(debugLabel: 'remote-status-panel');
+  final FocusNode _uploadActionFocus =
+      FocusNode(debugLabel: 'remote-upload-action');
   RemoteEditSession? _session;
   Timer? _probeTimer;
+  Timer? _editorReads;
   int _probeId = 0;
+
+  Future<RemoteEditorSnapshot?> _readEditor() async {
+    final target = _target;
+    final seq = _keySequence;
+    final id = _computerId;
+    final generation = _generation;
+    final session = _session;
+    if (target == null ||
+        _secure ||
+        !_inputReady ||
+        !_foreground ||
+        _probing ||
+        _entering ||
+        session == null ||
+        session.paused) return null;
+    try {
+      final response = await _frontend
+          .invokeMapMethod<String, Object?>('sendComputerDesktopInput', {
+        'id': id,
+        'events': [
+          {'type': 'readEditor', 'target': target, 'seq': seq},
+        ]
+      }).timeout(const Duration(seconds: 2));
+      if (!mounted ||
+          !_inputReady ||
+          !_foreground ||
+          _secure ||
+          _target != target ||
+          _generation != generation ||
+          _computerId != id ||
+          seq != _keySequence ||
+          _session != session ||
+          _probing ||
+          _entering) return null;
+      final result = classifyRemoteInputOutcome(response, 1);
+      return result.full
+          ? RemoteEditorSnapshot.parse(result.editor, target, seq)
+          : null;
+    } on PlatformException catch (error) {
+      if (mounted &&
+          session == _session &&
+          generation == _generation &&
+          _isControlError(error)) {
+        _handleControlFailure(error);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _watchEditor() {
+    _editorReads?.cancel();
+    final session = _session;
+    if (session == null || session.read == null) return;
+    _editorReads = Timer.periodic(const Duration(milliseconds: 650), (_) {
+      if (_showKeyboard &&
+          !_sendBusy &&
+          _pending.isEmpty &&
+          !_blocked &&
+          !_entering &&
+          _session == session) unawaited(session.refresh());
+    });
+  }
+
   int _keySequence = 0;
   String? _target;
   bool _secure = false;
   bool _probing = false;
   bool _entering = false;
+  RemoteEditSession? _returnPending;
+  double? _keyboardAnchor;
   bool _blocked = false;
   bool _liveWithoutSnapshot = false;
   final _probes = Map<Map<String, Object?>, Completer<Map?>>.identity();
@@ -220,28 +340,40 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   void _cancelProbe() {
     _probeTimer?.cancel();
     _probeId++;
+    _returnPending = null;
     _probing = false;
   }
 
   void _closeKeyboard() {
     _cancelProbe();
     _showKeyboard = false;
-    if (_session?.dirty != true && _session?.busy != true) {
+    _editorReads?.cancel();
+    if (_session?.dirty != true &&
+        _session?.busy != true &&
+        _session?.composing != true) {
       _session?.dispose();
       _session = null;
     }
   }
 
   void _toggleKeyboard() {
-    if (!_showKeyboard && !_pictureReady) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(_t(context,
-        'Waiting for a fresh frame.', '画面暂停，收到新画面后可输入。'))));
-      return;
-    }
     if (_showKeyboard) {
       setState(_closeKeyboard);
-    } else if (_session != null) {
+      return;
+    }
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
+    if (!_pictureReady) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+          content: Text(
+              _t(context, 'Waiting for a fresh frame.', '画面暂停，收到新画面后可输入。'))));
+      return;
+    }
+    if (_session != null) {
       setState(() => _showKeyboard = true);
+      _watchEditor();
     } else {
       unawaited(_openKeyboard());
     }
@@ -251,30 +383,80 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       {bool useLive = false}) async {
     if (_probing || _entering || session.busy) return;
     if (session.dirty) {
-      final discard = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
-        title: Text(useLive
-            ? _t(context, 'Switch to live input?', '改用实时输入？')
-            : _t(context, 'Reload from Mac?', '重新读取 Mac 文字？')),
-        content: Text(useLive
-            ? _t(context, 'Unsynced edits will not be resent. Copy them first if needed.',
-                '未同步的修改不会重发。如需保留，请先复制。')
-            : _t(context, 'This replaces unsynced phone edits. Copy them first if needed.',
-                '手机上未同步的修改会被替换。如需保留，请先复制。')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(_t(context, 'Cancel', '取消'))),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: Text(useLive
-              ? _t(context, 'Use live input', '使用实时输入')
-              : _t(context, 'Reload', '重载'))),
-        ]));
+      final discard = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+                  title: Text(useLive
+                      ? _t(context, 'Switch to live input?', '改用实时输入？')
+                      : _t(context, 'Reload from Mac?', '重新读取 Mac 文字？')),
+                  content: Text(useLive
+                      ? _t(
+                          context,
+                          'Unsynced edits will not be resent. Copy them first if needed.',
+                          '未同步的修改不会重发。如需保留，请先复制。')
+                      : _t(
+                          context,
+                          'This replaces unsynced phone edits. Copy them first if needed.',
+                          '手机上未同步的修改会被替换。如需保留，请先复制。')),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: Text(_t(context, 'Cancel', '取消'))),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: Text(useLive
+                            ? _t(context, 'Use live input', '使用实时输入')
+                            : _t(context, 'Reload', '重载'))),
+                  ]));
       if (discard != true || !mounted || session != _session) return;
     }
     await _openKeyboard(forceLive: useLive);
   }
 
   Future<void> _macReturn(RemoteEditSession session) async {
-    if (session.busy || session.paused || session.dirty || _entering || _probing) return;
+    if (!_inputReady ||
+        !_foreground ||
+        _blocked ||
+        _probing ||
+        _entering ||
+        session != _session ||
+        !_showKeyboard ||
+        _returnPending != null ||
+        session.composing ||
+        session.paused ||
+        session.awaitingMac) return;
+    final ticket = _probeId;
+    final generation = _generation;
+    final target = _target;
+    final value = session.controller.value;
+    setState(() => _returnPending = session);
+    final confirmed = await session.confirmForReturn();
+    if (!mounted || _returnPending != session) return;
+    setState(() => _returnPending = null);
+    if (session != _session ||
+        ticket != _probeId ||
+        generation != _generation ||
+        target != _target ||
+        !_showKeyboard ||
+        !_inputReady ||
+        !_foreground ||
+        _blocked ||
+        _probing ||
+        session.paused ||
+        value != session.controller.value) return;
+    if (!confirmed || session.dirty || session.busy || session.awaitingMac) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+          content: Text(_t(context, 'Text not confirmed. Return was not sent.',
+              '文字还未确认，未发送回车。'))));
+      return;
+    }
     setState(() => _entering = true);
-    final ok = await _sendGuarded({'type': 'key', 'key': 'return', 'checkValue': true});
+    final ok = await _sendGuarded({
+      'type': 'key',
+      'key': 'return',
+      'checkValue': true,
+      if (session.revision != null) 'revision': session.revision
+    });
     if (!mounted) return;
     setState(() => _entering = false);
     if (session != _session) return;
@@ -287,28 +469,43 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   Future<void> _openKeyboard({Offset? tap, bool forceLive = false}) async {
     if (!mounted || !_pictureReady) return;
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
     _cancelProbe();
     final ticket = _probeId;
-    final event = <String, Object?>{'type': 'openEditor',
-      if (tap != null) ...{'auto': true, 'x': tap.dx, 'y': tap.dy}};
+    final event = <String, Object?>{
+      'type': 'openEditor',
+      if (tap != null) ...{'auto': true, 'x': tap.dx, 'y': tap.dy}
+    };
     final receipt = Completer<Map?>();
     _probes[event] = receipt;
     setState(() => _probing = true);
     _queueImmediate(event);
-    final info = await receipt.future.timeout(const Duration(seconds: 3), onTimeout: () => null);
+    final info = await receipt.future
+        .timeout(const Duration(seconds: 3), onTimeout: () => null);
     if (!mounted || ticket != _probeId) return;
     setState(() => _probing = false);
     final mode = info?['mode'];
     final target = info?['target'];
     final validTarget = target is String && target.isNotEmpty;
-    if (info == null || mode == 'unavailable' ||
-        (tap != null && (mode != 'sync' &&
-            !(mode == 'live' && info['reason'] == 'text_unavailable' &&
-              info['secure'] != true && validTarget))) ||
+    if (info == null ||
+        mode == 'unavailable' ||
+        (tap != null &&
+            (mode != 'sync' &&
+                !(mode == 'live' &&
+                    info['reason'] == 'text_unavailable' &&
+                    info['secure'] != true &&
+                    validTarget))) ||
         (forceLive && !validTarget)) {
       if (tap == null) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-          content: Text(info == null ? _t(context, 'Mac did not confirm. Tap Keyboard to retry.', 'Mac 未响应，点键盘重试。') : _t(context, 'Click a Mac field and try again.', '请点 Mac 输入框，再打开键盘。'))));
+            content: Text(info == null
+                ? _t(context, 'Mac did not confirm. Tap Keyboard to retry.',
+                    'Mac 未响应，点键盘重试。')
+                : _t(context, 'Click a Mac field and try again.',
+                    '请点 Mac 输入框，再打开键盘。'))));
       }
       return;
     }
@@ -316,6 +513,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     final start = info['start'];
     final count = info['count'];
     setState(() {
+      if (!_showKeyboard) _keyboardAnchor = (tap ?? _cursor)?.dy;
       _target = validTarget ? target : null;
       _liveWithoutSnapshot = forceLive || info['reason'] == 'text_unavailable';
       _keySequence = 0;
@@ -323,60 +521,447 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _blocked = false;
       _session?.dispose();
       _session = null;
-      if (!forceLive && !_secure && _target != null && mode == 'sync' && text is String &&
-          start is int && count is int && start >= 0 && count >= 0 && start + count <= text.length &&
+      if (!forceLive &&
+          !_secure &&
+          _target != null &&
+          mode == 'sync' &&
+          text is String &&
+          start is int &&
+          count is int &&
+          start >= 0 &&
+          count >= 0 &&
+          start + count <= text.length &&
           _keyboard.text.isEmpty) {
-        _session = RemoteEditSession(info['app'] as String? ?? 'Mac',
-            TextEditingValue(text: text, selection: TextSelection(baseOffset: start, extentOffset: start + count)),
-            _sendGuarded);
+        _session = RemoteEditSession(
+            info['app'] as String? ?? 'Mac',
+            TextEditingValue(
+                text: text,
+                selection: TextSelection(
+                    baseOffset: start, extentOffset: start + count)),
+            _sendGuarded,
+            read: info['canReadBack'] == true ? _readEditor : null);
       }
+      _watchEditor();
+      _windowsOpen = false;
       _showShortcuts = false;
       _showKeyboard = true;
+      _hudExpanded = false;
+      _uploadCollapsed = true;
     });
+    MozeV070IslandCoordinator.shared.close(_statusIslandId);
+    if (_inlineUploadFiles != null) {
+      MozeV070IslandCoordinator.shared.close(_uploadIslandId);
+    }
   }
 
   Future<bool> _sendGuarded(Map<String, Object?> event) async {
     if (_blocked || _probing) return false;
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return false;
+    }
     final target = _target;
     final secure = _secure;
     final ok = await _sendKeyboardEvent({
       ...event,
-      if (target != null) ...{'target': target, 'seq': ++_keySequence},
+      if (target != null) ...{'target': target},
     });
-    if (mounted && !ok && target == _target) {
-      if (!secure && event['type'] == 'text' && _keyboard.text.length < 48000) {
-        _keyboard.text += event['text'] as String;
+    if (mounted && !ok && target == _target && event['type'] != 'edit') {
+      final checked = event['checkValue'] == true || secure || event['type'] != 'text';
+      _textFailStreak++;
+      if (checked || _textFailStreak >= 3) {
+        _textFailStreak = 0;
+        setState(() => _blocked = true);
       }
-      setState(() => _blocked = true);
+    } else if (mounted && ok) {
+      _textFailStreak = 0;
     }
     return ok;
   }
 
-  void _afterClick(Offset tap) {
+  Future<void> _afterClick(Offset tap, Map<String, Object?> click) async {
     _cancelProbe();
-    if (_showShortcuts || _keyboard.text.isNotEmpty || _session?.paused == true || _entering) return;
-    if (_session?.dirty == true || _session?.busy == true) {
-      _session?.pause();
+    final session = _session;
+    if (_showKeyboard && session != null && session.read != null) {
+      // Keep the same input connection. Read the caret only after the Mac
+      // received this click. Never reopen an unrelated field automatically.
+      final ticket = _probeId;
+      session.invalidateCursor();
+      final ok = await _sendKeyboardEvent(click);
+      if (ok &&
+          mounted &&
+          ticket == _probeId &&
+          session == _session &&
+          _showKeyboard &&
+          _foreground &&
+          _inputReady &&
+          !_entering) {
+        await session.refresh();
+      }
       return;
     }
+    _queueImmediate(click);
+    if (_showShortcuts ||
+        _windowsOpen ||
+        _keyboard.text.isNotEmpty ||
+        _session?.paused == true ||
+        _entering) return;
+    if (_session?.dirty == true ||
+        _session?.busy == true ||
+        _session?.composing == true) {
+      // A click alone does not mean the editor changed. Let the token and
+      // the host focus check decide, preserving the in-flight draft.
+      return;
+    }
+    // Text-only fields keep the same live channel while repositioning.
+    // A different target is rejected by the host and needs explicit refocus.
+    if (_showKeyboard && _target != null && session == null && !_secure) return;
     if (_showKeyboard) setState(_closeKeyboard);
-    _probeTimer = Timer(const Duration(milliseconds: 180), () => unawaited(_openKeyboard(tap: tap)));
+    _probeTimer = Timer(const Duration(milliseconds: 115),
+        () => unawaited(_openKeyboard(tap: tap)));
   }
 
   String get _computerId => '${widget.computer['id'] ?? ''}';
-  String get _label => '${widget.computer['label'] ?? widget.computer['serverName'] ?? 'Mac'}';
+  String get _label =>
+      '${widget.computer['label'] ?? widget.computer['serverName'] ?? 'Mac'}';
+  String get _statusIslandId => 'remote-status:$_computerId';
+  String get _uploadIslandId => 'remote-transfer:$_computerId';
   bool get _screenGranted => _info['screenRecording'] == true;
   bool get _accessibilityGranted => _info['accessibility'] == true;
-  bool get _permissionsReady => _screenGranted && _accessibilityGranted;
+  bool get _hostControlAllowed {
+    final value = _info['controlAvailable'];
+    return value is bool ? value : _accessibilityGranted;
+  }
+
+  bool get _pictureAllowed => _screenGranted && _info['running'] == true;
+  bool get _controlAvailable =>
+      _info.isNotEmpty &&
+      _errorText == null &&
+      _accessibilityGranted &&
+      _hostControlAllowed &&
+      !_controlRevoked;
+  RemoteControlState get _controlState {
+    if (_errorText != null || _errorCode != null) {
+      return RemoteControlState.unavailable;
+    }
+    if (_info.isEmpty) return RemoteControlState.checking;
+    if (!_accessibilityGranted) return RemoteControlState.accessibilityDenied;
+    if (!_hostControlAllowed || _controlRevoked)
+      return RemoteControlState.revoked;
+    return RemoteControlState.available;
+  }
+
+  String _newInputSession() {
+    final random = math.Random();
+    return List.generate(
+            4,
+            (_) =>
+                random.nextInt(0x100000000).toRadixString(16).padLeft(8, '0'))
+        .join();
+  }
+
+  void _beginInputSession() {
+    _inputSession = _newInputSession();
+    _inputSessionRegistered = false;
+    _sessionMayHoldInput = false;
+    _frameSession = '';
+    _sessionHasFrame = false;
+    _lastVideoSeq = null;
+  }
+
+  void _syncLinkStatus() {
+    final RemotePictureState picture;
+    if (_privacyMask) {
+      picture = RemotePictureState.privacy;
+    } else if (_streaming && !_waitingForFrame) {
+      picture = RemotePictureState.live;
+    } else if (_streaming) {
+      picture = _sessionHasFrame
+          ? RemotePictureState.stale
+          : RemotePictureState.connecting;
+    } else if (_errorText != null || _errorCode != null) {
+      picture = RemotePictureState.unavailable;
+    } else if (_info.isNotEmpty &&
+        (!_screenGranted || _info['running'] != true)) {
+      picture = RemotePictureState.unavailable;
+    } else {
+      picture = RemotePictureState.paused;
+    }
+    _linkStatus.setPicture(
+      state: picture,
+      codec: _codecLabel,
+      fps: _fps,
+      width: _frameWidth,
+      height: _frameHeight,
+      rttMs: _inputRtt,
+    );
+    _linkStatus.setControl(_controlState);
+  }
+
+  String _controlRestoreHint() {
+    if (_controlState == RemoteControlState.accessibilityDenied) {
+      return _t(
+          context,
+          'Control is off. On the Mac: System Settings → Privacy & Security → Accessibility → turn on Moze.',
+          '控制不可用。请在 Mac 上前往「系统设置 → 隐私与安全性 → 辅助功能」打开 Moze。');
+    }
+    return _t(
+        context,
+        'Control permission was revoked. On the Mac: open Remote access and allow control for this phone.',
+        '控制权限已撤销。请在 Mac 上打开「远程访问」，为本机重新开启控制输入。');
+  }
+
+  String _transferSize(int size) => size < 1024
+      ? '$size B'
+      : size < 1048576
+          ? '${(size / 1024).toStringAsFixed(1)} KiB'
+          : '${(size / 1048576).toStringAsFixed(1)} MiB';
+
+  String _transferSummary(BuildContext context) {
+    final transfer = _transferSnapshot;
+    if (transfer == null) return '';
+    final total = transfer.totalCount;
+    final saved = transfer.savedCount;
+    if (transfer.busy && transfer.cancelling) {
+      return _t(context, 'Stopping transfer…', '正在停止传输…');
+    }
+    if (!transfer.busy && transfer.cancelling) {
+      return _t(
+          context, 'Stopped · saved $saved/$total', '已停止 · 已保存 $saved/$total');
+    }
+    switch (transfer.phase) {
+      case MozeRemoteTransferPhase.waiting:
+        return _t(context, 'Ready · $total file${total == 1 ? '' : 's'}',
+            '待确认 · $total 个文件');
+      case MozeRemoteTransferPhase.completed:
+        return _t(context, 'Saved $saved/$total', '已保存 $saved/$total');
+      case MozeRemoteTransferPhase.partial:
+        return _t(context, 'Saved $saved/$total · needs attention',
+            '已保存 $saved/$total · 需处理');
+      case MozeRemoteTransferPhase.interrupted:
+        return _t(context, 'Transfer interrupted · $saved/$total',
+            '传输中断 · $saved/$total');
+      case MozeRemoteTransferPhase.uploading:
+        if (_privacyMask) {
+          return _t(context, 'Transferring $saved/$total files',
+              '正在传输 $saved/$total 个文件');
+        }
+        final active = transfer.activeItem;
+        if (active == null) {
+          return _t(context, 'Uploading $saved/$total', '正在上传 $saved/$total');
+        }
+        if (active.progressUnavailable) {
+          return _t(context, '${active.name} · waiting for receipt',
+              '${active.name} · 等待回执');
+        }
+        return '${active.name} · ${_transferSize(active.bytes)}'
+            '${active.size == null ? '' : ' / ${_transferSize(active.size!)}'}';
+    }
+  }
+
+  String _picturePermissionLabel(BuildContext context) {
+    if (_privacyMask) return _t(context, 'Picture · private', '画面 · 隐私暂停');
+    if (_screenGranted) return _t(context, 'Picture · allowed', '画面 · 已授权');
+    return _t(context, 'Picture · not granted', '画面 · 未授权');
+  }
+
+  String _inputPermissionLabel(BuildContext context) {
+    return switch (_controlState) {
+      RemoteControlState.available => _t(context, 'Input · allowed', '输入 · 可用'),
+      RemoteControlState.checking =>
+        _t(context, 'Input · checking', '输入 · 检查中'),
+      RemoteControlState.accessibilityDenied =>
+        _t(context, 'Input · Mac permission off', '输入 · Mac 未授权'),
+      RemoteControlState.revoked => _t(context, 'Input · revoked', '输入 · 已撤销'),
+      RemoteControlState.unavailable =>
+        _t(context, 'Input · unavailable', '输入 · 不可用'),
+    };
+  }
+
+  bool _allowInputNotice({bool force = false}) {
+    if (!force && _inputNoticeCooling) return false;
+    _inputNoticeCooldown?.cancel();
+    _inputNoticeCooling = true;
+    _inputNoticeCooldown = Timer(const Duration(milliseconds: 1800), () {
+      _inputNoticeCooling = false;
+    });
+    return true;
+  }
+
+  void _showInputNotice(String message, {bool force = false}) {
+    if (!mounted) return;
+    if (!_allowInputNotice(force: force)) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  void _notifyControlBlocked() {
+    _showInputNotice(_controlRestoreHint());
+  }
+
+  bool _isControlError(PlatformException error) => const {
+        'computer_permission',
+        'computer_accessibility',
+        'computer_control_revoked',
+      }.contains(error.code);
+
+  bool _isTimeoutError(PlatformException error) {
+    final text = '${error.code} ${error.message ?? ''}'.toLowerCase();
+    return text.contains('timeout') ||
+        text.contains('timed out') ||
+        text.contains('超时');
+  }
+
+  void _handleControlFailure(PlatformException error) {
+    final message = error.message ?? '';
+    final lower = message.toLowerCase();
+    final accessibility = error.code == 'computer_accessibility' ||
+        lower.contains('accessibility') ||
+        message.contains('辅助功能');
+    _releaseActiveDrag(notifyUi: false, notifyHost: false);
+    _discardInput();
+    if (accessibility) {
+      _info = {..._info, 'accessibility': false};
+      _controlRevoked = false;
+    } else {
+      _controlRevoked = true;
+    }
+    _syncLinkStatus();
+    if (mounted) setState(() {});
+    _showInputNotice(_controlRestoreHint());
+  }
+
+  void _noteConfirmed(Duration rtt, int applied, int total) {
+    _linkStatus.noteConfirmed(
+      at: DateTime.now(),
+      rttMs: rtt.inMilliseconds,
+      applied: applied,
+      total: total,
+    );
+    _statusTick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) _linkStatus.tick();
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    RemoteDesktopPage.activeSessions++;
+    _inputSession = _newInputSession();
     WidgetsBinding.instance.addObserver(this);
+    MozeV070IslandCoordinator.shared.register(_statusIslandId);
+    MozeV070IslandCoordinator.shared.addListener(_handleIslandChange);
+    MozeRemoteTransferMonitor.shared.addListener(_handleTransferChange);
+    _transferSnapshot =
+        MozeRemoteTransferMonitor.shared.snapshot?.deviceId == _computerId
+            ? MozeRemoteTransferMonitor.shared.snapshot
+            : null;
+    _syncLinkStatus();
     unawaited(_loadInfo());
   }
 
-  void _releaseActiveDrag({bool notifyUi = false}) {
+  void _handleIslandChange() {
+    if (!mounted) return;
+    final islands = MozeV070IslandCoordinator.shared;
+    final active = islands.activeId;
+    final collapseStatus =
+        active != null && active != _statusIslandId && _hudExpanded;
+    final collapseUpload = active != null &&
+        active != _uploadIslandId &&
+        _inlineUploadFiles != null &&
+        !_uploadCollapsed;
+    if (!collapseStatus && !collapseUpload) return;
+    setState(() {
+      if (collapseStatus) _hudExpanded = false;
+      if (collapseUpload) _uploadCollapsed = true;
+    });
+  }
+
+  void _handleTransferChange() {
+    if (!mounted) return;
+    final snapshot = MozeRemoteTransferMonitor.shared.snapshot;
+    final mine = snapshot?.deviceId == _computerId ? snapshot : null;
+    final shouldCollapseHud =
+        mine != null && mine.busy && _hudExpanded && !_privacyMask;
+    if (identical(mine, _transferSnapshot) && !shouldCollapseHud) return;
+    setState(() {
+      _transferSnapshot = mine;
+      if (shouldCollapseHud) _hudExpanded = false;
+    });
+  }
+
+  void _requestStatusIsland() {
+    final islands = MozeV070IslandCoordinator.shared;
+    islands.request(_statusIslandId);
+    if (mounted) {
+      setState(() => _hudExpanded = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hudExpanded) _statusPanelFocus.requestFocus();
+      });
+    }
+  }
+
+  void _collapseStatusIsland() {
+    MozeV070IslandCoordinator.shared.close(_statusIslandId);
+    if (mounted) setState(() => _hudExpanded = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_hudExpanded) _statusExpandFocus.requestFocus();
+    });
+  }
+
+  Future<void> _pickInlineUpload({String? resumePendingId}) async {
+    if (_inlineUploadFiles != null) {
+      MozeV070IslandCoordinator.shared.request(_uploadIslandId);
+      setState(() {
+        _hudExpanded = false;
+        _uploadCollapsed = false;
+      });
+      return;
+    }
+    final files = await pickDesktopFilesData(context);
+    if (files == null || !mounted) return;
+    final islands = MozeV070IslandCoordinator.shared;
+    if (!_uploadIslandRegistered) {
+      islands.register(_uploadIslandId);
+      _uploadIslandRegistered = true;
+    }
+    islands.request(_uploadIslandId);
+    setState(() {
+      _hudExpanded = false;
+      _inlineUploadSession++;
+      _inlineUploadFiles = files;
+      _inlineUploadResumePendingId = resumePendingId;
+      _uploadCollapsed = false;
+    });
+  }
+
+  void _closeInlineUpload() {
+    final islands = MozeV070IslandCoordinator.shared;
+    islands.close(_uploadIslandId);
+    if (_uploadIslandRegistered) {
+      islands.unregister(_uploadIslandId);
+      _uploadIslandRegistered = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _inlineUploadFiles = null;
+      _inlineUploadResumePendingId = null;
+      _uploadCollapsed = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _uploadActionFocus.requestFocus();
+    });
+  }
+
+  Future<void> _reuploadInline(String pendingId) async {
+    _closeInlineUpload();
+    await Future<void>.delayed(Duration.zero);
+    if (mounted) await _pickInlineUpload(resumePendingId: pendingId);
+  }
+
+  void _releaseActiveDrag(
+      {bool notifyUi = false, bool notifyHost = true, String? targetId}) {
     _holdTimer?.cancel();
     _holdTimer = null;
     final hadActiveDrag =
@@ -400,17 +985,165 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _flushTimer?.cancel();
       _flushTimer = null;
       _discardInput();
-      unawaited(_frontend.invokeMapMethod<String, Object?>(
-        'sendComputerDesktopInput',
-        {
-          'id': _computerId,
-          'events': [_mouse('up', releasePos)],
-        },
-      ).catchError((_) => null));
+      if (notifyHost) {
+        final id = targetId ?? _computerId;
+        final session = _inputSession;
+        _sessionMayHoldInput = false;
+        unawaited(_frontend.invokeMapMethod<String, Object?>(
+          'sendComputerDesktopInput',
+          {
+            'id': id,
+            'events': [
+              // A release never carries a control fence: a late release from an
+              // old session must not take ownership back from a new session.
+              {'type': 'release', 'session': session},
+              {..._mouse('up', releasePos), 'session': session},
+            ],
+          },
+        ).catchError((_) => null));
+      }
       if (notifyUi && mounted) {
         setState(() {});
       }
     }
+  }
+
+  void _sendHostRelease({String? targetId}) {
+    final hadSession =
+        _sessionMayHoldInput || _inputSessionRegistered || _activeFlush != 0;
+    _sessionMayHoldInput = false;
+    if (!hadSession) return;
+    final id = targetId ?? _computerId;
+    final session = _inputSession;
+    _inputSessionRegistered = false;
+    unawaited(_frontend.invokeMapMethod<String, Object?>(
+      'sendComputerDesktopInput',
+      {
+        'id': id,
+        'events': [
+          {'type': 'release', 'session': session},
+        ],
+      },
+    ).catchError((_) => null));
+  }
+
+  void _resetForTarget() {
+    _cancelProbe();
+    final oldImage = _frameImage.value;
+    _frameImage.value = null;
+    oldImage?.dispose();
+    _info = const {};
+    _infoBusy = false;
+    _initialAutoRetried = false;
+    _initialRetryTimer?.cancel();
+    _initialRetryTimer = null;
+    _errorCode = null;
+    _errorText = null;
+    _hint = null;
+    _windows = const [];
+    _iconCache.clear();
+    _activeWindowId = 0;
+    _loadingWindows = false;
+    _streaming = false;
+    _waitingForFrame = true;
+    _textureId = null;
+    _frameWidth = 0;
+    _frameHeight = 0;
+    _frameSeq = 0;
+    _fps = 0;
+    _inputRtt = null;
+    _codecLabel = 'H.264';
+    _renderIntervalMs = null;
+    _firstRenderMs = null;
+    _hostAgeMs = null;
+    _receivedAt = null;
+    _lastJpegSeq = null;
+    _unverifiedSeq = null;
+    _target = null;
+    _editorReads?.cancel();
+    _session?.dispose();
+    _session = null;
+    _showKeyboard = false;
+    _windowsOpen = false;
+    _showShortcuts = false;
+    _blocked = false;
+    _secure = false;
+    _probing = false;
+    _entering = false;
+    _liveWithoutSnapshot = false;
+    _controlRevoked = false;
+    _privacyMask = false;
+    _dragLocked = false;
+    _cursor = const Offset(0.5, 0.5);
+    _tapRing = null;
+    _autoQuality = false;
+    _streamMaxWidth = 2560;
+    _linkQuality.reset();
+    _pending.clear();
+    _receipts.clear();
+    _probes.clear();
+    _queuedAt.clear();
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _inFlightBatch = null;
+    _activeFlush = 0;
+    _sendBusy = false;
+    _flushToken++;
+    _inputNoticeCooldown?.cancel();
+    _inputNoticeCooldown = null;
+    _inputNoticeCooling = false;
+    _linkStatus.resetSession();
+    _beginInputSession();
+    _syncLinkStatus();
+  }
+
+  @override
+  void didUpdateWidget(RemoteDesktopPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldId = '${oldWidget.computer['id'] ?? ''}';
+    if (oldId != _computerId) {
+      // Old queued or in-flight events belong to the previous Mac. Release the
+      // old target and fence its responses before talking to the new one.
+      final islands = MozeV070IslandCoordinator.shared;
+      islands.unregister('remote-status:$oldId');
+      islands.register(_statusIslandId);
+      if (_uploadIslandRegistered) {
+        islands.unregister('remote-transfer:$oldId');
+        islands.register(_uploadIslandId);
+      }
+      _releaseActiveDrag(notifyUi: false, targetId: oldId);
+      _sendHostRelease(targetId: oldId);
+      _stop();
+      _resetForTarget();
+      _inlineUploadFiles = null;
+      _inlineUploadResumePendingId = null;
+      _uploadCollapsed = false;
+      _transferSnapshot = null;
+      unawaited(_loadInfo());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _metricsSize ??= MediaQuery.maybeSizeOf(context);
+  }
+
+  @override
+  void didChangeMetrics() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final size = MediaQuery.maybeSizeOf(context);
+      final previous = _metricsSize;
+      _metricsSize = size;
+      if (previous != null &&
+          size != null &&
+          previous != size &&
+          (_dragging || _holdDrag || _doubleTapDrag || _dragLocked)) {
+        _releaseActiveDrag(notifyUi: true);
+        _sendHostRelease();
+      }
+    });
   }
 
   @override
@@ -420,18 +1153,30 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       if (!_infoBusy) unawaited(_loadInfo());
     } else {
       _releaseActiveDrag(notifyUi: true);
+      _sendHostRelease();
       _stop();
     }
   }
 
   @override
   void dispose() {
+    if (RemoteDesktopPage.activeSessions > 0)
+      RemoteDesktopPage.activeSessions--;
     WidgetsBinding.instance.removeObserver(this);
-    _releaseActiveDrag(notifyUi: false);
+    MozeV070IslandCoordinator.shared.removeListener(_handleIslandChange);
+    MozeV070IslandCoordinator.shared.unregister(_statusIslandId);
+    if (_uploadIslandRegistered) {
+      MozeV070IslandCoordinator.shared.unregister(_uploadIslandId);
+      _uploadIslandRegistered = false;
+    }
+    MozeRemoteTransferMonitor.shared.removeListener(_handleTransferChange);
+    final targetId = _computerId;
+    _releaseActiveDrag(notifyUi: false, targetId: targetId);
+    _sendHostRelease(targetId: targetId);
     _stop();
     if (_activeWindowId > 0) {
       unawaited(_frontend.invokeMethod<void>('focusComputerDesktopWindow', {
-        'id': _computerId,
+        'id': targetId,
         'windowId': 0,
         'restore': true,
       }).catchError((_) {}));
@@ -440,8 +1185,19 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _holdTimer?.cancel();
     _tapRingTimer?.cancel();
     _initialRetryTimer?.cancel();
-    _uiImage?.dispose();
-    _uiImage = null;
+    _statusTick?.cancel();
+    _statusTick = null;
+    _inputNoticeCooldown?.cancel();
+    _inputNoticeCooldown = null;
+    _statusExpandFocus.dispose();
+    _statusPanelFocus.dispose();
+    _uploadActionFocus.dispose();
+    _linkStatus.dispose();
+    final oldImage = _frameImage.value;
+    _frameImage.value = null;
+    oldImage?.dispose();
+    _frameImage.dispose();
+    _editorReads?.cancel();
     _session?.dispose();
     _keyboard.dispose();
     super.dispose();
@@ -456,7 +1212,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       case 'computer_permission':
         return _t(context, 'The Mac did not grant this', 'Mac 没有授权这个操作');
       case 'computer_unsupported':
-        return _t(context, 'The Mac Companion is too old', 'Mac 上的 Companion 版本不支持');
+        return _t(
+            context, 'The Mac Companion is too old', 'Mac 上的 Companion 版本不支持');
       case 'computer_expired':
         return _t(context, 'The pairing is no longer readable', '本机配对已失效');
       default:
@@ -464,9 +1221,10 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     }
   }
 
-  Future<void> _loadInfo() async {
+  Future<void> _loadInfo({bool keepStream = false}) async {
     if (_infoBusy || !mounted) return;
-    if (_streaming) _stop();
+    final targetId = _computerId;
+    if (_streaming && !keepStream) _stop();
     _retries = 0;
     setState(() {
       _infoBusy = true;
@@ -475,31 +1233,46 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _streamUnsupported = false;
       _videoUnsupported = false;
     });
+    _syncLinkStatus();
     try {
       final info = await _frontend.invokeMapMethod<String, Object?>(
-          'getComputerDesktopInfo', {'id': _computerId});
-      if (!mounted) return;
+          'getComputerDesktopInfo', {'id': targetId});
+      if (!mounted || targetId != _computerId) return;
+      final next = info ?? const <String, Object?>{};
+      final controlAllowed = next['controlAvailable'] is bool
+          ? next['controlAvailable'] as bool
+          : next['accessibility'] == true;
       setState(() {
-        _info = info ?? const {};
+        _info = next;
         _infoBusy = false;
         _hint = null;
+        if (next['accessibility'] == true && controlAllowed) {
+          _controlRevoked = false;
+        }
       });
-      if (_permissionsReady && _info['running'] == true) {
-        _start();
-        unawaited(_loadWindows());
+      _syncLinkStatus();
+      if (_pictureAllowed) {
+        if (!_streaming) {
+          _start();
+          unawaited(_loadWindows());
+        } else if (_pictureReady && _controlAvailable) {
+          _syncHostCursorVisibility();
+        }
       } else {
         _stop();
       }
     } on PlatformException catch (error) {
-      if (!mounted) return;
-      final shouldGraceRetry =
-          error.code == 'computer_offline' && !_initialAutoRetried && _info.isEmpty;
+      if (!mounted || targetId != _computerId) return;
+      final shouldGraceRetry = error.code == 'computer_offline' &&
+          !_initialAutoRetried &&
+          _info.isEmpty;
       setState(() {
         _infoBusy = false;
         _errorCode = error.code;
         _errorText = error.message ??
             _t(context, 'The Mac desktop is unavailable.', 'Mac 桌面暂不可用。');
       });
+      _syncLinkStatus();
       _stop();
       if (shouldGraceRetry) {
         _initialAutoRetried = true;
@@ -526,11 +1299,12 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   Future<void> _loadWindows() async {
     if (_loadingWindows) return;
+    final targetId = _computerId;
     setState(() => _loadingWindows = true);
     try {
       final result = await _frontend.invokeMapMethod<String, Object?>(
-          'getComputerDesktopWindows', {'id': _computerId});
-      if (!mounted || result == null) return;
+          'getComputerDesktopWindows', {'id': targetId});
+      if (!mounted || result == null || targetId != _computerId) return;
       final raw = (result['windows'] as List?) ?? const [];
       final parsed = raw
           .whereType<Map>()
@@ -539,22 +1313,29 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       for (final row in parsed) {
         final b64 = row['iconPng'];
         final bundle = '${row['bundleId'] ?? row['appName'] ?? ''}';
-        if (b64 is String && b64.isNotEmpty && !_iconCache.containsKey(bundle)) {
+        if (b64 is String &&
+            b64.isNotEmpty &&
+            !_iconCache.containsKey(bundle)) {
           try {
             _iconCache[bundle] = base64Decode(b64);
-          } catch (_) {}
+          } catch (e, st) {
+          mozeLog.warn('remote_desktop_page', 'caught exception in remote_desktop_page.base64Decode', e, st);
+        }
         }
       }
       setState(() {
         _windows = parsed;
-        _activeWindowId = (result['activeWindowId'] as num?)?.toInt() ?? _activeWindowId;
+        _activeWindowId =
+            (result['activeWindowId'] as num?)?.toInt() ?? _activeWindowId;
       });
     } on PlatformException {
       // Host Companion/Mac may not support /windows yet.
     } on MissingPluginException {
       // Ignored in tests or non-Android hosts.
     } finally {
-      if (mounted) setState(() => _loadingWindows = false);
+      if (mounted && targetId == _computerId) {
+        setState(() => _loadingWindows = false);
+      }
     }
   }
 
@@ -574,7 +1355,10 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         },
       );
       if (!mounted || generation != _generation) return;
-      if (reply == null || reply['ok'] == false || (reply['activeWindowId'] != null && reply['activeWindowId'] != windowId)) {
+      if (reply == null ||
+          reply['ok'] == false ||
+          (reply['activeWindowId'] != null &&
+              reply['activeWindowId'] != windowId)) {
         throw PlatformException(code: 'window_unavailable');
       }
       setState(() {
@@ -583,26 +1367,31 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         _zoom = 1;
         _pan = Offset.zero;
       });
-      if (_permissionsReady && _info['running'] == true) {
+      if (_pictureAllowed) {
         _stop();
         _start();
       }
     } on PlatformException {
       if (!mounted || generation != _generation) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-        content: Text(_t(context, 'Window unavailable.', '切换窗口失败。')),
-        action: SnackBarAction(label: _t(context, 'Retry', '重试'), onPressed: () {
-          if (mounted && generation == _generation) unawaited(_selectWindow(windowId, pid: pid, fit: fit));
-        })));
+          content: Text(_t(context, 'Window unavailable.', '切换窗口失败。')),
+          action: SnackBarAction(
+              label: _t(context, 'Retry', '重试'),
+              onPressed: () {
+                if (mounted && generation == _generation)
+                  unawaited(_selectWindow(windowId, pid: pid, fit: fit));
+              })));
     } on MissingPluginException {
-      if (mounted) ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-        content: Text(_t(context, 'Update Mac Companion.', '请更新 Mac 端。'))));
+      if (mounted)
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+            content: Text(_t(context, 'Update Mac Companion.', '请更新 Mac 端。'))));
     } finally {
       _selectingWindow = false;
     }
   }
 
   void _syncHostCursorVisibility() {
+    if (!_controlAvailable) return;
     _queueImmediate({
       'type': 'cursorConfig',
       'showHostCursor': _cursorStyle == 'host',
@@ -624,7 +1413,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   }
 
   void _toggleDragLock() {
-    if (!_pictureReady) return;
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
+    if (!_inputReady) return;
     final p = _cursor ?? const Offset(0.5, 0.5);
     unawaited(HapticFeedback.mediumImpact());
     if (_dragLocked) {
@@ -644,14 +1437,15 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     if (_privacyMask || _streaming || !_foreground) return;
     _streaming = true;
     _waitingForFrame = true;
+    _beginInputSession();
+    _syncLinkStatus();
     _fpsTimer?.cancel();
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (_textureId != null) return;
-      setState(() {
-        _fps = _framesThisSecond.toDouble();
-        _framesThisSecond = 0;
-      });
+      _fps = _framesThisSecond.toDouble();
+      _framesThisSecond = 0;
+      _syncLinkStatus();
     });
     if (!_videoUnsupported) {
       unawaited(_startHardwareVideo());
@@ -666,22 +1460,31 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _releaseActiveDrag();
     _discardInput();
     _waitingForFrame = true;
+    _frameSession = '';
+    _lastVideoSeq = null;
     _fps = 0;
     _framesThisSecond = 0;
     _renderIntervalMs = null;
     _hostAgeMs = null;
     _receivedAt = null;
+    _syncLinkStatus();
   }
 
   void _frameReady() {
     if (!_waitingForFrame) return;
     _waitingForFrame = false;
-    _syncHostCursorVisibility();
+    // Bind the fresh picture to the input session that started this stream.
+    _frameSession = _inputSession;
+    _sessionHasFrame = true;
+    _syncLinkStatus();
+    if (_controlAvailable) _syncHostCursorVisibility();
+    if (_autoQuality) _updateAutoQuality();
   }
 
   void _watchVideo() {
     _videoWatchdog?.cancel();
-    _videoWatchdog = Timer(const Duration(milliseconds: 2600), _fallbackFromVideo);
+    _videoWatchdog =
+        Timer(const Duration(milliseconds: 2600), _fallbackFromVideo);
   }
 
   Future<void> _startHardwareVideo() async {
@@ -691,41 +1494,76 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _videoWatchdog?.cancel();
     _videoEventSub?.cancel();
     final bitrate = switch (_streamMaxWidth) {
-      1280 => 4000000,
-      1920 => 7000000,
-      _ => 10000000,
+      1280 => 5000000,
+      1920 => 10000000,
+      2560 => 16000000,
+      _ => 28000000,
     };
     int? presented;
     final videoUptime = Stopwatch()..start();
     void acceptStats(Map event) {
-      if (!current() || _textureId == null || event['textureId'] != _textureId) return;
+      if (!current() || _textureId == null || event['textureId'] != _textureId)
+        return;
       final rendered = (event['rendered'] as num?)?.toInt() ?? 0;
       if (rendered <= 0) {
-        if (_pictureReady) setState(_pauseForFrame);
+        if (_pictureReady) {
+          _noteFrameHealth(dropped: 0, rendered: 0, stale: true);
+          setState(_pauseForFrame);
+        }
         return;
       }
       final receipt = (event['receivedAt'] as num?)?.toInt();
-      final age = receipt == null ? 0 : (DateTime.now().millisecondsSinceEpoch - receipt).clamp(0, 1500).toInt();
+      final age = receipt == null
+          ? 0
+          : (DateTime.now().millisecondsSinceEpoch - receipt)
+              .clamp(0, 1500)
+              .toInt();
       if (age >= 1500) return;
       final sequence = (event['seq'] as num?)?.toInt();
-      if (sequence != null && presented != null && sequence <= presented!) return;
+      if (sequence != null && presented != null && sequence <= presented!)
+        return;
       _receivedAt = receipt;
       presented = sequence ?? presented;
-      if (presented != null && videoUptime.elapsed >= const Duration(seconds: 5)) _retries = 0;
+      if (presented != null &&
+          videoUptime.elapsed >= const Duration(seconds: 5)) _retries = 0;
       _watchVideo();
       _staleVideoTimer?.cancel();
       _staleVideoTimer = Timer(Duration(milliseconds: 1500 - age), () {
-        if (current() && _pictureReady) setState(_pauseForFrame);
+        if (current() && _pictureReady) {
+          _noteFrameHealth(dropped: 0, rendered: 0, stale: true);
+          setState(_pauseForFrame);
+        }
       });
-      setState(() {
-        _frameWidth = (event['width'] as num?)?.toInt() ?? _frameWidth;
-        _frameHeight = (event['height'] as num?)?.toInt() ?? _frameHeight;
-        _frameSeq = (event['seq'] as num?)?.toInt() ?? _frameSeq;
-        _firstRenderMs = (event['firstRenderMs'] as num?)?.toInt() ?? _firstRenderMs;
-        _renderIntervalMs = (event['renderIntervalMs'] as num?)?.toDouble();
-        _fps = (event['fps'] as num?)?.toDouble() ?? 0;
-        _frameReady();
-      });
+      final wasWaiting = _waitingForFrame;
+      final previousWidth = _frameWidth;
+      final previousHeight = _frameHeight;
+      _frameWidth = (event['width'] as num?)?.toInt() ?? _frameWidth;
+      _frameHeight = (event['height'] as num?)?.toInt() ?? _frameHeight;
+      _frameSeq = (event['seq'] as num?)?.toInt() ?? _frameSeq;
+      _firstRenderMs =
+          (event['firstRenderMs'] as num?)?.toInt() ?? _firstRenderMs;
+      _renderIntervalMs = (event['renderIntervalMs'] as num?)?.toDouble();
+      _fps = (event['fps'] as num?)?.toDouble() ?? 0;
+      if (wasWaiting) _frameReady();
+      _syncLinkStatus();
+      // Host frames carry a monotonic sequence. Frames skipped between two
+      // rendered windows are dropped frames, not a still-desktop low fps.
+      final seq = (event['seq'] as num?)?.toInt();
+      final firstSample = event['firstRenderMs'] != null;
+      if (!firstSample) {
+        final previous = _lastVideoSeq;
+        final dropped = seq != null && previous != null && seq > previous
+            ? math.max(0, seq - previous - rendered)
+            : 0;
+        _noteFrameHealth(dropped: dropped, rendered: rendered, stale: false);
+      }
+      if (seq != null) _lastVideoSeq = seq;
+      if (_autoQuality) _updateAutoQuality();
+      if (wasWaiting ||
+          previousWidth != _frameWidth ||
+          previousHeight != _frameHeight) {
+        setState(() {});
+      }
     }
 
     Map? earlyStats;
@@ -744,22 +1582,30 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         onError: (Object error) {
           if (!current()) return;
           if (error is PlatformException &&
-              const {'computer_revoked', 'computer_permission', 'computer_expired'}.contains(error.code)) {
+              const {
+                'computer_revoked',
+                'computer_permission',
+                'computer_expired'
+              }.contains(error.code)) {
             _stop();
             setState(() {
               _errorCode = error.code;
               _errorText = error.message ?? _reasonLabel(error.code);
             });
+            _syncLinkStatus();
             return;
           }
           // A legacy host explicitly advertising no AVC should not lose a
           // working fallback every few seconds. Manual refresh always retries.
-          if (error is PlatformException && error.code == 'stream_unsupported') _retries = 3;
+          if (error is PlatformException && error.code == 'stream_unsupported')
+            _retries = 3;
           // Transport errors are recoverable; the replacement frame should
           // never be hidden behind the previous codec's error overlay.
           _fallbackFromVideo();
         },
-        onDone: () { if (current()) _fallbackFromVideo(); },
+        onDone: () {
+          if (current()) _fallbackFromVideo();
+        },
         cancelOnError: true,
       );
       final started = await _frontend.invokeMapMethod<String, Object?>(
@@ -778,18 +1624,31 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           _textureId = tid;
           _codecLabel = 'H.264';
         });
+        _syncLinkStatus();
         final pending = earlyStats;
         earlyStats = null;
         if (pending != null) acceptStats(pending);
       } else {
-        if (current()) { _retries = 3; _fallbackFromVideo(); }
+        if (current()) {
+          _retries = 3;
+          _fallbackFromVideo();
+        }
       }
     } on MissingPluginException {
-      if (current()) { _retries = 3; _fallbackFromVideo(); }
+      if (current()) {
+        _retries = 3;
+        _fallbackFromVideo();
+      }
     } on PlatformException catch (error) {
-      if (current() && const {'computer_revoked','computer_permission','computer_expired'}.contains(error.code)) {
+      if (current() &&
+          const {'computer_revoked', 'computer_permission', 'computer_expired'}
+              .contains(error.code)) {
         _stop();
-        setState(() { _errorCode = error.code; _errorText = error.message ?? _reasonLabel(error.code); });
+        setState(() {
+          _errorCode = error.code;
+          _errorText = error.message ?? _reasonLabel(error.code);
+        });
+        _syncLinkStatus();
         return;
       }
       if (current()) _fallbackFromVideo();
@@ -808,13 +1667,15 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _videoEventSub?.cancel();
     _videoEventSub = null;
     _videoUnsupported = true;
-    unawaited(_frontend.invokeMethod<void>('stopDesktopVideo').catchError((_) {}));
+    unawaited(
+        _frontend.invokeMethod<void>('stopDesktopVideo').catchError((_) {}));
     if (!mounted) return;
     setState(() {
       _textureId = null;
       _codecLabel = 'MJPEG';
       _firstRenderMs = null;
     });
+    _syncLinkStatus();
     if (_streaming) {
       _startStream();
       _scheduleVideoRecovery();
@@ -823,17 +1684,27 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   void _scheduleVideoRecovery() {
     _videoRecovery?.cancel();
-    if (!_foreground || !_videoUnsupported || !_streaming || _retries >= 3) return;
+    if (!_foreground || !_videoUnsupported || !_streaming || _retries >= 3)
+      return;
     // Bound the disruptions on older Macs. Never interrupt an edit or drag.
     _videoRecovery = Timer(Duration(seconds: const [3, 8, 20][_retries]), () {
       if (!mounted || !_foreground || !_streaming || !_videoUnsupported) return;
-      if (_showKeyboard || _pending.isNotEmpty || _sendBusy || _pointers.isNotEmpty ||
-          _dragLocked || _probing || _selectingWindow || _session?.dirty == true) {
+      if (_showKeyboard ||
+          _pending.isNotEmpty ||
+          _sendBusy ||
+          _pointers.isNotEmpty ||
+          _dragLocked ||
+          _probing ||
+          _selectingWindow ||
+          _session?.dirty == true) {
         _scheduleVideoRecovery();
         return;
       }
       _retries++;
-      setState(() { _stop(); _start(); });
+      setState(() {
+        _stop();
+        _start();
+      });
     });
   }
 
@@ -862,9 +1733,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     bool current() => mounted && _streaming && generation == _generation;
     _watchStream();
     try {
-      _streamSub = _desktopStream
-          .receiveBroadcastStream({'id': _computerId, 'maxWidth': _streamMaxWidth})
-          .listen(
+      _streamSub = _desktopStream.receiveBroadcastStream(
+          {'id': _computerId, 'maxWidth': _streamMaxWidth}).listen(
         (event) {
           if (!current()) return;
           if (event is Map) {
@@ -881,7 +1751,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           _streamSub?.cancel();
           _streamSub = null;
           if (error is MissingPluginException ||
-              (error is PlatformException && error.code == 'stream_unsupported')) {
+              (error is PlatformException &&
+                  error.code == 'stream_unsupported')) {
             _streamUnsupported = true;
             _startPollingFallback();
             return;
@@ -890,11 +1761,17 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
             setState(() {
               _errorCode = error.code;
               _errorText = error.message ??
-                  _t(context, 'The Mac stopped sending frames.', 'Mac 停止了画面传输。');
+                  _t(context, 'The Mac stopped sending frames.',
+                      'Mac 停止了画面传输。');
               _streaming = false;
             });
             _stop();
-            if (!const {'computer_revoked', 'computer_permission', 'computer_expired'}.contains(error.code)) unawaited(_loadInfo());
+            _syncLinkStatus();
+            if (!const {
+              'computer_revoked',
+              'computer_permission',
+              'computer_expired'
+            }.contains(error.code)) unawaited(_loadInfo());
           } else {
             _startPollingFallback();
           }
@@ -926,6 +1803,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _pauseForFrame();
       _codecLabel = 'JPEG';
     });
+    _syncLinkStatus();
     _poll = Timer.periodic(const Duration(milliseconds: 90), (_) {
       unawaited(_pollFrame());
     });
@@ -944,13 +1822,15 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _firstRenderMs = null;
     _inputRtt = null;
     _pauseForFrame();
+    _sendHostRelease();
     _staleVideoTimer?.cancel();
     _videoWatchdog?.cancel();
     _videoWatchdog = null;
     _videoEventSub?.cancel();
     _videoEventSub = null;
     if (_textureId != null || (_streaming && !_videoUnsupported)) {
-      unawaited(_frontend.invokeMethod<void>('stopDesktopVideo').catchError((_) {}));
+      unawaited(
+          _frontend.invokeMethod<void>('stopDesktopVideo').catchError((_) {}));
       _textureId = null;
     }
     _streamWatchdog?.cancel();
@@ -965,10 +1845,13 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _streaming = false;
     _videoUnsupported = false;
     _streamUnsupported = false;
+    _syncLinkStatus();
   }
 
   void _cycleQuality() {
     _autoQuality = false;
+    _qualityIdle?.cancel();
+    _qualityIdle = null;
     _linkQuality.reset();
     final next = switch (_streamMaxWidth) {
       2560 => 1920,
@@ -976,7 +1859,19 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _ => 2560,
     };
     setState(() => _streamMaxWidth = next);
-    if (_permissionsReady && _info['running'] == true) {
+    if (_pictureAllowed) {
+      _stop();
+      _start();
+    }
+  }
+
+  void _toggle4kQuality() {
+    _autoQuality = false;
+    _qualityIdle?.cancel();
+    _qualityIdle = null;
+    _linkQuality.reset();
+    setState(() => _streamMaxWidth = _streamMaxWidth == 3840 ? 2560 : 3840);
+    if (_pictureAllowed) {
       _stop();
       _start();
     }
@@ -984,23 +1879,41 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   void _togglePrivacy() {
     if (_privacyMask) {
-      setState(() => _privacyMask = false);
+      setState(() {
+        _privacyMask = false;
+        if (_inlineUploadFiles != null) {
+          _hudExpanded = false;
+          _uploadCollapsed = false;
+        }
+      });
+      if (_inlineUploadFiles != null) {
+        MozeV070IslandCoordinator.shared.request(_uploadIslandId);
+      }
       unawaited(_loadInfo());
       return;
     }
     // Release any held mouse button through the existing path before closing.
     _releaseActiveDrag();
+    _sendHostRelease();
     _closeKeyboard();
     _stop();
+    _qualityIdle?.cancel();
+    _qualityIdle = null;
     _linkQuality.reset();
+    MozeV070IslandCoordinator.shared.close(_statusIslandId);
+    MozeV070IslandCoordinator.shared.close(_uploadIslandId);
     setState(() {
       _privacyMask = true;
-      _uiImage?.dispose();
-      _uiImage = null;
+      _hudExpanded = false;
+      _uploadCollapsed = true;
+      final oldImage = _frameImage.value;
+      _frameImage.value = null;
+      oldImage?.dispose();
       _frameWidth = 0;
       _frameHeight = 0;
       _tapRing = null;
     });
+    _syncLinkStatus();
     if (defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_pausePhoneSharing());
     }
@@ -1012,27 +1925,55 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       final answer = await _frontend.invokeMapMethod<String, Object?>(
           'pausePhoneCollaboration', const <String, Object?>{});
       paused = answer?['paused'] == true && answer?['manualClosed'] == true;
-    } catch (_) {
-      // Viewer stays masked even when the collaboration channel is missing.
-    }
+    } catch (e, st) {
+          // Viewer stays masked even when the collaboration channel is missing.
+          mozeLog.warn('remote_desktop_page', 'caught exception in remote_desktop_page._pausePhoneSharing', e, st);
+        }
     if (!mounted || !_privacyMask || paused) return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-      content: Text(_t(context, 'Screen masked. Phone collaboration pause was not confirmed.',
+      content: Text(_t(
+          context,
+          'Screen masked. Phone collaboration pause was not confirmed.',
           '远控已遮罩，手机协同暂停未获确认。')),
     ));
   }
 
+  void _noteFrameHealth({
+    required int dropped,
+    required int rendered,
+    required bool stale,
+  }) {
+    if (!_autoQuality) return;
+    _linkQuality.observeFrame(
+      dropped: dropped,
+      rendered: rendered,
+      stale: stale,
+      now: _now,
+    );
+  }
+
   void _updateAutoQuality() {
     _qualityIdle?.cancel();
-    if (!_autoQuality || !_foreground || _textureId == null || !_pictureReady) return;
+    if (!_autoQuality || !_foreground || _textureId == null || !_pictureReady) {
+      return;
+    }
     _qualityIdle = Timer(const Duration(milliseconds: 700), () {
-      if (!mounted || !_autoQuality || !_foreground || !_pictureReady ||
+      if (!mounted ||
+          !_autoQuality ||
+          !_foreground ||
+          !_pictureReady ||
           _textureId == null) return;
-      final now = _sessionClock.elapsed;
+      final now = _now;
       final next = _linkQuality.suggest(_streamMaxWidth, now,
-          idle: !_showKeyboard && !_sendBusy && _pointers.isEmpty &&
-              _pending.isEmpty && !_dragLocked && !_dragging &&
-              !_selectingWindow && !_probing && _session?.dirty != true);
+          idle: !_showKeyboard &&
+              !_sendBusy &&
+              _pointers.isEmpty &&
+              _pending.isEmpty &&
+              !_dragLocked &&
+              !_dragging &&
+              !_selectingWindow &&
+              !_probing &&
+              _session?.dirty != true);
       if (next == null) return;
       _linkQuality.applied(now);
       setState(() {
@@ -1046,8 +1987,36 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   String _qualityLabel(BuildContext context) => switch (_streamMaxWidth) {
         1280 => _t(context, 'Smooth 720p · target 60fps', '流畅 720p · 目标 60fps'),
         1920 => _t(context, 'HD 1080p · target 60fps', '高清 1080p · 目标 60fps'),
+        3840 => _t(context, 'Ultra 4K · target 60fps', '超清 4K · 目标 60fps'),
         _ => _t(context, 'Ultra 2.5K · target 60fps', '超清 2.5K · 目标 60fps'),
       };
+
+  String _qualityShortLabel() => switch (_streamMaxWidth) {
+        1280 => '720p',
+        1920 => '1080p',
+        3840 => '4K',
+        _ => '2.5K',
+      };
+
+  /// Always names the tier actually in effect, including while automatic.
+  String _qualityStatusLabel(BuildContext context) => _autoQuality
+      ? '${_t(context, 'Auto', '自动')} ${_qualityShortLabel()}'
+      : _qualityShortLabel();
+
+  String _connectionStateText(BuildContext context) {
+    if (_privacyMask) return _t(context, 'Privacy pause', '隐私暂停');
+    if (_streaming && _waitingForFrame) {
+      return _sessionHasFrame
+          ? _t(context, 'Waiting for a fresh frame · input paused',
+              '等待新画面 · 输入暂停')
+          : _t(context, 'Connecting', '连接中');
+    }
+    if (_streaming) return _t(context, 'Live', '在线');
+    if (_errorText != null || _errorCode != null) {
+      return _t(context, 'Offline', '离线');
+    }
+    return _t(context, 'Paused', '已暂停');
+  }
 
   Future<void> _handleFramePayload(Map<Object?, Object?> result) async {
     if (!mounted || !_streaming) return;
@@ -1062,12 +2031,17 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     // Only compare clocks on the same machine. Mac age excludes transit;
     // Android receipt time bounds the Dart queue and decoding delay.
     int ageMs() {
-      final local = receivedAt <= 0 ? 0 : DateTime.now().millisecondsSinceEpoch - receivedAt;
-      if (local < 0 || local >= 3000 || (hostAge != null && (hostAge < 0 || hostAge >= 3000))) {
+      final local = receivedAt <= 0
+          ? 0
+          : DateTime.now().millisecondsSinceEpoch - receivedAt;
+      if (local < 0 ||
+          local >= 3000 ||
+          (hostAge != null && (hostAge < 0 || hostAge >= 3000))) {
         return 3000;
       }
       return local + (hostAge ?? 0);
     }
+
     if (ageMs() >= 3000) return;
     // Older hosts cannot attest cache age: require the sequence to advance
     // before unlocking input, rather than trusting an initial cached image.
@@ -1097,20 +2071,27 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _lastJpegSeq = seq;
       _unverifiedSeq = null;
       _hostAgeMs = hostAge;
-      _receivedAt = receivedAt > 0 ? receivedAt : DateTime.now().millisecondsSinceEpoch;
-      _frameReady();
-      final old = _uiImage;
-      setState(() {
-        _uiImage = decoded.image;
-        _frameWidth = decoded.image.width;
-        _frameHeight = decoded.image.height;
-        _frameSeq = seq;
-        _framesThisSecond++;
-      });
+      _receivedAt =
+          receivedAt > 0 ? receivedAt : DateTime.now().millisecondsSinceEpoch;
+      final wasWaiting = _waitingForFrame;
+      final oldWidth = _frameWidth;
+      final oldHeight = _frameHeight;
+      _frameWidth = decoded.image.width;
+      _frameHeight = decoded.image.height;
+      _frameSeq = seq;
+      _framesThisSecond++;
+      final old = _frameImage.value;
+      _frameImage.value = decoded.image;
+      if (wasWaiting) _frameReady();
+      _syncLinkStatus();
+      if (wasWaiting || oldWidth != _frameWidth || oldHeight != _frameHeight) {
+        setState(() {});
+      }
       old?.dispose();
-    } catch (_) {
-      // Drop corrupt or truncated network frames without breaking stream decode.
-    } finally {
+    } catch (e, st) {
+          // Drop corrupt or truncated network frames without breaking stream decode.
+          mozeLog.warn('remote_desktop_page', 'caught exception in remote_desktop_page.dispose', e, st);
+        } finally {
       if (generation == _generation) {
         _decoding = false;
         final pending = _queuedFrame;
@@ -1128,7 +2109,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     final generation = _generation;
     try {
       final result = await _frontend.invokeMapMethod<String, Object?>(
-          'getComputerDesktopFrame', {'id': _computerId, 'maxWidth': _streamMaxWidth});
+          'getComputerDesktopFrame',
+          {'id': _computerId, 'maxWidth': _streamMaxWidth});
       if (!mounted || result == null || generation != _generation) return;
       await _handleFramePayload(result);
     } on PlatformException catch (error) {
@@ -1140,7 +2122,9 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         _streaming = false;
       });
       _stop();
-      if (!const {'computer_revoked', 'computer_permission', 'computer_expired'}.contains(error.code)) await _loadInfo();
+      _syncLinkStatus();
+      if (!const {'computer_revoked', 'computer_permission', 'computer_expired'}
+          .contains(error.code)) await _loadInfo();
     } finally {
       if (generation == _generation) _frameBusy = false;
     }
@@ -1151,24 +2135,81 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _session?.pause();
     if (_showKeyboard) _blocked = true;
     _queuedAt.clear();
+    _flushTimer?.cancel();
+    _flushTimer = null;
     for (final event in _pending) {
       _probes.remove(event)?.complete(null);
       _receipts.remove(event)?.complete(false);
     }
     _pending.clear();
+    // Stop waiting for an in-flight batch immediately. Its late response is
+    // fenced by the flush token/generation and can never touch a new target.
+    final inFlight = _inFlightBatch;
+    _inFlightBatch = null;
+    _activeFlush = 0;
+    _sendBusy = false;
+    if (inFlight != null) {
+      for (final event in inFlight) {
+        _probes.remove(event)?.complete(null);
+        _receipts.remove(event)?.complete(false);
+      }
+    }
+  }
+
+  bool get _inputReady =>
+      mounted &&
+      _streaming &&
+      !_waitingForFrame &&
+      !_privacyMask &&
+      _controlAvailable &&
+      _frameSession.isNotEmpty &&
+      _frameSession == _inputSession;
+
+  bool _batchNeedsNotice(List<Map<String, Object?>> batch) =>
+      batch.any((event) {
+        final type = event['type'];
+        if (type == 'cursorConfig') return false;
+        if (type == 'mouse' && event['action'] == 'move') return false;
+        return true;
+      });
+
+  bool _batchMayHoldMouse(List<Map<String, Object?>> batch) =>
+      batch.any((event) =>
+          event['type'] == 'mouse' &&
+          (event['action'] == 'down' || event['action'] == 'drag'));
+
+  void _completeBatchEvents(List<Map<String, Object?>> batch, int confirmed,
+      Map<String, Object?>? editor) {
+    for (var i = 0; i < batch.length; i++) {
+      final event = batch[i];
+      _probes.remove(event)?.complete(i < confirmed ? editor : null);
+      _receipts.remove(event)?.complete(i < confirmed);
+    }
   }
 
   Future<bool> _sendKeyboardEvent(Map<String, Object?> event) {
-    if (!mounted || !_streaming || _waitingForFrame) return Future.value(false);
+    if (!_inputReady) return Future.value(false);
     final receipt = Completer<bool>();
     _receipts[event] = receipt;
-    _queueImmediate(event);
-    return receipt.future;
+    if (!_queueImmediate(event)) {
+      _receipts.remove(event);
+      return Future.value(false);
+    }
+    return receipt.future.timeout(const Duration(seconds: 3), onTimeout: () {
+      _receipts.remove(event);
+      return false;
+    });
   }
 
   void _queue(Map<String, Object?> event) {
-    if (_waitingForFrame || !_streaming) return;
-    _queuedAt[event] = Stopwatch()..start();
+    if (_waitingForFrame ||
+        !_streaming ||
+        !_controlAvailable ||
+        _frameSession.isEmpty ||
+        _frameSession != _inputSession) {
+      return;
+    }
+    _queuedAt[event] = _now;
     _pending.add(event);
     _flushTimer ??= Timer(const Duration(milliseconds: 12), () {
       _flushTimer = null;
@@ -1176,82 +2217,185 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     });
   }
 
-  void _queueImmediate(Map<String, Object?> event) {
+  bool _queueImmediate(Map<String, Object?> event) {
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (_waitingForFrame || !_streaming) return;
-    _queuedAt[event] = Stopwatch()..start();
+    if (_waitingForFrame ||
+        !_streaming ||
+        !_controlAvailable ||
+        _frameSession.isEmpty ||
+        _frameSession != _inputSession) {
+      return false;
+    }
+    _queuedAt[event] = _now;
     _pending.add(event);
     unawaited(_flush());
+    return true;
   }
 
   Future<void> _flush() async {
     if (_sendBusy || _pending.isEmpty) return;
-    _sendBusy = true;
+    if (!_inputReady) return;
     final generation = _generation;
-    final inputClock = _queuedAt[_pending.first] ?? (Stopwatch()..start());
-    bool isText(Map<String, Object?> e) => const {'text', 'paste', 'edit', 'openEditor'}.contains(e['type']);
-    final batch = isText(_pending.first)
+    final targetId = _computerId;
+    final session = _inputSession;
+    _sendBusy = true;
+    final token = ++_flushToken;
+    _activeFlush = token;
+    bool active() =>
+        mounted &&
+        token == _activeFlush &&
+        generation == _generation &&
+        session == _inputSession &&
+        _frameSession == session &&
+        targetId == _computerId;
+    final inputClock = _queuedAt[_pending.first] ?? _now;
+    bool isText(Map<String, Object?> e) =>
+        const {'text', 'paste', 'edit', 'openEditor'}.contains(e['type']);
+    final rawBatch = isText(_pending.first)
         ? [_pending.first]
         : _pending.takeWhile((e) => !isText(e)).take(64).toList();
-    for (final event in batch) { _queuedAt.remove(event); }
-    _pending.removeRange(0, batch.length);
-    var applied = false;
-    Map? editor;
+    for (final event in rawBatch) {
+      _queuedAt.remove(event);
+    }
+    _pending.removeRange(0, rawBatch.length);
+    final batch = isText(rawBatch.first)
+        ? rawBatch
+        : coalesceDesktopInputEvents(rawBatch);
+    final wireBatch = <Map<String, Object?>>[];
+    for (final e in batch) {
+      if (e['target'] != null) {
+        _keySequence++;
+        wireBatch.add({...e, 'seq': _keySequence});
+      } else {
+        wireBatch.add(e);
+      }
+    }
+    final expected = batch.length;
+    _inFlightBatch = batch;
+    if (_batchMayHoldMouse(batch)) _sessionMayHoldInput = true;
+    final holdsEditor = batch.first['type'] == 'openEditor';
+    final editing = batch.first['type'] == 'edit' && _session?.read != null;
+    var outcome = RemoteInputOutcome.unconfirmed(expected);
+    PlatformException? permissionError;
+    var failureKind = '';
+    var registrationFailed = false;
     try {
-      final res = await _frontend.invokeMapMethod<String, Object?>(
-        'sendComputerDesktopInput',
-        {
-          'id': _computerId,
-          'events': batch,
-        },
-      );
-      if (!mounted || generation != _generation || !_pictureReady) return;
-      applied = res?['ok'] == true && res?['applied'] == batch.length;
-      if (res?['ok'] == true && batch.first['type'] == 'openEditor') {
-        editor = res?['editor'] as Map? ?? const {'mode': 'legacy'};
-      }
-      if (mounted) {
-        if (applied) {
-          _inputRtt = inputClock.elapsedMilliseconds;
-          if (_autoQuality && _inputRtt != null) {
-            _linkQuality.observe(_inputRtt!, _sessionClock.elapsed);
-            _updateAutoQuality();
+      if (!_inputSessionRegistered) {
+        try {
+          await _frontend.invokeMapMethod<String, Object?>(
+            'sendComputerDesktopInput',
+            {
+              'id': targetId,
+              'events': [
+                {'type': 'control', 'session': session},
+              ],
+            },
+          ).timeout(_inputRequestTimeout);
+          if (!active()) return;
+          _inputSessionRegistered = true;
+        } on TimeoutException {
+          registrationFailed = true;
+          failureKind = 'timeout';
+        } on PlatformException catch (error) {
+          registrationFailed = true;
+          if (_isControlError(error)) {
+            permissionError = error;
+          } else {
+            failureKind = _isTimeoutError(error) ? 'timeout' : 'failed';
           }
-        }
-        final shape = res?['cursor']?.toString().trim() ?? '';
-        if (shape.isNotEmpty && shape != _cursorShape) {
-          setState(() => _cursorShape = shape);
+        } catch (_) {
+          registrationFailed = true;
+          failureKind = 'failed';
         }
       }
-    } on PlatformException catch (error) {
-      if (!mounted) return;
-      if (error.code == 'computer_permission') {
-        setState(() {
-          _errorCode = error.code;
-          _errorText = error.message ??
-              _t(context, 'Turn on Accessibility for Moze on the Mac.',
-                  '请在 Mac 上给 Moze 打开辅助功能权限。');
-        });
+      if (!registrationFailed) {
+        try {
+          final res = await _frontend.invokeMapMethod<String, Object?>(
+            'sendComputerDesktopInput',
+            {'id': targetId, 'events': wireBatch},
+          ).timeout(_inputRequestTimeout);
+          if (!active()) return;
+          final hostInputSeq = (res?['inputSeq'] as num?)?.toInt();
+          if (hostInputSeq != null) _keySequence = hostInputSeq;
+          outcome = classifyRemoteInputOutcome(res, expected);
+          if (holdsEditor && outcome.applied > 0) {
+            outcome = RemoteInputOutcome(
+              status: outcome.status,
+              applied: outcome.applied,
+              total: outcome.total,
+              editor: outcome.editor ?? const {'mode': 'legacy'},
+              cursor: outcome.cursor,
+            );
+          }
+        } on TimeoutException {
+          failureKind = 'timeout';
+        } on PlatformException catch (error) {
+          if (_isControlError(error)) {
+            permissionError = error;
+          } else {
+            failureKind = _isTimeoutError(error) ? 'timeout' : 'failed';
+          }
+        } on MissingPluginException {
+          failureKind = 'failed';
+        } catch (_) {
+          failureKind = 'failed';
+        }
       }
     } finally {
-      var keyboardInput = false;
-      for (final event in batch) {
-        _probes.remove(event)?.complete(editor);
-        final receipt = _receipts.remove(event);
-        if (receipt != null) {
-          keyboardInput = true;
-          receipt.complete(applied);
-        }
-      }
-      if (mounted && keyboardInput && !applied) {
-        ScaffoldMessenger.maybeOf(context)
-          ?..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(_t(context,
-              'Input not confirmed. Check the Mac screen.', '未收到输入确认，请检查 Mac 画面。'))));
-      }
+      if (!active()) return;
+      _inFlightBatch = null;
       _sendBusy = false;
-      if (_pending.isNotEmpty) {
+      final confirmed =
+          failureKind.isEmpty && permissionError == null ? outcome.applied : 0;
+      _completeBatchEvents(batch, confirmed, outcome.editor);
+      if (permissionError == null && failureKind.isEmpty) {
+        if (outcome.status != RemoteInputOutcomeStatus.unconfirmed) {
+          final rtt = _now - inputClock;
+          _inputRtt = rtt.isNegative ? 0 : rtt.inMilliseconds;
+          _noteConfirmed(Duration(milliseconds: _inputRtt!), outcome.applied,
+              outcome.total);
+          if (_autoQuality) {
+            _linkQuality.observe(_inputRtt!, _now);
+            _updateAutoQuality();
+          }
+          if (!_batchMayHoldMouse(batch)) _sessionMayHoldInput = false;
+        }
+        final shape = outcome.cursor;
+        if (shape != null && shape.isNotEmpty && shape != _cursorShape) {
+          setState(() => _cursorShape = shape);
+        }
+        if (!mounted) return;
+        if (outcome.status == RemoteInputOutcomeStatus.partial) {
+          _showInputNotice(_t(
+              context,
+              'Only ${outcome.applied} of ${outcome.total} input actions were confirmed. Check the Mac screen.',
+              '仅确认了 ${outcome.applied}/${outcome.total} 个输入动作，请检查 Mac 画面。'));
+        } else if (outcome.status == RemoteInputOutcomeStatus.unconfirmed &&
+            !editing &&
+            _batchNeedsNotice(batch)) {
+          _showInputNotice(_t(
+              context,
+              'Input not confirmed. Check the Mac screen.',
+              '未收到输入确认，请检查 Mac 画面。'));
+        }
+      } else if (permissionError != null) {
+        _handleControlFailure(permissionError);
+      } else {
+        if (!mounted) return;
+        if (_batchMayHoldMouse(batch)) _sessionMayHoldInput = true;
+        final text = failureKind == 'timeout'
+            ? _t(
+                context,
+                'Input timed out. Check the Mac screen before trying again.',
+                '输入确认超时，请先检查 Mac 画面再重试。')
+            : _t(
+                context,
+                'Input not sent. Check the connection and Mac screen.',
+                '输入未送达，请检查连接和 Mac 画面。');
+        if (!editing && _batchNeedsNotice(batch)) _showInputNotice(text);
+      }
+      if (_pending.isNotEmpty && _inputReady) {
         _flushTimer ??= Timer(const Duration(milliseconds: 12), () {
           _flushTimer = null;
           unawaited(_flush());
@@ -1286,7 +2430,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       };
 
   void _pointerDown(PointerDownEvent event) {
-    if (!_pictureReady) return;
+    // Coordinates belong to the accepted picture of this input session only.
+    if (!_inputReady) return;
     // Yield left/right screen edge swipes to Android's system back gesture so
     // swiping back from RemoteDesktopPage never gets swallowed as a drag/click.
     if (defaultTargetPlatform == TargetPlatform.android) {
@@ -1355,14 +2500,19 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _dragging = false;
       _scrollAccumX = 0;
       _scrollAccumY = 0;
-      _pinchBase = _zoom;
-      _pinchDistance = (_pointers.values.first - _pointers.values.last).distance;
+      _twoFingerTracker = TwoFingerGestureTracker([
+        _pointers.values.elementAt(0),
+        _pointers.values.elementAt(1),
+      ]);
+      _multiTouchHold = true;
       _pinching = false;
       _twoFingerDownAt = DateTime.now();
       _twoFingerMoved = false;
       _scrollCentroid = _centroid();
     } else if (_pointers.length >= 3) {
       _holdTimer?.cancel();
+      _multiTouchHold = true;
+      _twoFingerTracker = null;
       _twoFingerDownAt = null;
       _threeFingerStart = _centroid();
       _threeFingerFired = false;
@@ -1390,53 +2540,52 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       return;
     }
     if (_pointers.length == 2) {
-      final centroid = _centroid();
-      if (centroid == null) return;
-      final previous = _scrollCentroid;
-      _scrollCentroid = centroid;
-      final distance = (_pointers.values.first - _pointers.values.last).distance;
-      if (_pinchDistance > 12 && (_pinching || (distance - _pinchDistance).abs() > 12)) {
-        _scrolled = _twoFingerMoved = _pinching = true;
+      final tracker = _twoFingerTracker;
+      if (tracker == null) return;
+      final pts = _pointers.values.toList(growable: false);
+      if (pts.length < 2) return;
+      final step = tracker.update(pts.sublist(0, 2));
+      if (step.mode == TwoFingerGestureMode.undecided) return;
+      _scrolled = _twoFingerMoved = true;
+      if (step.mode == TwoFingerGestureMode.pinch) {
+        _pinching = true;
         setState(() {
-          _zoom = (_pinchBase * distance / _pinchDistance).clamp(1.0, 5.0);
-          if (previous != null) _pan += centroid - previous;
+          _zoom = (_zoom * step.scaleFactor).clamp(1.0, 5.0);
+          _pan += step.panDelta;
         });
         return;
       }
-      if (previous != null) {
-        final delta = centroid - previous;
-        if ((_zoom > 1 || _fit != BoxFit.contain) && delta.distance > 0) {
-          _twoFingerMoved = _scrolled = true;
-          setState(() => _pan += delta);
-          return;
-        }
-        if (delta.distance > 1.2) _twoFingerMoved = true;
-        _scrollAccumX += delta.dx * 3.2;
-        _scrollAccumY += delta.dy * 3.2;
-        final now = DateTime.now();
-        if (_lastScrollAt == null ||
-            now.difference(_lastScrollAt!) >= const Duration(milliseconds: 16)) {
-          final sx = _scrollAccumX.truncate();
-          final sy = _scrollAccumY.truncate();
-          if (sx != 0 || sy != 0) {
-            _lastScrollAt = now;
-            _scrollAccumX -= sx;
-            _scrollAccumY -= sy;
-            final p = _cursor ?? const Offset(0.5, 0.5);
-            _queue({
-              'type': 'scroll',
-              'dx': sx,
-              'dy': sy,
-              'x': p.dx,
-              'y': p.dy,
-            });
-            _scrolled = true;
-          }
+      _pinching = false;
+      final delta = step.panDelta;
+      if ((_zoom > 1 || _fit != BoxFit.contain || _keyboardPannable) &&
+          delta.distance > 0) {
+        setState(() => _pan += delta);
+        return;
+      }
+      _scrollAccumX += delta.dx * 3.2;
+      _scrollAccumY += delta.dy * 3.2;
+      final now = DateTime.now();
+      if (_lastScrollAt == null ||
+          now.difference(_lastScrollAt!) >= const Duration(milliseconds: 16)) {
+        final sx = _scrollAccumX.truncate();
+        final sy = _scrollAccumY.truncate();
+        if (sx != 0 || sy != 0) {
+          _lastScrollAt = now;
+          _scrollAccumX -= sx;
+          _scrollAccumY -= sy;
+          final p = _cursor ?? const Offset(0.5, 0.5);
+          _queue({
+            'type': 'scroll',
+            'dx': sx,
+            'dy': sy,
+            'x': p.dx,
+            'y': p.dy,
+          });
         }
       }
       return;
     }
-    if (_pointers.length != 1 || _pinching) return;
+    if (_pointers.length != 1 || _pinching || _multiTouchHold) return;
     if (_trackpadMode) {
       final previous = _trackpadStart;
       if (previous == null || _imageRect.width <= 0) return;
@@ -1495,14 +2644,18 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         (localPos - _lastTapPos!).distance <= 28;
     _lastTapAt = isDoubleTap ? null : now;
     _lastTapPos = isDoubleTap ? null : localPos;
-    _queueImmediate(_mouse('click', target, clickCount: isDoubleTap ? 2 : 1));
-    _afterClick(target);
+    unawaited(_afterClick(
+        target, _mouse('click', target, clickCount: isDoubleTap ? 2 : 1)));
   }
 
   void _pointerUp(PointerEvent event) {
     if (!_pointers.containsKey(event.pointer)) return;
     if (event is PointerCancelEvent) {
       _releaseActiveDrag(notifyUi: true);
+      _pinching = false;
+      _twoFingerTracker = null;
+      _multiTouchHold = false;
+      _twoFingerDownAt = null;
       _lastTrackpadTapAt = null;
       return;
     }
@@ -1514,8 +2667,12 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     final twoMoved = _twoFingerMoved;
     final wasMultiFinger = _pointers.length >= 2;
     _pointers.remove(event.pointer);
-    if (_pinching) {
-      if (_pointers.isEmpty) { _pinching = false; _press = null; _trackpadStart = null; }
+    if (_pointers.isEmpty) {
+      _pinching = false;
+      _twoFingerTracker = null;
+      _multiTouchHold = false;
+    } else if (_pinching || _twoFingerTracker != null) {
+      _scrollCentroid = _centroid();
       return;
     }
     if (_pointers.isNotEmpty) {
@@ -1524,7 +2681,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           twoStart != null &&
           !twoMoved &&
           !_scrolled &&
-          DateTime.now().difference(twoStart) <= const Duration(milliseconds: 260)) {
+          DateTime.now().difference(twoStart) <=
+              const Duration(milliseconds: 260)) {
         _twoFingerDownAt = null;
         _scrolled = true;
         _rightClick();
@@ -1532,10 +2690,21 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _scrollCentroid = _centroid();
       return;
     }
+    final endedMultiTouch = wasMultiFinger || _multiTouchHold;
+    _twoFingerTracker = null;
+    _multiTouchHold = false;
     _twoFingerDownAt = null;
     _threeFingerStart = null;
     _scrollAccumX = 0;
     _scrollAccumY = 0;
+    if (endedMultiTouch) {
+      _press = null;
+      _dragging = false;
+      _trackpadStart = null;
+      _scrollCentroid = null;
+      _scrolled = false;
+      return;
+    }
     if (_trackpadMode) {
       if (wasHold) {
         final p = _cursor;
@@ -1583,6 +2752,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   }
 
   void _rightClick() {
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
+    if (!_inputReady) return;
     final p = _cursor;
     if (p == null) return;
     _queueImmediate(_mouse('click', p, button: 'right'));
@@ -1598,7 +2772,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   }
 
   void _sendShortcut(String key, List<String> modifiers) {
-    if (!_pictureReady) return;
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
+    if (!_inputReady) return;
     unawaited(HapticFeedback.selectionClick());
     _queueImmediate({
       'type': 'key',
@@ -1608,10 +2786,14 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   }
 
   Future<void> _pastePhoneClipboard() async {
-    if (!_pictureReady) return;
+    if (!_controlAvailable) {
+      _notifyControlBlocked();
+      return;
+    }
+    if (!_inputReady) return;
     final generation = _generation;
     final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (generation != _generation || !_pictureReady) return;
+    if (generation != _generation || !_inputReady) return;
     final text = data?.text ?? '';
     if (!mounted) return;
     if (text.isEmpty) {
@@ -1626,13 +2808,16 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     unawaited(HapticFeedback.selectionClick());
     if (utf8.encode(jsonEncode(text)).length > 48000) {
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-        content: Text(_t(context, 'Paste in smaller parts or upload a file.', '内容过长，请分段粘贴或上传文件。'))));
+          content: Text(_t(context, 'Paste in smaller parts or upload a file.',
+              '内容过长，请分段粘贴或上传文件。'))));
       return;
     }
-    if (!await _sendKeyboardEvent({'type': 'paste', 'text': text}) || !mounted) return;
+    if (!await _sendKeyboardEvent({'type': 'paste', 'text': text}) || !mounted)
+      return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
-        content: Text(_t(context, 'Pasted phone clipboard to Mac', '已把手机剪贴板粘贴到 Mac')),
+        content: Text(
+            _t(context, 'Pasted phone clipboard to Mac', '已把手机剪贴板粘贴到 Mac')),
         duration: const Duration(milliseconds: 1400),
       ),
     );
@@ -1640,7 +2825,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   Future<void> _copyDiagnostics() async {
     await Clipboard.setData(ClipboardData(
-        text: 'Mac $_label\nframe ${_frameWidth}x$_frameHeight inputSeq=$_frameSeq '
+        text:
+            'Mac $_label\nframe ${_frameWidth}x$_frameHeight inputSeq=$_frameSeq '
             'codec=$_codecLabel live=$_pictureReady measuredFps=$_fps '
             'targetFps=${_textureId == null ? "n/a" : _targetFps} '
             'inputRttMs=${_inputRtt ?? "n/a"} '
@@ -1650,6 +2836,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
             'renderIntervalMs=${_renderIntervalMs?.toStringAsFixed(1) ?? "n/a"}\n'
             'screenRecording=${_info['screenRecording']} '
             'accessibility=${_info['accessibility']} '
+            'control=${_controlState.name} '
+            'lastConfirmed=${_linkStatus.lastConfirmedAt == null ? "n/a" : "yes"} '
             'running=${_info['running']}'));
     if (!mounted) return;
     ScaffoldMessenger.maybeOf(context)
@@ -1660,6 +2848,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final studioCanvas = Column(children: [
+      if (!_showKeyboard)
+        SafeArea(
+            top: widget.embedded,
+            bottom: false,
+            child: _deviceBar(context, scheme)),
       Expanded(
         child: Stack(
           fit: StackFit.expand,
@@ -1668,7 +2861,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
               MozePrivacyCurtain(onResume: _togglePrivacy)
             else
               _screen(context, scheme),
-            if (!_privacyMask && (_errorText != null || !_permissionsReady))
+            if (!_privacyMask && (_errorText != null || !_screenGranted))
               Positioned.fill(
                 child: Container(
                   color: const Color(0xCC08090C),
@@ -1681,44 +2874,104 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                   ),
                 ),
               ),
-            if (!_showKeyboard && !_privacyMask) Positioned(
-              top: 60,
-              right: 12,
-              child: SafeArea(top: widget.embedded, bottom: false, child: Material(
-                color: const Color(0xEA151820),
-                shape: const CircleBorder(),
-                child: IconButton(
-                  key: const ValueKey('remote-privacy-mask'),
-                  onPressed: _togglePrivacy,
-                  tooltip: _t(context, 'Mask remote view and pause collaboration', '遮罩远控画面并暂停协同'),
-                  icon: const AppIcon(Icons.visibility_off_outlined, size: 18, color: Colors.white70),
+            if (_inlineUploadFiles != null)
+              Positioned.fill(
+                child: SafeArea(
+                  top: widget.embedded,
+                  bottom: false,
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      _hudExpanded ? 146 : 8,
+                      12,
+                      64,
+                    ),
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: Offstage(
+                        offstage: _showKeyboard || _privacyMask,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 460),
+                          child: MozeDesktopUploadPanel(
+                            key: ValueKey(
+                                'remote-upload-session-$_inlineUploadSession'),
+                            _computerId,
+                            _label,
+                            _inlineUploadFiles!,
+                            workspace: WorkspaceScope.pinnedScope ?? 'local',
+                            resumePendingId: _inlineUploadResumePendingId,
+                            modal: false,
+                            collapsed: _uploadCollapsed,
+                            onToggleCollapsed: () {
+                              final islands = MozeV070IslandCoordinator.shared;
+                              setState(() {
+                                _uploadCollapsed = !_uploadCollapsed;
+                                if (!_uploadCollapsed) _hudExpanded = false;
+                              });
+                              if (_uploadCollapsed) {
+                                islands.close(_uploadIslandId);
+                              } else {
+                                islands.request(_uploadIslandId);
+                              }
+                            },
+                            onClose: _closeInlineUpload,
+                            onReupload: _reuploadInline,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-              )),
-            ),
-            if (!_showKeyboard) Positioned(
-              left: 12,
-              top: 8,
-              right: 12,
-              child: SafeArea(
-                top: widget.embedded,
-                bottom: false,
-                child: _topHud(context),
               ),
-            ),
+            if (!_showKeyboard &&
+                !_privacyMask &&
+                (_windowsOpen || _showShortcuts))
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: 6,
+                child: SafeArea(
+                    top: false,
+                    bottom: false,
+                    child: _toolShelf(context, scheme)),
+              ),
+            if (!_showKeyboard && _hudExpanded)
+              Positioned.fill(
+                child: SafeArea(
+                    top: false,
+                    bottom: false,
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: SingleChildScrollView(
+                        primary: false,
+                        padding: const EdgeInsets.fromLTRB(8, 6, 8, 12),
+                        child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 680),
+                            child: _topHud(context)),
+                      ),
+                    )),
+              ),
           ],
         ),
       ),
-      if (!_privacyMask) ConstrainedBox(constraints: BoxConstraints(maxHeight: math.max(60,
-        MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom -
-        MediaQuery.paddingOf(context).vertical - 1)), child: LayoutBuilder(
-          builder: (context, box) => _controlDeck(context, scheme,
-              box.maxWidth - MediaQuery.paddingOf(context).horizontal),
-        )),
+      if (!_privacyMask)
+        ConstrainedBox(
+            constraints: BoxConstraints(
+                maxHeight: math.max(
+                    60,
+                    MediaQuery.sizeOf(context).height -
+                        MediaQuery.viewInsetsOf(context).bottom -
+                        MediaQuery.paddingOf(context).vertical -
+                        1)),
+            child: LayoutBuilder(
+              builder: (context, box) => _controlDeck(context, scheme,
+                  box.maxWidth - MediaQuery.paddingOf(context).horizontal),
+            )),
     ]);
 
     if (widget.embedded) {
       final embeddedContent = Container(
-        color: const Color(0xFF08090C),
+        color: scheme.surface,
         child: studioCanvas,
       );
       if (widget.onExit != null) {
@@ -1732,17 +2985,239 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       }
       return embeddedContent;
     }
-    return Scaffold(
-      backgroundColor: const Color(0xFF08090C),
-      body: SafeArea(child: studioCanvas),
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: (scheme.brightness == Brightness.dark
+              ? SystemUiOverlayStyle.light
+              : SystemUiOverlayStyle.dark)
+          .copyWith(
+        statusBarColor: Colors.transparent,
+        systemNavigationBarColor: scheme.surface,
+      ),
+      child: Scaffold(
+        backgroundColor: scheme.surface,
+        body: SafeArea(child: studioCanvas),
+      ),
     );
   }
 
-  Widget _controlDeck(BuildContext context, ColorScheme scheme, double available) {
-    final large = MediaQuery.textScalerOf(context).scale(12) > 16;
-    // Use the actual viewport after any outer SafeArea, not the full display.
-    final narrow = available < 354;
-    final compact = large || available < 370;
+  Widget _deviceBar(BuildContext context, ColorScheme scheme) {
+    final healthy = _pictureReady && _controlAvailable && !_privacyMask;
+    final detail = _privacyMask
+        ? _t(context, 'Private', '隐私暂停')
+        : !_controlAvailable && _pictureReady
+            ? _t(context, 'View only', '仅查看')
+            : _connectionStateText(context);
+    final name = healthy && _transferSnapshot?.busy != true
+        ? _label
+        : _transferSnapshot?.busy == true
+            ? _transferSummary(context)
+            : detail;
+    final back = widget.onExit != null || !widget.embedded;
+    final expanded = _hudExpanded;
+    Widget group(List<Widget> actions) =>
+        Stack(alignment: Alignment.center, children: [
+          Positioned.fill(
+              top: 4,
+              bottom: 4,
+              left: 3,
+              right: 3,
+              child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh.withValues(alpha: .68),
+                      borderRadius: BorderRadius.circular(24)))),
+          Material(
+              type: MaterialType.transparency,
+              child: Row(mainAxisSize: MainAxisSize.min, children: actions))
+        ]);
+    return Material(
+        color: scheme.surface,
+        child: SizedBox(
+            height: 48,
+            child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Row(children: [
+                  if (back)
+                    group([
+                      IconButton(
+                          tooltip: MaterialLocalizations.of(context)
+                              .backButtonTooltip,
+                          onPressed: widget.onExit ??
+                              () => Navigator.of(context).maybePop(),
+                          icon:
+                              const AppIcon(Icons.arrow_back_rounded, size: 21))
+                    ]),
+                  Expanded(
+                      child: Align(
+                          alignment: Alignment.center,
+                          child: InkWell(
+                              key: ValueKey(expanded
+                                  ? 'remote-status-collapse'
+                                  : 'remote-status-expand'),
+                              borderRadius: BorderRadius.circular(24),
+                              focusNode: expanded ? null : _statusExpandFocus,
+                              onLongPress: _copyDiagnostics,
+                              onTap: () {
+                                if (expanded) {
+                                  _collapseStatusIsland();
+                                  return;
+                                }
+                                setState(() {
+                                  _windowsOpen = false;
+                                  _showShortcuts = false;
+                                });
+                                _requestStatusIsland();
+                              },
+                              child: SizedBox(
+                                  height: 48,
+                                  child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 8),
+                                      child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                                width: 7,
+                                                height: 7,
+                                                decoration: BoxDecoration(
+                                                    color: healthy
+                                                        ? const Color(
+                                                            0xFF23B685)
+                                                        : const Color(
+                                                            0xFFE39731),
+                                                    shape: BoxShape.circle)),
+                                            const SizedBox(width: 7),
+                                            Flexible(
+                                                child: Text(name,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    semanticsLabel:
+                                                        '$_label · $detail',
+                                                    style: TextStyle(
+                                                        color: scheme.onSurface,
+                                                        fontSize: 16,
+                                                        fontWeight:
+                                                            FontWeight.w600))),
+                                            const SizedBox(width: 3),
+                                            AppIcon(
+                                                expanded
+                                                    ? Icons.expand_less_rounded
+                                                    : Icons.expand_more_rounded,
+                                                color: scheme.onSurfaceVariant,
+                                                size: 18)
+                                          ])))))),
+                  if (!_privacyMask)
+                    group([
+                      IconButton(
+                          key: const ValueKey('remote-windows'),
+                          tooltip: _t(context, 'Windows, display and upload',
+                              '窗口、显示与上传'),
+                          onPressed: () {
+                            if (_hudExpanded) _collapseStatusIsland();
+                            setState(() {
+                              _showShortcuts = false;
+                              _windowsOpen = !_windowsOpen;
+                            });
+                          },
+                          icon: AppIcon(Icons.filter_none_rounded,
+                              size: 20,
+                              color: _windowsOpen
+                                  ? scheme.primary
+                                  : scheme.onSurface)),
+                      IconButton(
+                          key: const ValueKey('remote-privacy-mask'),
+                          tooltip: _t(context, 'Privacy pause', '隐私暂停'),
+                          onPressed: _togglePrivacy,
+                          icon: const AppIcon(Icons.visibility_off_outlined,
+                              size: 21)),
+                    ]),
+                ]))));
+  }
+
+  Widget _toolShelf(BuildContext context, ColorScheme scheme) {
+    Widget action(String key, IconData icon, String label, VoidCallback tap,
+        {bool selected = false, FocusNode? focus}) {
+      return Expanded(
+          child: Tooltip(
+              message: key == 'remote-upload'
+                  ? _t(context, 'Upload to Mac', '上传到 Mac')
+                  : label,
+              child: InkWell(
+                  key: ValueKey(key),
+                  onTap: tap,
+                  focusNode: focus,
+                  borderRadius: BorderRadius.circular(16),
+                  child: SizedBox(
+                      height: 48,
+                      child: Center(
+                          child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    AppIcon(icon,
+                                        size: 18,
+                                        color: selected
+                                            ? scheme.primary
+                                            : scheme.onSurface),
+                                    const SizedBox(width: 5),
+                                    Text(label,
+                                        style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w500,
+                                            color: selected
+                                                ? scheme.primary
+                                                : scheme.onSurface)),
+                                  ])))))));
+    }
+
+    return Center(
+        child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: MozeLiquidSurface(
+                shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(23)),
+                style: mozeGlassStyle(scheme, menu: true),
+                child: Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: _showShortcuts
+                        ? _shortcutsStrip(context)
+                        : Column(mainAxisSize: MainAxisSize.min, children: [
+                            _runningAppsDock(context, scheme),
+                            Divider(
+                                height: 1,
+                                color: scheme.outlineVariant
+                                    .withValues(alpha: .4)),
+                            Row(children: [
+                              action('remote-local-fit', Icons.fit_screen,
+                                  _t(context, 'Scale', '比例'), _openFitMenu),
+                              action(
+                                  'remote-fit-phone',
+                                  Icons.stay_current_portrait_outlined,
+                                  _t(context, 'Fit phone', '适配手机'), () {
+                                if (_selectingWindow) return;
+                                final next = !_fitPhoneAspect;
+                                if (_activeWindowId > 0 && next) {
+                                  unawaited(_selectWindow(_activeWindowId,
+                                      fit: true));
+                                } else {
+                                  setState(() => _fitPhoneAspect = next);
+                                }
+                              }, selected: _fitPhoneAspect),
+                              action(
+                                  'remote-upload',
+                                  Icons.file_upload_outlined,
+                                  _t(context, 'Upload', '上传'), () {
+                                setState(() => _windowsOpen = false);
+                                unawaited(_pickInlineUpload());
+                              }, focus: _uploadActionFocus),
+                            ]),
+                          ])))));
+  }
+
+  Widget _controlDeck(
+      BuildContext context, ColorScheme scheme, double available) {
     void mode(bool mouse) {
       if (mouse == _trackpadMode) return;
       _releaseActiveDrag();
@@ -1750,132 +3225,282 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     }
 
     Widget button(String key, String label, IconData icon, VoidCallback tap,
-        {bool selected = false, bool iconOnly = false, bool segment = false}) {
-      final foreground = selected && !segment ? const Color(0xFF101218) : Colors.white;
-      return Semantics(button: true, selected: selected, child: Tooltip(
-        message: label, child: InkWell(
-          key: ValueKey(key), onTap: tap, borderRadius: BorderRadius.circular(12),
-          child: Container(
-            alignment: Alignment.center, height: 48, constraints: const BoxConstraints(minWidth: 48),
-            padding: EdgeInsets.symmetric(horizontal: segment ? 0 : 2, vertical: 6),
-            child: Container(
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: selected ? (segment ? const Color(0xFF303544) : const Color(0xFFE9EDF7))
-                    : (segment ? Colors.transparent : const Color(0xFF1A1D26)),
-                borderRadius: BorderRadius.circular(12)),
-              child: iconOnly || large ? AppIcon(icon, size: 18, color: foreground)
-                  : FittedBox(fit: BoxFit.scaleDown, child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    if (!compact && !segment && (key == 'drag-lock-toggle' || key == 'remote-shortcuts'))
-                      Padding(padding: const EdgeInsets.only(right: 3), child: AppIcon(icon, color: foreground, size: 14)),
-                    Text(label, maxLines: 1, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600,
-                      color: segment && !selected ? Colors.white60 : foreground)),
-                  ])),
-            ),
-          ),
-        ),
-      ));
+        {bool active = false, bool primary = false}) {
+      final foreground = primary
+          ? scheme.onPrimary
+          : active
+              ? scheme.primary
+              : scheme.onSurface;
+      return Expanded(
+          child: Semantics(
+              button: true,
+              selected: active,
+              child: Tooltip(
+                  message: label,
+                  child: InkWell(
+                      key: ValueKey(key),
+                      borderRadius: BorderRadius.circular(24),
+                      onTap: tap,
+                      child: SizedBox(
+                          height: 48,
+                          child: Center(
+                              child: AnimatedContainer(
+                                  duration:
+                                      MediaQuery.disableAnimationsOf(context)
+                                          ? Duration.zero
+                                          : const Duration(milliseconds: 150),
+                                  curve: Curves.easeOut,
+                                  // Keep the highlight independent of icon size and label length.
+                                  width: primary ? 44 : double.infinity,
+                                  height: primary ? 44 : 40,
+                                  margin:
+                                      const EdgeInsets.symmetric(horizontal: 5),
+                                  decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(22),
+                                      color: primary
+                                          ? scheme.primary
+                                          : active
+                                              ? scheme.surfaceContainerLowest
+                                              : Colors.transparent,
+                                      boxShadow: active
+                                          ? [
+                                              BoxShadow(
+                                                  color: scheme.shadow
+                                                      .withValues(alpha: .08),
+                                                  blurRadius: 4,
+                                                  offset: const Offset(0, 1))
+                                            ]
+                                          : null),
+                                  child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        AppIcon(icon,
+                                            color: foreground,
+                                            size: primary ? 22 : 19),
+                                        if (!primary &&
+                                            MediaQuery.textScalerOf(context)
+                                                    .scale(11) <
+                                                16)
+                                          Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 4),
+                                              child: FittedBox(
+                                                  fit: BoxFit.scaleDown,
+                                                  child: Text(label,
+                                                      maxLines: 1,
+                                                      style: TextStyle(
+                                                          color: foreground,
+                                                          fontSize: 11,
+                                                          height: 1.25,
+                                                          fontWeight: active
+                                                              ? FontWeight.w600
+                                                              : FontWeight
+                                                                  .w500)))),
+                                      ]))))))));
     }
 
-    final fitPhone = button('remote-fit-phone', _t(context, 'Fit phone', '适配手机'),
-      Icons.stay_current_portrait_outlined, () {
-        if (_selectingWindow) return;
-        final next = !_fitPhoneAspect;
-        if (_activeWindowId > 0 && next) {
-          unawaited(_selectWindow(_activeWindowId, fit: true));
-        } else {
-          setState(() => _fitPhoneAspect = next);
-        }
-      }, selected: _fitPhoneAspect, iconOnly: true);
+    Widget cluster(int flex, List<Widget> actions) => Expanded(
+        flex: flex,
+        child: Stack(alignment: Alignment.center, children: [
+          Positioned.fill(
+              left: 2,
+              right: 2,
+              top: 1,
+              bottom: 1,
+              child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      color: scheme.surfaceContainerHigh.withValues(alpha: .65),
+                      borderRadius: BorderRadius.circular(24)))),
+          Material(
+              type: MaterialType.transparency, child: Row(children: actions))
+        ]));
     final controls = Row(children: [
-      Expanded(flex: 20, child: Stack(children: [
-        Positioned.fill(top: 6, bottom: 6, child: DecoratedBox(decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(13), color: const Color(0xFF1A1D26)))),
-        Row(children: [
-          Expanded(child: button('remote-mode', _t(context, 'Mouse', '鼠标'), Icons.mouse_outlined,
-              () => mode(true), selected: _trackpadMode, segment: true)),
-          Expanded(child: button('remote-touch', _t(context, 'Touch', '触摸'), Icons.touch_app_outlined,
-              () => mode(false), selected: !_trackpadMode, segment: true)),
-        ]),
-      ])),
-      Expanded(flex: 11, child: button('drag-lock-toggle', _dragLocked ? _t(context,'Release','释放') : _t(context,'Drag','拖拽'),
-        _dragLocked ? Icons.lock_open_rounded : Icons.pan_tool_alt_outlined, _toggleDragLock, selected: _dragLocked)),
-      Expanded(flex: 10, child: button('right-click', _t(context, 'Right', '右键'), Icons.ads_click, _rightClick)),
-      Expanded(flex: 11, child: button('remote-shortcuts', _t(context, 'Shortcuts', '快捷'),
-        Icons.bolt_rounded, () {
-          unawaited(HapticFeedback.selectionClick());
-          setState(() => _showShortcuts = !_showShortcuts);
-        }, selected: _showShortcuts)),
-      SizedBox(width: 48, child: button('remote-keyboard-toggle', _t(context,'Keyboard','键盘输入'),
-        _probing ? Icons.hourglass_top : Icons.keyboard_outlined, _toggleKeyboard, iconOnly: true)),
-      if (!narrow) SizedBox(width: 48, child: fitPhone),
+      cluster(2, [
+        button('remote-mode', _t(context, 'Mouse', '鼠标'), Icons.mouse_outlined,
+            () => mode(true),
+            active: _trackpadMode),
+        button('remote-touch', _t(context, 'Touch', '触摸'),
+            Icons.touch_app_outlined, () => mode(false),
+            active: !_trackpadMode),
+      ]),
+      cluster(3, [
+        button(
+            'drag-lock-toggle',
+            _dragLocked
+                ? _t(context, 'Release', '释放')
+                : _t(context, 'Drag', '拖拽'),
+            _dragLocked ? Icons.lock_open_rounded : Icons.pan_tool_alt_outlined,
+            _toggleDragLock,
+            active: _dragLocked),
+        button('right-click', _t(context, 'Right', '右键'), Icons.ads_click,
+            _rightClick),
+        button('remote-shortcuts', _t(context, 'Shortcuts', '快捷'),
+            Icons.keyboard_command_key_rounded, () {
+          if (_hudExpanded) _collapseStatusIsland();
+          setState(() {
+            _windowsOpen = false;
+            _showShortcuts = !_showShortcuts;
+          });
+        }, active: _showShortcuts),
+      ]),
+      button(
+          'remote-keyboard-toggle',
+          _t(context, 'Keyboard', '键盘输入'),
+          _probing ? Icons.hourglass_top : Icons.keyboard_outlined,
+          _toggleKeyboard,
+          primary: true),
     ]);
-    return Material(color: const Color(0xFF101218), child: SafeArea(
-      top: false, bottom: widget.embedded, child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          if (_showKeyboard) ...[
-            Row(children: [
-              Expanded(child: Align(alignment: Alignment.centerLeft, child: TextButton.icon(
-                key: const ValueKey('remote-return-to-screen'), onPressed: _toggleKeyboard,
-                icon: const Icon(Icons.keyboard_hide_outlined),
-                label: Text(_t(context, 'Screen', '回到画面'), maxLines: 1, overflow: TextOverflow.ellipsis)))),
-              TextButton(onPressed: () => _sendShortcut('escape', const []), child: const Text('Esc')),
-            ]),
-            Flexible(child: SingleChildScrollView(child: _keyboardDrawer(context))),
-          ] else ...[
-            Row(children: [
-              Expanded(child: _showShortcuts ? _shortcutsStrip(context) : _runningAppsDock(context, scheme)),
-              SizedBox(width: 48, child: button('remote-local-fit', _t(context, 'Display size', '显示比例'),
-                Icons.fit_screen, _openFitMenu, iconOnly: true)),
-              if (narrow) SizedBox(width: 48, child: fitPhone),
-              SizedBox(width: 48, child: button('remote-upload', _t(context, 'Upload to Mac', '上传到 Mac'),
-                Icons.upload_file_rounded, () => unawaited(pickDesktopFiles(context, _computerId, _label)), iconOnly: true)),
-            ]),
-            if (available >= 306)
-              controls
-            else
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: SizedBox(width: 298, child: controls),
+    return Material(
+        color: scheme.surface,
+        child: SafeArea(
+            top: false,
+            bottom: widget.embedded,
+            child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  if (!_showKeyboard && _pictureReady && !_controlAvailable)
+                    _controlBlockedBanner(context),
+                  if (_showKeyboard) ...[
+                    if (_session == null)
+                      Row(children: [
+                        IconButton(
+                            key: const ValueKey('remote-return-to-screen'),
+                            onPressed: _toggleKeyboard,
+                            tooltip: _t(context, 'Screen', '回到画面'),
+                            icon: const AppIcon(Icons.keyboard_hide_outlined)),
+                        Expanded(
+                            child: Text(
+                                !_blocked && _liveWithoutSnapshot && !_secure
+                                    ? _t(
+                                        context,
+                                        'Existing Mac text isn’t shown here.',
+                                        '仅输入新文字，原文在 Mac 上')
+                                    : _label,
+                                style: TextStyle(
+                                    color: scheme.onSurfaceVariant,
+                                    fontSize: 13),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis)),
+                        TextButton(
+                            onPressed: () => _sendShortcut('escape', const []),
+                            child: const Text('Esc')),
+                      ]),
+                    Flexible(
+                        child: SingleChildScrollView(
+                            child: _keyboardDrawer(context))),
+                  ] else if (available >= 300)
+                    ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 600),
+                        child: controls)
+                  else
+                    SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(width: 288, child: controls)),
+                ]))));
+  }
+
+  Widget _controlBlockedBanner(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('remote-control-blocked'),
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 4),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            _controlRestoreHint(),
+            key: const ValueKey('remote-control-restore-hint'),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: scheme.onErrorContainer, fontSize: 12, height: 1.3),
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              key: const ValueKey('remote-control-check'),
+              onPressed: _infoBusy
+                  ? null
+                  : () => unawaited(_loadInfo(keepStream: true)),
+              style: TextButton.styleFrom(
+                foregroundColor: scheme.onErrorContainer,
+                minimumSize: const Size(48, 36),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
               ),
-          ],
-        ]))));
+              child: Text(_t(context, 'Check again', '重新检查')),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openFitMenu() async {
     final targetWindow = _activeWindowId;
     final generation = _generation;
-    final selection = await showModalBottomSheet<String>(context: context,
-      showDragHandle: true, builder: (sheet) => SafeArea(child: ListView(shrinkWrap: true, children: [
-        for (final row in [('fit', _t(context, 'Fit entire screen', '完整显示'), BoxFit.contain),
-          ('fill', _t(context, 'Fill screen', '填满屏幕'), BoxFit.cover),
-          ('actual', '100%', BoxFit.none)])
-          ListTile(key: ValueKey('fit-${row.$1}'), title: Text(row.$2),
-            trailing: _fit == row.$3 && _zoom == 1 ? const Icon(Icons.check) : null,
-            onTap: () => Navigator.pop(sheet, row.$1)),
-        if (targetWindow > 0) ...[
-          const Divider(),
-          ListTile(key: const ValueKey('resize-mac-window'),
-            title: Text(_t(context, 'Resize Mac window to phone', '让 Mac 窗口适配手机')),
-            subtitle: _fitPhoneAspect ? Text(_t(context, 'Applied', '已适配')) : null,
-            onTap: () => Navigator.pop(sheet, 'window')),
-        ],
-      ])));
-    if (!mounted || selection == null || generation != _generation || targetWindow != _activeWindowId) return;
+    final selection = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (sheet) => SafeArea(
+                child: ListView(shrinkWrap: true, children: [
+              for (final row in [
+                (
+                  'fit',
+                  _t(context, 'Fit entire screen', '完整显示'),
+                  BoxFit.contain
+                ),
+                ('fill', _t(context, 'Fill screen', '填满屏幕'), BoxFit.cover),
+                ('actual', '100%', BoxFit.none)
+              ])
+                ListTile(
+                    key: ValueKey('fit-${row.$1}'),
+                    title: Text(row.$2),
+                    trailing: _fit == row.$3 && _zoom == 1
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () => Navigator.pop(sheet, row.$1)),
+              if (targetWindow > 0) ...[
+                const Divider(),
+                ListTile(
+                    key: const ValueKey('resize-mac-window'),
+                    title: Text(_t(
+                        context, 'Resize Mac window to phone', '让 Mac 窗口适配手机')),
+                    subtitle: _fitPhoneAspect
+                        ? Text(_t(context, 'Applied', '已适配'))
+                        : null,
+                    onTap: () => Navigator.pop(sheet, 'window')),
+              ],
+            ])));
+    if (!mounted ||
+        selection == null ||
+        generation != _generation ||
+        targetWindow != _activeWindowId) return;
     if (selection == 'window') {
       if (targetWindow > 0) await _selectWindow(targetWindow, fit: true);
       return;
     }
     _releaseActiveDrag();
     setState(() {
-      _fit = switch(selection) { 'fill' => BoxFit.cover, 'actual' => BoxFit.none, _ => BoxFit.contain };
+      _fit = switch (selection) {
+        'fill' => BoxFit.cover,
+        'actual' => BoxFit.none,
+        _ => BoxFit.contain
+      };
       _zoom = 1;
       _pan = Offset.zero;
     });
   }
 
   Widget _shortcutsStrip(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     Widget chip({
       required String label,
       IconData? icon,
@@ -1891,7 +3516,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
             child: Ink(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
-                color: const Color(0xFF1A1D26),
+                color: scheme.surfaceContainerHighest,
                 borderRadius: BorderRadius.circular(12),
               ),
               child: ConstrainedBox(
@@ -1901,15 +3526,17 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (icon != null) ...[
-                      AppIcon(icon, size: 14, color: Colors.white70),
+                      AppIcon(icon, size: 14, color: scheme.onSurfaceVariant),
                       const SizedBox(width: 5),
                     ],
-                    Text(label, maxLines: 1, style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      height: 1.2,
-                      fontWeight: FontWeight.w500,
-                    )),
+                    Text(label,
+                        maxLines: 1,
+                        style: TextStyle(
+                          color: scheme.onSurface,
+                          fontSize: 12,
+                          height: 1.2,
+                          fontWeight: FontWeight.w500,
+                        )),
                   ],
                 ),
               ),
@@ -1986,8 +3613,11 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           ),
           chip(
             key: const ValueKey('shortcut-custom-501'),
-            label: _customModifier.isEmpty ? _customKey : '$_customModifier+$_customKey',
-            onTap: () => _sendShortcut(_customKey, _customModifier.isEmpty ? [] : [_customModifier]),
+            label: _customModifier.isEmpty
+                ? _customKey
+                : '$_customModifier+$_customKey',
+            onTap: () => _sendShortcut(
+                _customKey, _customModifier.isEmpty ? [] : [_customModifier]),
           ),
           chip(
             key: const ValueKey('shortcut-edit-501'),
@@ -2005,269 +3635,419 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   Future<void> _editCustomShortcut() async {
     var key = _customKey;
     var modifier = _customModifier;
-    final save = await showDialog<bool>(context: context, builder: (context) {
-      return StatefulBuilder(builder: (context, update) => AlertDialog(
-        scrollable: true,
-        title: Text(_t(context, 'Remote shortcut', '远控快捷键')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          DropdownButton<String>(
-            isExpanded: true,
-            value: modifier,
-            items: ['', 'cmd', 'ctrl', 'alt', 'shift'].map((value) =>
-                DropdownMenuItem(value: value, child: Text(value.isEmpty ?
-                    _t(context, 'No modifier', '无修饰键') : value))).toList(),
-            onChanged: (value) => update(() => modifier = value ?? ''),
-          ),
-          DropdownButton<String>(
-            isExpanded: true,
-            value: key,
-            items: ['tab', 'escape', 'left', 'right', 'up', 'down', 'c', 'v', 'z']
-                .map((value) => DropdownMenuItem(value: value, child: Text(value))).toList(),
-            onChanged: (value) => update(() => key = value ?? 'tab'),
-          ),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(context).pop(false),
-              child: Text(_t(context, 'Cancel', '取消'))),
-          FilledButton(onPressed: () => Navigator.of(context).pop(true),
-              child: Text(_t(context, 'Save', '保存'))),
-        ],
-      ));
-    });
-    if (mounted && save == true) setState(() {
-      _customKey = key;
-      _customModifier = modifier;
-    });
+    final save = await showDialog<bool>(
+        context: context,
+        builder: (context) {
+          return StatefulBuilder(
+              builder: (context, update) => AlertDialog(
+                    scrollable: true,
+                    title: Text(_t(context, 'Remote shortcut', '远控快捷键')),
+                    content: Column(mainAxisSize: MainAxisSize.min, children: [
+                      DropdownButton<String>(
+                        isExpanded: true,
+                        value: modifier,
+                        items: ['', 'cmd', 'ctrl', 'alt', 'shift']
+                            .map((value) => DropdownMenuItem(
+                                value: value,
+                                child: Text(value.isEmpty
+                                    ? _t(context, 'No modifier', '无修饰键')
+                                    : value)))
+                            .toList(),
+                        onChanged: (value) =>
+                            update(() => modifier = value ?? ''),
+                      ),
+                      DropdownButton<String>(
+                        isExpanded: true,
+                        value: key,
+                        items: [
+                          'tab',
+                          'escape',
+                          'left',
+                          'right',
+                          'up',
+                          'down',
+                          'c',
+                          'v',
+                          'z'
+                        ]
+                            .map((value) => DropdownMenuItem(
+                                value: value, child: Text(value)))
+                            .toList(),
+                        onChanged: (value) =>
+                            update(() => key = value ?? 'tab'),
+                      ),
+                    ]),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.of(context).pop(false),
+                          child: Text(_t(context, 'Cancel', '取消'))),
+                      FilledButton(
+                          onPressed: () => Navigator.of(context).pop(true),
+                          child: Text(_t(context, 'Save', '保存'))),
+                    ],
+                  ));
+        });
+    if (mounted && save == true)
+      setState(() {
+        _customKey = key;
+        _customModifier = modifier;
+      });
   }
 
   Widget _topHud(BuildContext context) {
-    if (!_hudExpanded) {
-      return Align(
-        alignment: Alignment.topRight,
-        child: InkWell(
-          key: const ValueKey('remote-status-expand'),
-          borderRadius: BorderRadius.circular(18),
-          onTap: () {
-            unawaited(HapticFeedback.selectionClick());
-            setState(() => _hudExpanded = true);
-          },
-          onLongPress: _copyDiagnostics,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
-            child: Center(widthFactor: 1, heightFactor: 1, child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-            decoration: BoxDecoration(
-              color: const Color(0xD4151820),
-              borderRadius: BorderRadius.circular(22),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: _streaming && !_waitingForFrame
-                        ? const Color(0xFF76BBFF)
-                        : const Color(0xFFFF9F0A),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Flexible(child: Text(
-                  _label + ' · ' + (_privacyMask ? _t(context, 'Privacy pause', '隐私暂停') : _pictureReady ? _t(context, 'Connected', '已连接') : _t(context, 'Paused', '停帧')) +
-                      (!_pictureReady ? '' :
-                        ' · ${_fps.toStringAsFixed(0)}fps${_inputRtt == null ? '' : ' · RTT $_inputRtt ms'}'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontFeatures: [ui.FontFeature.tabularFigures()],
-                    fontWeight: FontWeight.w500,
-                  ),
-                )),
-                const SizedBox(width: 3),
-                const AppIcon(Icons.keyboard_arrow_down_rounded,
-                    size: 14, color: Colors.white70),
-              ],
-            ),
-          ))),
-        ),
-      );
-    }
-    final compact = MediaQuery.sizeOf(context).width < 580 || MediaQuery.textScalerOf(context).scale(12) > 16;
-    final statusDetail = _privacyMask ? _t(context, 'Privacy pause', '隐私暂停')
-        : _frameWidth > 0 && _frameHeight > 0
+    final scheme = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 580 ||
+        MediaQuery.textScalerOf(context).scale(12) > 16;
+    final frameDetail = _frameWidth > 0 && _frameHeight > 0
         ? '$_codecLabel · ${_fps.toStringAsFixed(0)}fps'
             '${_renderIntervalMs == null ? "" : " · ${_t(context, 'Frame interval', '帧间隔')} ${_renderIntervalMs!.toStringAsFixed(1)}ms"}'
             '${_inputRtt == null ? "" : " · ${_t(context, 'Input RTT', '输入往返')} ${_inputRtt}ms"}'
         : '$_codecLabel · ${_t(context, 'Waiting for a picture', '等待画面')}';
-    final status = compact ? '$statusDetail · $_label' : '$_label · $statusDetail';
-    return MediaQuery.withClampedTextScaling(maxScaleFactor: 1.15, child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: const Color(0xEA151820),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
+    final statusDetail =
+        '${_qualityStatusLabel(context)} · ${_connectionStateText(context)} · $frameDetail';
+    final status = compact
+        ? '${_connectionStateText(context)} · ${_qualityStatusLabel(context)}'
+        : '$_label · $statusDetail';
+    return Focus(
+      focusNode: _statusPanelFocus,
+      canRequestFocus: true,
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          _collapseStatusIsland();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLowest,
+            boxShadow: [
+              BoxShadow(
+                  color: scheme.shadow.withValues(alpha: .09),
+                  blurRadius: 18,
+                  offset: const Offset(0, 5))
+            ],
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: scheme.onSurface.withValues(alpha: 0.09)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              MediaQuery.withClampedTextScaling(
+                  maxScaleFactor: 1.15,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Tooltip(
+                            message:
+                                '$_label · $statusDetail · ${_qualityLabel(context)}',
+                            child: Text(
+                              status,
+                              key: const ValueKey('remote-device-status'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: scheme.onSurface,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            )),
+                      ),
+                      const SizedBox(width: 6),
+                      PopupMenuButton<String>(
+                        key: const ValueKey('cursor-style-pill'),
+                        tooltip: _t(context, 'Cursor style', '鼠标样式'),
+                        color: scheme.surfaceContainerHigh,
+                        initialValue: _cursorStyle,
+                        onSelected: _setCursorStyle,
+                        itemBuilder: (context) => [
+                          PopupMenuItem(
+                            value: 'windows',
+                            child: Text(
+                              _t(context, 'Windows Classic (White)',
+                                  'Windows 经典 (白色)'),
+                              style: TextStyle(
+                                  color: scheme.onSurface, fontSize: 13),
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'macos',
+                            child: Text(
+                              _t(context, 'macOS Classic (Black)',
+                                  'macOS 经典 (黑色)'),
+                              style: TextStyle(
+                                  color: scheme.onSurface, fontSize: 13),
+                            ),
+                          ),
+                          PopupMenuItem(
+                            value: 'host',
+                            child: Text(
+                              _t(context, 'Mac Native Cursor', 'Mac 系统原生指针'),
+                              style: TextStyle(
+                                  color: scheme.onSurface, fontSize: 13),
+                            ),
+                          ),
+                        ],
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: scheme.onSurface.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            compact
+                                ? switch (_cursorStyle) {
+                                    'macos' => 'Mac',
+                                    'host' => _t(context, 'Host', '原生'),
+                                    _ => 'Win',
+                                  }
+                                : _cursorStyleLabel(context),
+                            style: TextStyle(
+                              color: scheme.onSurface,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                          message: '${_qualityStatusLabel(context)} · '
+                              '${_t(context, 'Quality: tap to cycle, hold for automatic', '画质：点击切换，长按自动')}',
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            key: const ValueKey('remote-quality-501'),
+                            onTap: _privacyMask ? null : _cycleQuality,
+                            onLongPress: _privacyMask
+                                ? null
+                                : () {
+                                    _qualityIdle?.cancel();
+                                    _qualityIdle = null;
+                                    setState(
+                                        () => _autoQuality = !_autoQuality);
+                                    _linkQuality.reset();
+                                    if (_autoQuality) _updateAutoQuality();
+                                  },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: scheme.onSurface.withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Text(
+                                compact
+                                    ? _t(context, 'Quality', '画质')
+                                    : _autoQuality
+                                        ? '${_t(context, 'Auto', '自动')} · ${_qualityShortLabel()}'
+                                        : _qualityLabel(context),
+                                key: const ValueKey('remote-quality-label'),
+                                style: TextStyle(
+                                  color: scheme.onSurface,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          )),
+                      const SizedBox(width: 4),
+                      Tooltip(
+                        message: _t(context, '4K stream (toggles 2.5K / 4K)', '4K 超清投屏（在 2.5K 与 4K 间切换）'),
+                        child: InkWell(
+                          key: const ValueKey('remote-quality-4k'),
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: _privacyMask ? null : _toggle4kQuality,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: _streamMaxWidth == 3840
+                                  ? scheme.primary.withValues(alpha: 0.2)
+                                  : scheme.onSurface.withValues(alpha: 0.08),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '4K',
+                              style: TextStyle(
+                                color: _streamMaxWidth == 3840 ? scheme.primary : scheme.onSurface,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      InkWell(
+                        key: const ValueKey('remote-retry-video'),
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: _infoBusy || _privacyMask
+                            ? null
+                            : () => unawaited(_loadInfo()),
+                        child: Tooltip(
+                            message: _t(context, 'Reconnect · Retry H.264',
+                                '重连 · 重试 H.264'),
+                            child: SizedBox.square(
+                                dimension: 42,
+                                child: Center(
+                                    child: AppIcon(Icons.refresh,
+                                        size: 18,
+                                        color: _infoBusy
+                                            ? scheme.outline
+                                            : scheme.onSurfaceVariant)))),
+                      ),
+                      if (widget.onOpenDevices != null)
+                        InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: widget.onOpenDevices,
+                          child: Padding(
+                            padding: EdgeInsets.all(5),
+                            child: AppIcon(Icons.tune_rounded,
+                                size: 16, color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                    ],
+                  )),
+              if (compact)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(0, 2, 0, 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      frameDetail,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              Divider(
+                  height: 14,
+                  color: scheme.outlineVariant.withValues(alpha: .45)),
+              _RemoteLinkStatusBar(status: _linkStatus),
+              _buildPermissionAndTransferRows(context),
+            ],
+          ),
+        ),
       ),
-      child: Row(
+    );
+  }
+
+  Widget _buildPermissionAndTransferRows(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final transfer = _transferSnapshot;
+    Widget chip(String key, String label, Color color) => Container(
+          key: ValueKey(key),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.07),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: color,
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        );
+    final pictureColor = _privacyMask
+        ? const Color(0xFFFFD28A)
+        : _screenGranted
+            ? scheme.primary
+            : scheme.error;
+    final inputColor = _controlAvailable
+        ? scheme.primary
+        : _controlState == RemoteControlState.checking
+            ? scheme.outline
+            : scheme.error;
+    final showTransfer = transfer != null;
+    return Padding(
+      padding: const EdgeInsets.only(left: 0, right: 0, top: 4, bottom: 4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.onExit != null || !widget.embedded) ...[
-            InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: widget.onExit ?? () => Navigator.of(context).maybePop(),
-              child: const Padding(
-                padding: EdgeInsets.all(5),
-                child: AppIcon(Icons.arrow_back_ios_new_rounded,
-                    size: 15, color: Colors.white),
+          Wrap(
+            spacing: 6,
+            runSpacing: 3,
+            children: [
+              chip(
+                'remote-permission-picture',
+                _picturePermissionLabel(context),
+                pictureColor,
               ),
-            ),
-            const SizedBox(width: 4),
-          ],
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _streaming && !_waitingForFrame
-                  ? const Color(0xFF76BBFF)
-                  : const Color(0xFFFF9F0A),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Tooltip(message: '$_label · $statusDetail · ${_qualityLabel(context)}',
-            child: Text(
-              status,
-              key: const ValueKey('remote-device-status'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-              ),
-            )),
-          ),
-          const SizedBox(width: 6),
-          PopupMenuButton<String>(
-            key: const ValueKey('cursor-style-pill'),
-            tooltip: _t(context, 'Cursor style', '鼠标样式'),
-            color: const Color(0xFF1A1D26),
-            initialValue: _cursorStyle,
-            onSelected: _setCursorStyle,
-            itemBuilder: (context) => [
-              PopupMenuItem(
-                value: 'windows',
-                child: Text(
-                  _t(context, 'Windows Classic (White)', 'Windows 经典 (白色)'),
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'macos',
-                child: Text(
-                  _t(context, 'macOS Classic (Black)', 'macOS 经典 (黑色)'),
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'host',
-                child: Text(
-                  _t(context, 'Mac Native Cursor', 'Mac 系统原生指针'),
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
-                ),
+              chip(
+                'remote-permission-input',
+                _inputPermissionLabel(context),
+                inputColor,
               ),
             ],
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Text(
-                compact ? switch (_cursorStyle) {
-                  'macos' => 'Mac', 'host' => _t(context, 'Host', '原生'), _ => 'Win',
-                } : _cursorStyleLabel(context),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
+          ),
+          if (showTransfer) ...[
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _transferSummary(context),
+                    key: const ValueKey('remote-transfer-summary'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: scheme.onSurfaceVariant,
+                      fontSize: 11.5,
+                      fontFeatures: [ui.FontFeature.tabularFigures()],
+                    ),
+                  ),
                 ),
-              ),
+                if (transfer.busy)
+                  TextButton(
+                    key: const ValueKey('remote-transfer-stop'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFFFD28A),
+                      minimumSize: const Size(48, 36),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    onPressed: () => unawaited(
+                        MozeRemoteTransferMonitor.shared.requestStop()),
+                    child: Text(
+                      _t(context, 'Stop', '停止'),
+                      maxLines: 1,
+                    ),
+                  ),
+              ],
             ),
-          ),
-          const SizedBox(width: 4),
-          Tooltip(
-            message: _t(context, 'Quality: tap to cycle, hold for automatic',
-                '画质：点击切换，长按自动'),
-            child: InkWell(
-            borderRadius: BorderRadius.circular(12),
-            key: const ValueKey('remote-quality-501'),
-            onTap: _privacyMask ? null : _cycleQuality,
-            onLongPress: _privacyMask ? null : () {
-              setState(() => _autoQuality = !_autoQuality);
-              _linkQuality.reset();
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(12),
+            if (transfer.busy)
+              LinearProgressIndicator(
+                key: const ValueKey('remote-transfer-progress'),
+                value: transfer.fraction,
+                minHeight: 3,
               ),
-              child: Text(
-                _autoQuality ? _t(context, 'Auto', '自动') : compact ? switch (_streamMaxWidth) {
-                  1280 => '720p', 1920 => '1080p', _ => '2.5K',
-                } : _qualityLabel(context),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          )),
-          const SizedBox(width: 4),
-          InkWell(
-            key: const ValueKey('remote-retry-video'),
-            borderRadius: BorderRadius.circular(12),
-            onTap: _infoBusy || _privacyMask ? null : () => unawaited(_loadInfo()),
-            child: Tooltip(message: _t(context, 'Reconnect · Retry H.264', '重连 · 重试 H.264'),
-              child: SizedBox.square(dimension: 36, child: Center(child: AppIcon(
-                Icons.refresh, size: 18, color: _infoBusy ? Colors.white38 : Colors.white70)))),
-
-          ),
-          if (widget.onOpenDevices != null)
-            InkWell(
-              borderRadius: BorderRadius.circular(12),
-              onTap: widget.onOpenDevices,
-              child: const Padding(
-                padding: EdgeInsets.all(5),
-                child: AppIcon(Icons.tune_rounded,
-                    size: 16, color: Colors.white70),
-              ),
-            ),
-          InkWell(
-            borderRadius: BorderRadius.circular(12),
-            key: const ValueKey('remote-status-collapse'),
-            onTap: () {
-              unawaited(HapticFeedback.selectionClick());
-              setState(() => _hudExpanded = false);
-            },
-            child: const SizedBox.square(
-              dimension: 44,
-              child: Center(child: AppIcon(Icons.keyboard_arrow_up_rounded,
-                  size: 17, color: Colors.white70)),
-            ),
-          ),
+          ],
         ],
       ),
-    ));
+    );
   }
 
   Widget _screen(BuildContext context, ColorScheme scheme) {
+    // Scaffold consumes the IME insets before laying out its body. An embedded
+    // viewer may itself sit inside another already-resized scaffold.
+    final view = View.of(context);
+    final inset = math.max(MediaQuery.viewInsetsOf(context).bottom,
+        view.viewInsets.bottom / view.devicePixelRatio);
     return LayoutBuilder(builder: (context, constraints) {
       _viewportAspect =
           (constraints.maxWidth / math.max(1.0, constraints.maxHeight))
@@ -2278,17 +4058,34 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       final viewport = constraints.biggest;
       final contain = math.min(viewport.width, viewport.height * aspect);
       final cover = math.max(viewport.width, viewport.height * aspect);
-      final width = _zoom * switch (_fit) {
-        BoxFit.cover => cover,
-        BoxFit.none when _frameWidth > 0 => _frameWidth / MediaQuery.devicePixelRatioOf(context),
-        _ => contain,
-      };
+      // Keep tall Mac windows legible when the phone IME consumes half the
+      // viewport. The same rect drives hit testing and cursor rendering.
+      final followField = _showKeyboard &&
+          _fit == BoxFit.contain &&
+          aspect < 1 &&
+          inset > 0 &&
+          _keyboardAnchor != null;
+      final width = _zoom *
+          switch (_fit) {
+            BoxFit.cover => cover,
+            BoxFit.none when _frameWidth > 0 =>
+              _frameWidth / MediaQuery.devicePixelRatioOf(context),
+            _ when followField =>
+              math.min(viewport.width, (viewport.height + inset) * aspect),
+            _ => contain,
+          };
       final height = width / aspect;
       final dx = math.max(0.0, (width - viewport.width) / 2);
       final dy = math.max(0.0, (height - viewport.height) / 2);
-      _pan = Offset(_pan.dx.clamp(-dx, dx), _pan.dy.clamp(-dy, dy));
-      final rect = Rect.fromCenter(center: viewport.center(Offset.zero) + _pan,
-        width: width, height: height);
+      _keyboardPannable = followField && dy > 0;
+      final focusY =
+          followField ? ((.5 - _keyboardAnchor!) * height).clamp(-dy, dy) : 0.0;
+      _pan = Offset(
+          _pan.dx.clamp(-dx, dx), _pan.dy.clamp(-dy - focusY, dy - focusY));
+      final rect = Rect.fromCenter(
+          center: viewport.center(Offset.zero) + _pan + Offset(0, focusY),
+          width: width,
+          height: height);
       _imageRect = rect;
       return Listener(
         key: const ValueKey('mac-desktop-surface'),
@@ -2309,8 +4106,18 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                       textureId: _textureId!,
                       filterQuality: FilterQuality.medium,
                     )
-                  : (_uiImage == null
-                      ? Container(
+                  : ValueListenableBuilder<ui.Image?>(
+                      valueListenable: _frameImage,
+                      builder: (context, image, _) {
+                        if (image != null) {
+                          return RawImage(
+                            image: image,
+                            key: const ValueKey('mac-desktop-frame'),
+                            fit: BoxFit.fill,
+                            filterQuality: FilterQuality.medium,
+                          );
+                        }
+                        return Container(
                           color: const Color(0xFF08090C),
                           alignment: Alignment.center,
                           child: FittedBox(
@@ -2319,46 +4126,50 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (_streaming || _infoBusy)
-                                  const CircularProgressIndicator(strokeWidth: 2)
+                                  const CircularProgressIndicator(
+                                      strokeWidth: 2)
                                 else
                                   const AppIcon(Icons.desktop_windows_outlined,
                                       size: 40, color: Colors.white38),
                                 const SizedBox(height: 10),
                                 Text(
                                   _streaming
-                                      ? _t(context, 'Waiting for the Mac picture…',
+                                      ? _t(
+                                          context,
+                                          'Waiting for the Mac picture…',
                                           '正在等待 Mac 画面…')
-                                      : _t(context, 'The desktop stream is paused.',
+                                      : _t(
+                                          context,
+                                          'The desktop stream is paused.',
                                           '桌面画面已暂停。'),
                                   style: const TextStyle(color: Colors.white54),
                                 ),
                               ],
                             ),
                           ),
-                        )
-                      : RawImage(
-                          image: _uiImage,
-                          key: const ValueKey('mac-desktop-frame'),
-                          fit: BoxFit.fill,
-                          filterQuality: FilterQuality.medium,
-                        )),
+                        );
+                      }),
             ),
           ),
-          if (_waitingForFrame && (_textureId != null || _uiImage != null))
+          if (_waitingForFrame &&
+              (_textureId != null || _frameImage.value != null))
             Positioned.fill(
               child: ColoredBox(
                 color: const Color(0x9908090C),
                 child: Center(
-                  child: Semantics(liveRegion: true, child: Text(
-                    _t(context, 'Waiting for a fresh frame · Input paused',
-                        '等待新画面 · 输入已暂停'),
-                    key: const ValueKey('mac-desktop-stale'),
-                    style: const TextStyle(color: Colors.white70),
-                  )),
+                  child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _t(context, 'Waiting for a fresh frame · Input paused',
+                            '等待新画面 · 输入已暂停'),
+                        key: const ValueKey('mac-desktop-stale'),
+                        style: const TextStyle(color: Colors.white70),
+                      )),
                 ),
               ),
             ),
-          if (_pictureReady && _cursorStyle != 'host' &&
+          if (_pictureReady &&
+              _cursorStyle != 'host' &&
               _cursor != null &&
               (_trackpadMode || _dragging)) ...[
             Builder(builder: (context) {
@@ -2406,7 +4217,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
               right: 12,
               bottom: 12,
               child: FilledButton.icon(
-                onPressed: _permissionsReady ? _start : null,
+                onPressed: _pictureAllowed ? _start : null,
                 icon: const AppIcon(Icons.play_arrow_rounded, size: 18),
                 label: Text(_t(context, 'Resume', '继续画面')),
               ),
@@ -2417,142 +4228,159 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   }
 
   Widget _runningAppsDock(BuildContext context, ColorScheme scheme) {
-    Widget appPill({
-      required bool selected,
-      required String label,
-      required VoidCallback onTap,
-      Widget? leading,
-    }) =>
-        Padding(
-          padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
+    final counts = <String, int>{};
+    String nameOf(Map win) => '${win['appName'] ?? win['title'] ?? 'App'}';
+    for (final win in _windows) {
+      counts.update(nameOf(win), (n) => n + 1, ifAbsent: () => 1);
+    }
+    Widget destination(int index) {
+      final win = index == 0 ? null : _windows[index - 1];
+      final wid = (win?['windowId'] as num?)?.toInt() ?? 0;
+      final pid = (win?['pid'] as num?)?.toInt();
+      final name = win == null ? _t(context, 'Desktop', '全桌面') : nameOf(win);
+      final label = win != null && counts[name]! > 1 ? '$name · #$wid' : name;
+      final bytes = win == null
+          ? null
+          : _iconCache['${win['bundleId'] ?? win['appName'] ?? ''}'];
+      final selected = _activeWindowId == wid;
+      final ink = selected ? scheme.primary : scheme.onSurfaceVariant;
+      return Semantics(
+        button: true,
+        selected: selected,
+        child: Tooltip(
+          message: label,
           child: InkWell(
-            borderRadius: BorderRadius.circular(12),
-            onTap: onTap,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: selected
-                    ? const Color(0xFF282D3B)
-                    : const Color(0xFF171A22),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (leading != null) ...[leading, const SizedBox(width: 6)],
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 110),
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: selected ? Colors.white : Colors.white70,
-                        fontSize: 11.5,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            borderRadius: BorderRadius.circular(13),
+            onTap: () => unawaited(win == null
+                ? _selectWindow(0)
+                : _selectWindow(wid, pid: pid, fit: _fitPhoneAspect)),
+            child:
+                Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              if (bytes != null)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(5),
+                  child: Image.memory(bytes,
+                      width: 21, height: 21, fit: BoxFit.cover),
+                )
+              else
+                AppIcon(
+                    win == null
+                        ? Icons.desktop_mac_outlined
+                        : Icons.apps_outlined,
+                    size: 21,
+                    color: ink),
+              const SizedBox(height: 2),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      if (selected) ...[
+                        Container(
+                            width: 5,
+                            height: 5,
+                            decoration: BoxDecoration(
+                                color: ink, shape: BoxShape.circle)),
+                        const SizedBox(width: 4),
+                      ],
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 84),
+                        child: Text(
+                            win != null && counts[name]! > 1 ? name : label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: ink,
+                                fontSize: 10.5,
+                                height: 1.15,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500)),
                       ),
-                    ),
-                  ),
-                ],
+                      if (win != null && counts[name]! > 1)
+                        Text(' #$wid',
+                            style: TextStyle(
+                                color: ink, fontSize: 10.5, height: 1.15)),
+                    ])),
               ),
-            ),
+            ]),
           ),
-        );
+        ),
+      );
+    }
 
     return SizedBox(
       height: 48,
-      child: Row(
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: _loadingWindows ? null : () => unawaited(_loadWindows()),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-              child: AppIcon(
-                Icons.refresh,
-                size: 16,
-                color: _loadingWindows ? Colors.white38 : Colors.white70,
-              ),
-            ),
-          ),
-          Expanded(
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              children: [
-                appPill(
-                  selected: _activeWindowId == 0,
-                  label: _t(context, 'Desktop', '全桌面'),
-                  leading: const AppIcon(Icons.desktop_mac_outlined,
-                      size: 14, color: Colors.white70),
-                  onTap: () => unawaited(_selectWindow(0)),
-                ),
-                for (final win in _windows)
-                  Builder(builder: (context) {
-                    final wid = (win['windowId'] as num?)?.toInt() ?? 0;
-                    final pid = (win['pid'] as num?)?.toInt();
-                    final bundle = '${win['bundleId'] ?? win['appName'] ?? ''}';
-                    final iconBytes = _iconCache[bundle];
-                    final name = '${win['appName'] ?? win['title'] ?? 'App'}';
-                    return appPill(
-                      selected: _activeWindowId == wid,
-                      label: _windows.where((item) => item['appName'] == name).length > 1
-                          ? '$name · #$wid' : name,
-                      leading: iconBytes != null
-                          ? ClipRRect(
-                              borderRadius: BorderRadius.circular(4),
-                              child: Image.memory(
-                                iconBytes,
-                                width: 16,
-                                height: 16,
-                                fit: BoxFit.cover,
-                              ),
-                            )
-                          : const AppIcon(Icons.apps_outlined,
-                              size: 14, color: Colors.white70),
-                      onTap: () => unawaited(_selectWindow(wid, pid: pid, fit: _fitPhoneAspect)),
-                    );
-                  }),
-              ],
-            ),
-          ),
-        ],
-      ),
+      child: Row(children: [
+        IconButton(
+          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+          tooltip: _t(context, 'Refresh windows', '刷新窗口'),
+          onPressed: _loadingWindows ? null : () => unawaited(_loadWindows()),
+          icon: AppIcon(Icons.refresh_rounded,
+              size: 19,
+              color:
+                  _loadingWindows ? scheme.outline : scheme.onSurfaceVariant),
+        ),
+        Expanded(child: LayoutBuilder(builder: (context, constraints) {
+          // Keep complete targets at both edges, including in split screen.
+          final count = _windows.length + 1;
+          final perPage = math.max(1, (constraints.maxWidth / 65).floor());
+          final pages = (count / perPage).ceil();
+          return PageView.builder(
+            key: PageStorageKey('remote-windows-$perPage-$pages'),
+            itemCount: pages,
+            itemBuilder: (context, page) => Row(children: [
+              for (var i = 0; i < perPage; i++)
+                Expanded(
+                    child: page * perPage + i < count
+                        ? destination(page * perPage + i)
+                        : const SizedBox.shrink()),
+            ]),
+          );
+        })),
+      ]),
     );
   }
 
   Widget _keyboardDrawer(BuildContext context) {
     final session = _session;
     if (session != null) {
-      return RemoteEditField(key: ObjectKey(session), session: session,
-        loading: _probing || _entering,
-        enter: () => unawaited(_macReturn(session)),
-        live: () {
-          if (session.paused) {
-            unawaited(_reloadEditor(session, useLive: true));
-          } else {
-            setState(() {
-              session.dispose();
-              _session = null;
-            });
-          }
-        },
-        reload: () => unawaited(_reloadEditor(session)));
+      return RemoteEditField(
+          key: ObjectKey(session),
+          session: session,
+          loading: _probing || _entering,
+          waitingReturn: _returnPending == session,
+          enter: () => unawaited(_macReturn(session)),
+          close: _toggleKeyboard,
+          escape: () => _sendShortcut('escape', const []),
+          live: () {
+            if (session.paused) {
+              unawaited(_reloadEditor(session, useLive: true));
+            } else {
+              setState(() {
+                _editorReads?.cancel();
+                session.dispose();
+                _session = null;
+              });
+            }
+          },
+          reload: () => unawaited(_reloadEditor(session)));
     }
     return Column(mainAxisSize: MainAxisSize.min, children: [
-      if (_blocked) TextButton(onPressed: () => unawaited(_openKeyboard()),
-        child: Text(_t(context, 'Input paused · Check target again', '输入已暂停，点此重新确认目标'))),
-      if (!_blocked && _liveWithoutSnapshot && !_secure)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          child: Text(_t(context, 'Live input · Existing Mac text isn’t shown here.',
-              '实时输入 · 这里不显示 Mac 已有文字。'),
-            maxLines: 2, overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white70, fontSize: 12))),
+      if (_blocked)
+        TextButton(
+            onPressed: () => unawaited(_openKeyboard()),
+            child: Text(_t(context, 'Input paused · Check target again',
+                '输入已暂停，点此重新确认目标'))),
       RemoteKeyboard(
         key: ValueKey(_target),
         draft: _keyboard,
         secure: _secure,
-        ready: _streaming && !_waitingForFrame && !_blocked && !_probing,
+        ready: _streaming &&
+            !_waitingForFrame &&
+            !_blocked &&
+            !_probing &&
+            _controlAvailable,
         send: _sendGuarded,
       ),
     ]);
@@ -2580,7 +4408,9 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                 shape: BoxShape.circle,
               ),
               child: AppIcon(
-                isPermission ? Icons.lock_outline_rounded : Icons.wifi_off_rounded,
+                isPermission
+                    ? Icons.lock_outline_rounded
+                    : Icons.wifi_off_rounded,
                 size: 22,
                 color: isPermission ? const Color(0xFFFF9F0A) : Colors.white70,
               ),
@@ -2598,7 +4428,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
             const SizedBox(height: 6),
             Text(
               isPermission
-                  ? _t(context,
+                  ? _t(
+                      context,
                       'On the Mac: System Settings → Privacy & Security → Accessibility / Screen Recording → turn on Moze.',
                       '在 Mac 上前往「系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制」允许 Moze，然后重开一次。')
                   : (_errorText ?? ''),
@@ -2606,6 +4437,20 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
               style: const TextStyle(
                 color: Colors.white60,
                 fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _t(
+                  context,
+                  'Only desktop access failed here. Device online, workspace readable and file access are checked separately and stay unverified until confirmed.',
+                  '这里仅桌面连接未完成；设备在线、工作区可读、文件可访问分别确认，未确认前保持“尚未核实”。'),
+              key: const ValueKey('remote-desktop-scope-note'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white60,
+                fontSize: 12,
                 height: 1.4,
               ),
             ),
@@ -2618,7 +4463,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                       onPressed: () => unawaited(_requestPermissions()),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
-                        side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+                        side: BorderSide(
+                            color: Colors.white.withValues(alpha: 0.14)),
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14)),
                       ),
@@ -2632,7 +4478,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                       onPressed: widget.onOpenDevices,
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
-                        side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+                        side: BorderSide(
+                            color: Colors.white.withValues(alpha: 0.14)),
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14)),
                       ),
@@ -2676,8 +4523,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              _t(context, 'Mac needs two macOS permissions',
-                  'Mac 还需要两个系统权限'),
+              _t(context, 'Mac needs two macOS permissions', 'Mac 还需要两个系统权限'),
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 15.5,
@@ -2715,7 +4561,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                   onPressed: () => unawaited(_loadInfo()),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.white,
-                    side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+                    side:
+                        BorderSide(color: Colors.white.withValues(alpha: 0.14)),
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14)),
                   ),
@@ -2740,7 +4587,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(children: [
           AppIcon(granted ? Icons.check_circle : Icons.error_outline,
-              size: 14, color: granted ? const Color(0xFF34C759) : Colors.orange),
+              size: 14,
+              color: granted ? const Color(0xFF34C759) : Colors.orange),
           const SizedBox(width: 7),
           Expanded(
             child: Text('$title · $path',
@@ -2748,8 +4596,80 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           ),
         ]),
       );
+}
 
+class _RemoteLinkStatusBar extends StatelessWidget {
+  const _RemoteLinkStatusBar({required this.status});
+  final RemoteLinkStatus status;
 
+  String _since(BuildContext context, DateTime? at) {
+    if (at == null) return _t(context, 'None yet', '暂无');
+    final diff = DateTime.now().difference(at);
+    final seconds = diff.isNegative ? 0 : diff.inSeconds;
+    if (seconds <= 1) return _t(context, 'Just now', '刚刚');
+    if (seconds < 60) return _t(context, '$seconds s ago', '$seconds 秒前');
+    final minutes = diff.inMinutes;
+    if (minutes < 60) return _t(context, '$minutes min ago', '$minutes 分钟前');
+    final h = at.hour.toString().padLeft(2, '0');
+    final m = at.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: status,
+      builder: (context, _) {
+        final picture = switch (status.picture) {
+          RemotePictureState.live => status.fps > 0
+              ? _t(context, 'Live ${status.fps.round()}fps',
+                  '在线 ${status.fps.round()}fps')
+              : _t(context, 'Live', '在线'),
+          RemotePictureState.connecting => _t(context, 'Connecting', '连接中'),
+          RemotePictureState.stale =>
+            _t(context, 'Stale · input paused', '画面过期 · 输入暂停'),
+          RemotePictureState.paused => _t(context, 'Paused', '已暂停'),
+          RemotePictureState.privacy => _t(context, 'Private', '隐私暂停'),
+          RemotePictureState.unavailable => _t(context, 'Unavailable', '不可用'),
+        };
+        final control = switch (status.control) {
+          RemoteControlState.checking => _t(context, 'Checking', '检查中'),
+          RemoteControlState.available => _t(context, 'Available', '可用'),
+          RemoteControlState.accessibilityDenied =>
+            _t(context, 'Mac accessibility off', 'Mac 辅助功能未开启'),
+          RemoteControlState.revoked =>
+            _t(context, 'Permission revoked', '权限已撤销'),
+          RemoteControlState.unavailable => _t(context, 'Unavailable', '不可用'),
+        };
+        final confirmed = _since(context, status.lastConfirmedAt);
+        Widget item(String key, String label, String value) => Text(
+              '$label $value',
+              key: ValueKey(key),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontSize: 11.5,
+                height: 1.25,
+              ),
+            );
+        return Padding(
+          padding: const EdgeInsets.only(left: 0, right: 0, top: 4, bottom: 4),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Wrap(spacing: 10, runSpacing: 2, children: [
+              item('remote-picture-status', _t(context, 'Picture', '画面'),
+                  picture),
+              item('remote-control-status', _t(context, 'Control', '控制'),
+                  control),
+              item('remote-last-confirmed',
+                  _t(context, 'Last confirmed', '最近确认'), confirmed),
+            ]),
+          ),
+        );
+      },
+    );
+  }
 }
 
 Offset _cursorHotspot(String shape) => switch (shape) {

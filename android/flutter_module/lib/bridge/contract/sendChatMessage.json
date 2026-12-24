@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moze://bridge/contract/sendChatMessage",
+  "title": "sendChatMessage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sendWorkspace", "threadId", "sendId", "text"],
+  "properties": {
+    "sendWorkspace": { "const": "local" },
+    "botId": { "type": "string" },
+    "groupId": { "type": "string" },
+    "threadId": { "type": "string", "minLength": 1 },
+    "sendId": { "type": "string", "minLength": 16, "maxLength": 80 },
+    "text": { "type": "string", "minLength": 1 },
+    "goal": { "type": "boolean" },
+    "replyToId": { "type": "string" },
+    "followUp": { "type": "string", "enum": ["queue", "steer"] }
+  },
+  "x-moze-rules": {
+    "target": "xor(botId, groupId) non-empty",
+    "followUp": "requires groupId empty and goal != true"
+  }
+}

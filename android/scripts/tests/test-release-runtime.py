@@ -156,13 +156,21 @@ class ReleaseRuntime(unittest.TestCase):
         next_name = 'companion-overlay-504.json'
         self.write('android/release/' + next_name, json.dumps(records))
         next_spec = {'build': 504, 'companionOverlay': next_name}
-        self.assertEqual(g['overlay'](self.root, next_spec), records)
-        for invalid in ({**next_spec, 'companionOverlay': filename}, {**spec, 'companionOverlay': next_name}):
+        latest_name = 'companion-overlay-505.json'
+        self.write('android/release/' + latest_name, json.dumps(records))
+        latest_spec = {'build': 505, 'companionOverlay': latest_name}
+        for valid in (spec, next_spec, latest_spec):
+            self.assertEqual(g['overlay'](self.root, valid), records)
+        for invalid in ({**next_spec, 'companionOverlay': filename},
+                        {**spec, 'companionOverlay': next_name},
+                        {**latest_spec, 'companionOverlay': next_name},
+                        {**next_spec, 'companionOverlay': latest_name}):
             with self.assertRaisesRegex(ValueError, 'unrecognised candidate'):
                 g['overlay'](self.root, invalid)
-        self.assertEqual(g['overlay'](self.root, spec), records)
         with self.assertRaisesRegex(ValueError, 'unrecognised candidate'):
             g['overlay'](self.root, {**spec, 'build': 502})
+        with self.assertRaisesRegex(ValueError, 'unrecognised candidate'):
+            g['overlay'](self.root, {**latest_spec, 'build': 506})
         foreign = 'upstream/companion/src/pairing-core.ts'
         self.write(foreign, 'not approved')
         self.write(rel, json.dumps({**records, foreign: {'before': None, 'after': h(b'not approved')}}))

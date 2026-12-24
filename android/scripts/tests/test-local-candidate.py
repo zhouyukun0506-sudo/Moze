@@ -38,6 +38,23 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gate["compare_runtime"](other, file.parent)
 
+    def test_community_candidate_requires_byo_scope(self):
+        apk = {"assets/app/dist-server/index.js", "assets/app/npm/bin/npm-cli.js",
+               "assets/cacert.pem", "lib/arm64-v8a/libnode.so", "lib/arm64-v8a/libmozepty.so",
+               "lib/arm64-v8a/libmozeexec.so", "lib/arm64-v8a/libapp.so",
+               "lib/arm64-v8a/libflutter.so"}
+        mac = {"Moze.app/Contents/Resources/server/index.js",
+               "Moze.app/Contents/Resources/companion/src/index.ts"}
+        gate["community_archives"](apk, mac)
+        with self.assertRaisesRegex(ValueError, "must not bundle a local model runtime"):
+            gate["community_archives"](apk | {"lib/arm64-v8a/libllama_server.so"}, mac)
+        with self.assertRaisesRegex(ValueError, "must not bundle a local model runtime"):
+            gate["community_archives"](apk, mac | {"Moze.app/Contents/Helpers/llama-server"})
+        with self.assertRaisesRegex(ValueError, "missing Community Android core"):
+            gate["community_archives"](apk - {"assets/cacert.pem"}, mac)
+        with self.assertRaisesRegex(ValueError, "missing Community Mac core"):
+            gate["community_archives"](apk, mac - {"Moze.app/Contents/Resources/companion/src/index.ts"})
+
     def test_missing_policy_and_invalid_member_are_rejected(self):
         for entry in ["unrelated.js", "../outside", "data/../outside"]:
             with ZipFile(io.BytesIO(), "w") as z:

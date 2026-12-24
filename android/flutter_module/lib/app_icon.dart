@@ -195,6 +195,22 @@ class AppIcon extends StatelessWidget {
         'M8 4H16C19.4 4 21.5 6.3 21.5 10V12.5C21.5 16.2 19.1 18.5 15.5 18.5H11L6 21V18C3.7 17 2.5 15 2.5 12.5V10C2.5 6.3 4.6 4 8 4Z'),
   ]);
 
+  static const overflowHorizGlyph = Glyph([
+    GlyphCircle(5.5, 12, 1.25, role: GlyphRole.line, solid: true),
+    GlyphCircle(12, 12, 1.25, role: GlyphRole.line, solid: true),
+    GlyphCircle(18.5, 12, 1.25, role: GlyphRole.line, solid: true),
+  ]);
+
+  static const micGlyph = Glyph([
+    GlyphBox(9.2, 3.6, 14.8, 14.4, 2.8, role: GlyphRole.line),
+    GlyphPath('M6.2 11.8V12.4A5.8 5.8 0 0 0 17.8 12.4V11.8',
+        role: GlyphRole.line),
+    GlyphPolyline([GlyphVertex(12, 18.2), GlyphVertex(12, 20.6)],
+        role: GlyphRole.line),
+    GlyphPolyline([GlyphVertex(9.4, 20.6), GlyphVertex(14.6, 20.6)],
+        role: GlyphRole.line),
+  ]);
+
   // Additional controls without a Moze SVG. Leave unknown meanings alone:
   // a clock is not a checklist, and the four-square grid is not an ellipsis.
   static final _controls = <IconData, Glyph>{
@@ -260,7 +276,8 @@ class AppIcon extends StatelessWidget {
     'info': AppGlyphs.info,
     'link': AppGlyphs.link,
     'lock': AppGlyphs.lock,
-    'overflow': AppGlyphs.more,
+    'mic': micGlyph,
+    'overflow': overflowHorizGlyph,
     'palette': AppGlyphs.palette,
     'pin': AppGlyphs.pin,
     'qr-scan': AppGlyphs.qrCode,

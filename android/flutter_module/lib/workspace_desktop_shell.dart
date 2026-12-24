@@ -14,6 +14,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_icon.dart';
+import 'widgets/moze_display_title.dart';
 import 'widgets/moze_appearance.dart';
 import 'widgets/paired_phone_workspace.dart' show MozeInlinePhoneController;
 import 'widgets/moze_desk_section.dart';
@@ -78,6 +79,7 @@ class MozeDesktopSidebar extends StatelessWidget {
     this.phoneController,
     this.phoneSection,
     this.phoneRailSection,
+    this.workspaceSwitcherAnchorKey,
     super.key,
   });
 
@@ -114,13 +116,17 @@ class MozeDesktopSidebar extends StatelessWidget {
   final MozeInlinePhoneController? phoneController;
   final Widget? phoneSection;
   final Widget? phoneRailSection;
+  final Key? workspaceSwitcherAnchorKey;
 
   @override
   Widget build(BuildContext context) {
-    final scheme=Theme.of(context).colorScheme;
-    final controller=phoneController;
-    final inPhone=controller?.viewingPhone==true;
-    final inChat=activeComputerId==null && !inPhone && ((activeChatBotId?.isNotEmpty??false)||(activeChatGroupId?.isNotEmpty??false));
+    final scheme = Theme.of(context).colorScheme;
+    final controller = phoneController;
+    final inPhone = controller?.viewingPhone == true;
+    final inChat = activeComputerId == null &&
+        !inPhone &&
+        ((activeChatBotId?.isNotEmpty ?? false) ||
+            (activeChatGroupId?.isNotEmpty ?? false));
     final remote = activeComputerId != null;
     final activeMac = remote
         ? pairedComputers.where((c) => c['id'] == activeComputerId).firstOrNull
@@ -135,14 +141,20 @@ class MozeDesktopSidebar extends StatelessWidget {
                 : 'Mac';
     final navigation =
         navIds.where((id) => id != 'more').toList(growable: false);
-    final workspaceIcon = remote ? Icons.laptop_mac : Icons.smartphone_outlined;
+    final workspaceIcon = remote || defaultTargetPlatform == TargetPlatform.macOS ? Icons.laptop_mac : Icons.smartphone_outlined;
     if (compact) {
       return Container(
         key: const ValueKey('desktop-compact-rail'),
         width: 60,
         decoration: BoxDecoration(
-          color: MozeAppearanceScope.blurSidebar(context) ? scheme.chromeSurface.withValues(alpha:.58) : scheme.chromeSurface,
-          border: Border(right: BorderSide(color: scheme.outlineVariant)),
+          color: MozeAppearanceScope.blurSidebar(context)
+              ? SurfaceLevel.page.colorOf(scheme).withValues(alpha: .78)
+              : SurfaceLevel.page.colorOf(scheme),
+          border: Border(
+            right: BorderSide(
+              color: scheme.outlineVariant.withValues(alpha: .38),
+            ),
+          ),
         ),
         child: SafeArea(
           child: ListView(
@@ -151,12 +163,15 @@ class MozeDesktopSidebar extends StatelessWidget {
             padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 7),
             children: [
               if (showWorkspaceSwitcher)
-                IconButton(
-                  key: const ValueKey('desktop-workspace-switcher'),
-                  tooltip: _t(context, 'Switch workspace: $workspace',
-                      '切换工作区：$workspace'),
-                  onPressed: onOpenWorkspaceSwitcher,
-                  icon: AppIcon(workspaceIcon, size: 19),
+                KeyedSubtree(
+                  key: workspaceSwitcherAnchorKey,
+                  child: IconButton(
+                    key: const ValueKey('desktop-workspace-switcher'),
+                    tooltip: _t(context, 'Switch workspace: $workspace',
+                        '切换工作区：$workspace'),
+                    onPressed: onOpenWorkspaceSwitcher,
+                    icon: AppIcon(workspaceIcon, size: 19),
+                  ),
                 ),
               if (canExpand)
                 IconButton(
@@ -286,11 +301,13 @@ class MozeDesktopSidebar extends StatelessWidget {
         !remote && localRows.isNotEmpty ? controller?.deviceId : null;
     return Container(
       decoration: BoxDecoration(
-        color: MozeAppearanceScope.blurSidebar(context) ? scheme.chromeSurface.withValues(alpha:.58) : scheme.chromeSurface,
+        color: MozeAppearanceScope.blurSidebar(context)
+            ? SurfaceLevel.page.colorOf(scheme).withValues(alpha: .78)
+            : SurfaceLevel.page.colorOf(scheme),
         border: Border(
           right: BorderSide(
-            color: scheme.onSurface.withValues(alpha: .12),
-            width: 0,
+            color: scheme.outlineVariant.withValues(alpha: .38),
+            width: 1,
           ),
         ),
       ),
@@ -344,6 +361,7 @@ class MozeDesktopSidebar extends StatelessWidget {
 
             if (showWorkspaceSwitcher)
               Padding(
+                key: workspaceSwitcherAnchorKey,
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                 child: FocusRing(
                     shape: _sidebarShape,
@@ -355,13 +373,13 @@ class MozeDesktopSidebar extends StatelessWidget {
                           customBorder: _sidebarShape,
                           overlayColor: _sidebarOverlay(scheme),
                           splashFactory: NoSplash.splashFactory,
-                          onTap:onOpenWorkspaceSwitcher,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 10, vertical: 12),
-                                    child: Row(
-                                      children: [
-                                        AppIcon(
+                          onTap: onOpenWorkspaceSwitcher,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 12),
+                            child: Row(
+                              children: [
+                                AppIcon(
                                   workspaceIcon,
                                   size: 16,
                                   color: scheme.primary,
@@ -393,6 +411,8 @@ class MozeDesktopSidebar extends StatelessWidget {
                     key: const ValueKey('desktop-new-chat'),
                     onPressed: onNewChat,
                     style: FilledButton.styleFrom(
+                      backgroundColor: scheme.primary.withValues(alpha: .10),
+                      foregroundColor: Color.lerp(scheme.primary, scheme.onSurface, .32),
                       alignment: AlignmentDirectional.centerStart,
                       padding:
                           const EdgeInsetsDirectional.fromSTEB(11, 9, 8, 9),
@@ -455,15 +475,22 @@ class MozeDesktopSidebar extends StatelessWidget {
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: localRows))
-                  else
+                  else ...[
+                    if (localRows.isNotEmpty)
+                      Divider(
+                          height: 13,
+                          thickness: 0,
+                          indent: 10,
+                          endIndent: 10,
+                          color: scheme.onSurface.withValues(alpha: .10)),
                     ...localRows,
-                  if (localGroup != null)
-                    Divider(
-                        height: 13,
-                        thickness: 0,
-                        indent: 10,
-                        endIndent: 10,
-                        color: scheme.onSurface.withValues(alpha: .12)),
+                  ],
+                  Divider(
+                      height: 13,
+                      thickness: 0,
+                      indent: 10,
+                      endIndent: 10,
+                      color: scheme.onSurface.withValues(alpha: .10)),
                   _SidebarHeading(_t(context, 'Tools', '工具')),
                   _NavRow(
                     icon: Icons.folder_outlined,
@@ -733,7 +760,9 @@ class _SidebarInk extends StatelessWidget {
           shape: _sidebarShape,
           child: Material(
             color: selected
-                ? scheme.onSurface.withValues(alpha: .08)
+                ? scheme.brightness == Brightness.dark
+                    ? scheme.surfaceContainerHigh
+                    : scheme.surfaceContainerLowest
                 : Colors.transparent,
             shape: _sidebarShape,
             animationDuration: MediaQuery.disableAnimationsOf(context)
@@ -791,7 +820,7 @@ class _NavRow extends StatelessWidget {
       label: label,
       child: Row(children: [
         AppIcon(selected ? selectedIcon : icon,
-            size: 24, color: scheme.onSurfaceVariant),
+            size: 20, color: selected ? scheme.primary : scheme.onSurfaceVariant),
         const SizedBox(width: 12),
         Expanded(
             child: Text(label,
@@ -908,7 +937,7 @@ class _ThreadRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final title = '${thread['title'] ?? ''}'.trim();
+    final title = mozeDisplayTitle(thread['title'], chinese: Localizations.localeOf(context).languageCode == 'zh');
     final botName = '${thread['botName'] ?? ''}'.trim();
     final label = title.isNotEmpty
         ? title
@@ -954,7 +983,7 @@ class _ThreadRow extends StatelessWidget {
             ),
           ),
           if (busy)
-            AppIcon(Icons.schedule, size: 14, color: scheme.onSurfaceVariant),
+            AppIcon(Icons.schedule, size: 14, color: scheme.primary),
           if (unread)
             Padding(
               padding: const EdgeInsetsDirectional.only(start: 6),

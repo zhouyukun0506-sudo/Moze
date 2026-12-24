@@ -33,9 +33,10 @@ Future<void> runMozeDetachedWindow() async {
             .invokeMethod<String>('getLanguage')
             .timeout(_deadline) ??
         'system';
-  } catch (_) {
-    // Appearance failures never redirect the selected thread.
-  }
+  } catch (e, st) {
+          // Appearance failures never redirect the selected thread.
+          mozeLog.warn('moze_detached_window', 'caught exception in moze_detached_window.timeout', e, st);
+        }
   runApp(MaterialApp(
     title: 'Moze',
     debugShowCheckedModeBanner: false,
@@ -92,7 +93,10 @@ class _DetachedPageState extends State<_DetachedPage> {
                   threadId: target.threadId)
               .timeout(_deadline);
       if (saved || !mounted) return true;
-    } catch (_) {/* Keep the editor mounted if a readback is not possible. */}
+    } catch (e, st) {
+          /* Keep the editor mounted if a readback is not possible. */
+          mozeLog.warn('moze_detached_window', 'caught exception in moze_detached_window.timeout', e, st);
+        }
     if (mounted) {
       setState(() => _closing = false);
       _notice(context, 'Finish composing or save your draft before closing.',

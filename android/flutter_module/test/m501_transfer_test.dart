@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openmausbot_flutter/core/moze_bridge.dart';
+import 'package:openmausbot_flutter/remote_file_transfer.dart';
 import 'package:openmausbot_flutter/widgets/phone_delivery_queue.dart';
 import 'package:openmausbot_flutter/widgets/phone_share_photos.dart';
 import 'package:openmausbot_flutter/widgets/phone_transfer_tools.dart';
@@ -103,6 +104,16 @@ class _Native {
         throw MissingPluginException(call.method);
     }
   }
+}
+
+Future<void> _pumpDesktopPicker(WidgetTester tester) async {
+  await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: Builder(
+              builder: (ctx) => TextButton(
+                  onPressed: () => pickDesktopFiles(ctx, 'mac-1', 'Mac'),
+                  child: const Text('pick-mac-files'))))));
+  await tester.tap(find.text('pick-mac-files'));
 }
 
 void main() {
@@ -535,5 +546,331 @@ void main() {
     expect(requests.single.$2['data'], screenshot);
     expect(requests.single.$2['text'], 'summarize');
     expect(editor.text, isEmpty);
+  });
+
+  group('desktop file upload 505', () {
+    const desktopChannel = MethodChannel('com.openmausbot.android/frontend');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    tearDown(() => messenger.setMockMethodCallHandler(desktopChannel, null));
+
+    testWidgets('shows per-item receipts, marks unprocessed files and retries only failed items',
+        (tester) async {
+      final uploads = <String>[];
+      final progressHandles = <String>[];
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            return [
+              {'handle': 'h1', 'name': 'first.txt', 'size': 10},
+              {'handle': 'h2', 'name': 'second.txt', 'size': 20},
+              {'handle': 'h3', 'name': 'third.txt', 'size': 30},
+            ];
+          case 'uploadDesktopFile':
+            final handle = (call.arguments as Map)['handle'] as String;
+            uploads.add(handle);
+            if (uploads.length == 1) return {'name': 'first.txt', 'size': 10};
+            if (uploads.length == 2) {
+              throw PlatformException(
+                  code: 'desktop_upload', message: 'unknown:连接中断');
+            }
+            if (handle == 'h2') return {'name': 'second (1).txt', 'size': 20};
+            return {'name': 'third.txt', 'size': 30};
+          case 'desktopUploadProgress':
+            progressHandles.add((call.arguments as Map)['handle'] as String);
+            return 5;
+          case 'cancelDesktopUpload':
+            return null;
+        }
+        return null;
+      });
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      expect(uploads, isEmpty);
+      await tester.tap(find.byKey(const ValueKey('confirm-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2']);
+      expect(find.textContaining('first.txt'), findsOneWidget);
+      expect(find.textContaining('second.txt'), findsOneWidget);
+      expect(find.textContaining('third.txt'), findsOneWidget);
+      expect(find.text('Saved on Mac'), findsOneWidget);
+      expect(find.text('Not processed'), findsOneWidget);
+      expect(find.textContaining('Connection lost'), findsOneWidget);
+      expect(find.text('Upload complete'), findsNothing);
+      expect(find.text('Retry failed (2)'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('retry-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2', 'h2', 'h3']);
+      expect(find.textContaining('second (1).txt'), findsOneWidget);
+      expect(find.text('Upload complete'), findsOneWidget);
+      expect(find.text('Saved on Mac'), findsNWidgets(3));
+      expect(find.byKey(const ValueKey('retry-mac-upload')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('done-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(find.text('Upload complete'), findsNothing);
+    });
+
+    testWidgets('peer rejection, expired handles and missing receipts stay distinct and retryable',
+        (tester) async {
+      final uploads = <String>[];
+      var phase = 0;
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            return [
+              {'handle': 'h1', 'name': 'a.txt', 'size': 1},
+              {'handle': 'h2', 'name': 'b.txt', 'size': 2},
+              {'handle': 'h3', 'name': 'c.txt', 'size': 3},
+            ];
+          case 'uploadDesktopFile':
+            final handle = (call.arguments as Map)['handle'] as String;
+            uploads.add(handle);
+            if (phase == 0) {
+              if (handle == 'h1') return {'name': 'a.txt', 'size': 1};
+              if (handle == 'h2') {
+                throw PlatformException(
+                    code: 'desktop_upload', message: 'peer_rejected:文件校验失败');
+              }
+            } else if (phase == 1) {
+              if (handle == 'h2') {
+                throw PlatformException(
+                    code: 'desktop_upload', message: 'expired:请重新选择文件。');
+              }
+            } else {
+              // Missing receipt: result unknown, never shown as success.
+              return <String, Object?>{};
+            }
+          case 'desktopUploadProgress':
+            return 0;
+          case 'cancelDesktopUpload':
+            return null;
+        }
+        return null;
+      });
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('confirm-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2']);
+      expect(find.text('The Mac rejected this file.'), findsOneWidget);
+      expect(find.text('Retry failed (2)'), findsOneWidget);
+      expect(find.textContaining('Mac rejected'), findsOneWidget);
+
+      phase = 1;
+      await tester.tap(find.byKey(const ValueKey('retry-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2', 'h2']);
+      expect(find.textContaining('File access expired'), findsOneWidget);
+      // Expired items are not retried; only the unprocessed third file remains.
+      expect(find.text('Retry failed (1)'), findsOneWidget);
+      phase = 2;
+      await tester.tap(find.byKey(const ValueKey('retry-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2', 'h2', 'h3']);
+      expect(find.textContaining('The upload result is unconfirmed'), findsOneWidget);
+      expect(find.text('Upload complete'), findsNothing);
+      expect(find.text('Saved on Mac'), findsOneWidget);
+      // Retrying an unknown result asks the native layer again, which verifies
+      // the Mac receipt before re-uploading.
+      phase = 3;
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        if (call.method == 'uploadDesktopFile') {
+          final handle = (call.arguments as Map)['handle'] as String;
+          uploads.add(handle);
+          return {'name': 'c (1).txt', 'size': 3};
+        }
+        if (call.method == 'desktopUploadProgress') return 3;
+        if (call.method == 'cancelDesktopUpload') return null;
+        return null;
+      });
+      await tester.tap(find.byKey(const ValueKey('retry-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(uploads, ['h1', 'h2', 'h2', 'h3', 'h3']);
+      expect(find.textContaining('c (1).txt'), findsOneWidget);
+      // The expired second file stays visible as not uploaded; it is never
+      // shown as success and needs picking again.
+      expect(find.text('Some files were not uploaded'), findsOneWidget);
+      expect(find.textContaining('File access expired'), findsOneWidget);
+      expect(find.byKey(const ValueKey('retry-mac-upload')), findsNothing);
+      expect(find.text('Saved on Mac'), findsNWidgets(2));
+    });
+
+    testWidgets('progress anomalies never decide success; receipt does and polling stops after close',
+        (tester) async {
+      final uploads = <String>[];
+      final done = Completer<Map<String, Object?>>();
+      var progressCalls = 0;
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            return [
+              {'handle': 'h1', 'name': 'big.bin', 'size': 10},
+            ];
+          case 'uploadDesktopFile':
+            uploads.add((call.arguments as Map)['handle'] as String);
+            return done.future;
+          case 'desktopUploadProgress':
+            progressCalls++;
+            // Bigger than the declared size: anomalous sample.
+            return 99;
+          case 'cancelDesktopUpload':
+            return null;
+        }
+        return null;
+      });
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('confirm-mac-upload')));
+      await tester.pump();
+      expect(uploads, ['h1']);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(progressCalls, 1);
+      expect(find.textContaining('Progress unavailable'), findsOneWidget);
+      expect(find.text('Saved on Mac'), findsNothing);
+      expect(find.text('Upload complete'), findsNothing);
+      // Polling stopped on the anomalous sample; no repeating requests.
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(progressCalls, 1);
+      done.complete({'name': 'big (1).bin', 'size': 10});
+      await tester.pumpAndSettle();
+      expect(find.textContaining('big (1).bin'), findsOneWidget);
+      expect(find.text('Saved on Mac'), findsOneWidget);
+      expect(find.text('Upload complete'), findsOneWidget);
+      final beforeClose = progressCalls;
+      await tester.tap(find.byKey(const ValueKey('done-mac-upload')));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      expect(progressCalls, beforeClose);
+      expect(find.text('Upload complete'), findsNothing);
+    });
+
+    testWidgets('picker cancel is silent and cleanup failure is reported separately from the real error',
+        (tester) async {
+      var pickResult = <Object?>[];
+      var cancels = 0;
+      var pickerFails = false;
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            if (pickerFails) {
+              throw PlatformException(code: 'desktop_picker', message: 'boom');
+            }
+            return pickResult;
+          case 'cancelDesktopUpload':
+            cancels++;
+            return null;
+        }
+        return null;
+      });
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('Upload to Mac'), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(cancels, 0);
+      pickerFails = true;
+      await tester.pumpWidget(const SizedBox());
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('Could not open the file picker.'), findsOneWidget);
+      expect(find.textContaining('Cannot open'), findsNothing);
+      expect(find.textContaining('无法打开文件'), findsNothing);
+
+      pickerFails = false;
+      pickResult = [
+        {'handle': 'h1', 'name': 'reject.txt', 'size': 4},
+      ];
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            return pickResult;
+          case 'uploadDesktopFile':
+            throw PlatformException(
+                code: 'desktop_upload', message: 'peer_rejected:校验失败');
+          case 'desktopUploadProgress':
+            return 0;
+          case 'cancelDesktopUpload':
+            throw PlatformException(code: 'cleanup', message: 'cleanup failed');
+        }
+        return null;
+      });
+      await tester.pumpWidget(const SizedBox());
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('confirm-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(find.text('The Mac rejected this file.'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('done-mac-upload')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('did not confirm cleanup'), findsOneWidget);
+      expect(find.textContaining('Cannot open'), findsNothing);
+      expect(find.textContaining('无法打开文件'), findsNothing);
+    });
+
+    testWidgets('stop is repeatable, async cancel ends unfinished files and polling stops',
+        (tester) async {
+      final uploads = <String>[];
+      var cancels = 0;
+      var progressCalls = 0;
+      final second = Completer<Map<String, Object?>>();
+      messenger.setMockMethodCallHandler(desktopChannel, (call) async {
+        switch (call.method) {
+          case 'pickDesktopFiles':
+            return [
+              {'handle': 'h1', 'name': 'one.txt', 'size': 5},
+              {'handle': 'h2', 'name': 'two.txt', 'size': 5},
+              {'handle': 'h3', 'name': 'three.txt', 'size': 5},
+            ];
+          case 'uploadDesktopFile':
+            final handle = (call.arguments as Map)['handle'] as String;
+            uploads.add(handle);
+            if (handle == 'h1') return {'name': 'one.txt', 'size': 5};
+            if (handle == 'h2') return second.future;
+            return {'name': 'three.txt', 'size': 5};
+          case 'desktopUploadProgress':
+            progressCalls++;
+            return 2;
+          case 'cancelDesktopUpload':
+            cancels++;
+            return null;
+        }
+        return null;
+      });
+      await _pumpDesktopPicker(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('confirm-mac-upload')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 10));
+      expect(uploads, ['h1', 'h2']);
+      expect(find.text('Saved on Mac'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(progressCalls, greaterThanOrEqualTo(1));
+      // Stop twice: the action is idempotent and always callable.
+      await tester.tap(find.byKey(const ValueKey('stop-mac-upload')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('stop-mac-upload')));
+      await tester.pump();
+      expect(cancels, 2);
+      final pollsAfterStop = progressCalls;
+      await tester.pump(const Duration(milliseconds: 900));
+      expect(progressCalls, pollsAfterStop);
+      // The in-flight upload finishes asynchronously cancelled.
+      second.completeError(PlatformException(
+          code: 'desktop_upload', message: 'cancelled:传输已取消。'));
+      await tester.pumpAndSettle();
+      expect(find.text('Stopped'), findsWidgets);
+      expect(find.text('Not processed'), findsOneWidget);
+      expect(find.text('Saved on Mac'), findsOneWidget);
+      expect(find.text('Upload complete'), findsNothing);
+      expect(find.text('Retry failed (2)'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('done-mac-upload')));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      expect(progressCalls, pollsAfterStop);
+      expect(cancels, 4); // two stops + cleanup during close/finally
+      expect(uploads, ['h1', 'h2']);
+      expect(find.text('Stopped'), findsNothing);
+    });
   });
 }

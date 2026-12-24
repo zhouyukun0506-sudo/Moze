@@ -30,13 +30,16 @@
 		C404A01F440000A100404001 /* ChatAttachmentDrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = C404A01F440000A100404002 /* ChatAttachmentDrop.swift */; };
 		A1B2C3D42000A00000000001 /* MozeFrontendBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */; };
 		A1B2C3D42000B00000000001 /* MozeFileReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */; };
+		E080A0800000000000000001 /* MozeFileActionLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = E080A0800000000000000002 /* MozeFileActionLedger.swift */; };
 		A1B2C3D42000C00000000001 /* MozeRemoteEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */; };
 		D501AABBCCDDEE0000000011 /* MozeDocumentOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D501AABBCCDDEE0000000012 /* MozeDocumentOutput.swift */; };
 		D501AABBCCDDEE0000000021 /* MozeOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = D501AABBCCDDEE0000000022 /* MozeOutbox.swift */; };
+		D50651A1C0DE000000000001 /* MozeSingleInstance.swift in Sources */ = {isa = PBXBuildFile; fileRef = D50651A1C0DE000000000002 /* MozeSingleInstance.swift */; };
 		D501AABBCCDDEE0000000031 /* MozeDirectoryHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D501AABBCCDDEE0000000032 /* MozeDirectoryHistory.swift */; };
 		D504AABBCCDDEE0000000091 /* MozeConnectedApps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D504AABBCCDDEE0000000092 /* MozeConnectedApps.swift */; };
 		D504AABBCCDDEE0000000093 /* MozeConnectedAppPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = D504AABBCCDDEE0000000094 /* MozeConnectedAppPolicy.swift */; };
 		D501AABBCCDDEE0000000041 /* MozeDesktopTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = D501AABBCCDDEE0000000042 /* MozeDesktopTools.swift */; };
+		D507AABBCCDDEE0000000051 /* MozeHandoffTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D507AABBCCDDEE0000000052 /* MozeHandoffTransfer.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 /* End PBXBuildFile section */
 
@@ -84,13 +87,16 @@
 		C404A01F440000A100404002 /* ChatAttachmentDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatAttachmentDrop.swift; sourceTree = "<group>"; };
 		A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFrontendBridge.swift; sourceTree = "<group>"; };
 		A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFileReceiver.swift; sourceTree = "<group>"; };
+		E080A0800000000000000002 /* MozeFileActionLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFileActionLedger.swift; sourceTree = "<group>"; };
 		A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeRemoteEditor.swift; sourceTree = "<group>"; };
 		D501AABBCCDDEE0000000012 /* MozeDocumentOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeDocumentOutput.swift; sourceTree = "<group>"; };
 		D501AABBCCDDEE0000000022 /* MozeOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeOutbox.swift; sourceTree = "<group>"; };
+		D50651A1C0DE000000000002 /* MozeSingleInstance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeSingleInstance.swift; sourceTree = "<group>"; };
 		D501AABBCCDDEE0000000032 /* MozeDirectoryHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeDirectoryHistory.swift; sourceTree = "<group>"; };
 		D504AABBCCDDEE0000000092 /* MozeConnectedApps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeConnectedApps.swift; sourceTree = "<group>"; };
 		D504AABBCCDDEE0000000094 /* MozeConnectedAppPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeConnectedAppPolicy.swift; sourceTree = "<group>"; };
 		D501AABBCCDDEE0000000042 /* MozeDesktopTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeDesktopTools.swift; sourceTree = "<group>"; };
+		D507AABBCCDDEE0000000052 /* MozeHandoffTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeHandoffTransfer.swift; sourceTree = "<group>"; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
 		33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Release.xcconfig"; sourceTree = "<group>"; };
 		33CEB47722A0578A004F2AC0 /* Flutter-Generated.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "Flutter-Generated.xcconfig"; path = "ephemeral/Flutter-Generated.xcconfig"; sourceTree = "<group>"; };
@@ -191,13 +197,16 @@
 				C404A01F440000A100404002 /* ChatAttachmentDrop.swift */,
 				A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */,
 				A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */,
+				E080A0800000000000000002 /* MozeFileActionLedger.swift */,
 				A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */,
 				D501AABBCCDDEE0000000012 /* MozeDocumentOutput.swift */,
 				D501AABBCCDDEE0000000022 /* MozeOutbox.swift */,
+				D50651A1C0DE000000000002 /* MozeSingleInstance.swift */,
 				D501AABBCCDDEE0000000032 /* MozeDirectoryHistory.swift */,
 				D504AABBCCDDEE0000000092 /* MozeConnectedApps.swift */,
 				D504AABBCCDDEE0000000094 /* MozeConnectedAppPolicy.swift */,
 				D501AABBCCDDEE0000000042 /* MozeDesktopTools.swift */,
+				D507AABBCCDDEE0000000052 /* MozeHandoffTransfer.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
 				33CC11242044D66E0003C045 /* Resources */,
@@ -401,13 +410,16 @@
 				C404A01F440000A100404001 /* ChatAttachmentDrop.swift in Sources */,
 				A1B2C3D42000A00000000001 /* MozeFrontendBridge.swift in Sources */,
 				A1B2C3D42000B00000000001 /* MozeFileReceiver.swift in Sources */,
+				E080A0800000000000000001 /* MozeFileActionLedger.swift in Sources */,
 				A1B2C3D42000C00000000001 /* MozeRemoteEditor.swift in Sources */,
 				D501AABBCCDDEE0000000011 /* MozeDocumentOutput.swift in Sources */,
 				D501AABBCCDDEE0000000021 /* MozeOutbox.swift in Sources */,
+				D50651A1C0DE000000000001 /* MozeSingleInstance.swift in Sources */,
 				D501AABBCCDDEE0000000031 /* MozeDirectoryHistory.swift in Sources */,
 				D504AABBCCDDEE0000000091 /* MozeConnectedApps.swift in Sources */,
 				D504AABBCCDDEE0000000093 /* MozeConnectedAppPolicy.swift in Sources */,
 				D501AABBCCDDEE0000000041 /* MozeDesktopTools.swift in Sources */,
+				D507AABBCCDDEE0000000051 /* MozeHandoffTransfer.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);

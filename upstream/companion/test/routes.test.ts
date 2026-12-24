@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { denyReason, isBrowserControlAccess, isCloudDesktopAccess, isCompanionNotice } from "../src/routes.ts";
+import { denyReason, desktopCapabilityFor, isBrowserControlAccess, isCloudDesktopAccess, isCompanionNotice, isDesktopAccess, isDesktopExecAccess } from "../src/routes.ts";
 
 const ask = (method: string, path: string, authenticated = true) =>
   denyReason({ method, path, authenticated });
@@ -121,19 +121,13 @@ describe("what the app may do", () => {
     ["DELETE", "/api/moze/boards/board_1/blocks/block_1"],
     ["GET", "/api/moze/boards/board_1/blocks/block_1/files/0"],
     ["GET", "/api/moze/opencode-go/usage"],
-    ["GET", "/api/moze/vps-sites/config"],
-    ["PUT", "/api/moze/vps-sites/config"],
     ["GET", "/api/moze/vps-sites/overview"],
-    ["POST", "/api/moze/vps-sites/publish-static"],
-    ["POST", "/api/moze/vps-sites/publish-dynamic"],
-    ["POST", "/api/moze/vps-sites/my-site/action"],
     ["GET", "/api/moze/vps-sites/my-site/logs"],
-    ["DELETE", "/api/moze/vps-sites/my-site"],
     ["GET", "/api/moze/local-llm/config"],
-    ["PUT", "/api/moze/local-llm/config"],
-    ["POST", "/api/moze/local-llm/humanize"],
-    ["POST", "/api/moze/local-llm/messages/humanize"],
-    ["POST", "/api/moze/local-llm/messages/revert"],
+    ["GET", "/api/companion/desktop/info"],
+    ["GET", "/api/companion/desktop/frame"],
+    ["POST", "/api/companion/desktop/input"],
+    ["POST", "/api/companion/desktop/exec"],
     ["GET", "/api/threads/th_1/messages"],
     ["GET", "/api/threads/th_1/messages/msg_2/image"],
     ["GET", "/api/threads/th_1/messages/msg_2/tool"],
@@ -207,6 +201,16 @@ describe("what it may not", () => {
       ["POST", "/api/webhooks/wh_1/rotate"],
       ["DELETE", "/api/connectors/gmail"],
       ["POST", "/api/teams/import"],
+      ["GET", "/api/moze/vps-sites/config"],
+      ["PUT", "/api/moze/vps-sites/config"],
+      ["POST", "/api/moze/vps-sites/publish-static"],
+      ["POST", "/api/moze/vps-sites/publish-dynamic"],
+      ["POST", "/api/moze/vps-sites/my-site/action"],
+      ["DELETE", "/api/moze/vps-sites/my-site"],
+      ["PUT", "/api/moze/local-llm/config"],
+      ["POST", "/api/moze/local-llm/humanize"],
+      ["POST", "/api/moze/local-llm/messages/humanize"],
+      ["POST", "/api/moze/local-llm/messages/revert"],
     ] as Array<[string, string]>) {
       const denial = ask(method, path);
       expect(denial?.status, `${method} ${path}`).toBe(403);
@@ -510,6 +514,71 @@ describe("what it may not", () => {
       expect(allowed("GET", path), path).toBe(false);
       expect(allowed("POST", path), path).toBe(false);
       expect(allowed("DELETE", path), path).toBe(false);
+    }
+  });
+});
+
+describe("desktop access", () => {
+  it("classifies every embedded desktop route and treats /exec as separate", () => {
+    for (const [method, path] of [
+      ["GET", "/api/companion/desktop/info"],
+      ["GET", "/api/companion/desktop/health"],
+      ["GET", "/api/companion/desktop/frame"],
+      ["GET", "/api/companion/desktop/stream"],
+      ["GET", "/api/companion/desktop/h264"],
+      ["GET", "/api/companion/desktop/windows"],
+      ["POST", "/api/companion/desktop/window/focus"],
+      ["POST", "/api/companion/desktop/input"],
+      ["POST", "/api/companion/desktop/upload"],
+      ["POST", "/api/companion/desktop/request-permissions"],
+      ["POST", "/api/companion/desktop/exec"],
+    ] as Array<[string, string]>) {
+      expect(allowed(method, path), `${method} ${path}`).toBe(true);
+      expect(isDesktopAccess(method, path), `${method} ${path}`).toBe(true);
+    }
+    expect(isDesktopExecAccess("POST", "/api/companion/desktop/exec")).toBe(true);
+    for (const [method, path] of [
+      ["POST", "/api/companion/desktop/info"],
+      ["POST", "/api/companion/desktop/input/extra"],
+      ["GET", "/api/companion/desktop/exec"],
+      ["POST", "/api/companion/desktop"],
+      ["POST", "/api/companion/desktop/unknown"],
+      ["GET", "/api/companion/desktop/exec"],
+    ] as Array<[string, string]>) {
+      expect(isDesktopAccess(method, path), `${method} ${path}`).toBe(false);
+      expect(isDesktopExecAccess(method, path), `${method} ${path}`).toBe(false);
+      expect(allowed(method, path), `${method} ${path}`).toBe(false);
+    }
+    expect(isDesktopExecAccess("POST", "/api/companion/desktop/input")).toBe(false);
+  });
+
+  it("maps every embedded desktop route to exactly one fine-grained grant", () => {
+    for (const [method, path] of [
+      ["GET", "/api/companion/desktop/info"],
+      ["GET", "/api/companion/desktop/health"],
+      ["GET", "/api/companion/desktop/frame"],
+      ["GET", "/api/companion/desktop/stream"],
+      ["GET", "/api/companion/desktop/h264"],
+      ["GET", "/api/companion/desktop/windows"],
+      ["POST", "/api/companion/desktop/request-permissions"],
+    ] as Array<[string, string]>) {
+      expect(desktopCapabilityFor(method, path), `${method} ${path}`).toBe("view");
+    }
+    for (const [method, path] of [
+      ["POST", "/api/companion/desktop/input"],
+      ["POST", "/api/companion/desktop/window/focus"],
+    ] as Array<[string, string]>) {
+      expect(desktopCapabilityFor(method, path), `${method} ${path}`).toBe("control");
+    }
+    expect(desktopCapabilityFor("POST", "/api/companion/desktop/upload")).toBe("file");
+    expect(desktopCapabilityFor("POST", "/api/companion/desktop/exec")).toBe("exec");
+    for (const [method, path] of [
+      ["POST", "/api/companion/desktop/info"],
+      ["GET", "/api/companion/desktop/exec"],
+      ["POST", "/api/companion/desktop/upload/extra"],
+      ["POST", "/api/companion/desktop/unknown"],
+    ] as Array<[string, string]>) {
+      expect(desktopCapabilityFor(method, path), `${method} ${path}`).toBeNull();
     }
   });
 });

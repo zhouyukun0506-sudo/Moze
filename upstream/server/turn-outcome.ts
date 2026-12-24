@@ -150,6 +150,40 @@ export function nothingRan(rows: readonly Message[], since: number, turnId: stri
         : true));
 }
 
+/**
+ * Whether a finished turn actually succeeded for the person: not stopped or cancelled (even when a driver
+ * reports a user cancel as `ok: true, stopReason: "cancelled"`), and left an answer or real deliverable behind.
+ * A silent zero-output completion is not a success: marking it `turnSucceeded: true` makes digests, the workbench
+ * status and task-run ledgers report a reply that never existed.
+ */
+export function turnOutcomeSucceeded(input: {
+  ok: boolean;
+  stopReason?: string | null;
+  stopped: boolean;
+  reply: string;
+  activities: readonly Message[];
+  turnId?: string;
+}): boolean {
+  if (!input.ok || input.stopped || input.stopReason === "cancelled" || input.stopReason === "interrupted") return false;
+  if (input.reply.trim().length > 0) return true;
+  for (const row of input.activities) {
+    if (row.role !== "bot" || (input.turnId !== undefined && row.turnId !== input.turnId)) continue;
+    if (row.kind === "digest" || row.kind === "compaction" || row.kind === "screen" || row.roomRequest?.phase === "request") continue;
+    if (row.kind === "activity") {
+      // Real tool calls carry an itemId; harness notices (rescue, stopped) only have an activity tool name.
+      if (row.tool?.itemId) return true;
+      continue;
+    }
+    if (row.kind === "text") {
+      if (Boolean(row.text?.trim()) || row.widget || row.app || row.card) return true;
+      continue;
+    }
+    // Cards, widgets, files and other non-activity deliverables are real work left behind.
+    return true;
+  }
+  return false;
+}
+
 /** Security invariant: the server log gets the failure's class and HTTP status, never the provider's words, which can name the account. */
 export function logFailedTurn(event: { threadId: string; turnId?: string; message: string }): void {
   const status = httpStatusOf(event.message);

@@ -26,6 +26,8 @@ ANDROID_ONLY_ALLOWLIST = {
     "disconnectComputer",
     "setAssistantMac",
     "getComputerConnections",
+    "setComputerHandoffAccess",
+    "checkComputerConnection",
     "getComputerDesktopFrame",
     "getComputerDesktopInfo",
     "getComputerDesktopWindows",
@@ -97,7 +99,7 @@ MACOS_ONLY_ALLOWLIST = {
     "requestPhoneRelay", "readPhoneRelay", "getPhoneRelayState", "disconnectMacPhoneRelay",
     "pickPhoneRelayFile", "savePhoneRelayFile", "pastePhoneRelayClipboard",
     "getPhoneAccessState", "renamePairedPhone", "revokePairedPhone", "desktopCommand",
-    "setPhoneAccessEnabled",
+    "setPhoneAccessEnabled", "setPairedPhoneCapability", "reverifyCompanionTls",
     # macOS frame-timing probe (guarded by bool.fromEnvironment('MOZE_FRAME_TIMING'))
     "recordFrameTimings",
 }

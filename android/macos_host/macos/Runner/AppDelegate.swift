@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import UserNotifications
 
 // The release gate launches the signed candidate executable in an isolated
 // directory. Return before creating NSApplication, user-state stores, Flutter
@@ -14,15 +15,163 @@ enum MozeLauncher {
       print("moze-build-v1 " + (bundle.bundleIdentifier ?? "") + " " + version + " " + build)
       return
     }
-    AppDelegate.main()
+    if MozeLaunchParentPolicy.needsLaunchdRelaunch(
+      arguments: CommandLine.arguments,
+      parentPid: getppid(),
+      environment: ProcessInfo.processInfo.environment,
+      bundlePathExtension: Bundle.main.bundleURL.pathExtension,
+      bundleIdentifier: Bundle.main.bundleIdentifier,
+      isQaIsolated: MozeInstanceScope.isQaIsolated()
+    ) {
+      if MozeLaunchRelauncher.relaunchViaWorkspace() {
+        exit(0)
+      }
+      NSLog("[MozeMac] LaunchServices relaunch failed; continuing direct launch")
+    }
+    // Same user + same product + same data directory is one instance. A
+    // verified duplicate only wakes the original window; anything else fails
+    // closed with a conflict notice and never starts a second UI/server.
+    switch MozeInstanceRuntime.shared.start() {
+    case .primary:
+      AppDelegate.main()
+    case .secondary:
+      return
+    case .conflict(let conflict):
+      MozeInstanceAlert.show(conflict)
+      exit(2)
+    }
   }
 }
 
-class AppDelegate: FlutterAppDelegate {
+enum MozeInstanceLaunchOutcome {
+  case primary
+  case secondary(ownerPid: Int32)
+  case conflict(MozeInstanceConflict)
+}
+
+/// Glue between the pure instance guard and the running macOS app.
+final class MozeInstanceRuntime {
+  static let shared = MozeInstanceRuntime()
+  private let lock = NSLock()
+  private var guardInstance: MozeInstanceGuard?
+  private var registry: MozeOwnedChildrenRegistry?
+  private var outcome: MozeInstanceLaunchOutcome = .primary
+
+  var isPrimary: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if case .primary = outcome { return guardInstance?.isPrimary == true }
+    return false
+  }
+
+  var children: MozeOwnedChildrenRegistry? {
+    lock.lock()
+    defer { lock.unlock() }
+    return registry
+  }
+
+  func start() -> MozeInstanceLaunchOutcome {
+    let environment = ProcessInfo.processInfo.environment
+    let product = Bundle.main.bundleIdentifier ?? "app.moze.macos"
+    let scope: MozeInstanceScope
+    do {
+      scope = try MozeInstanceScope.resolve(environment: environment, product: product)
+    } catch {
+      let result = MozeInstanceLaunchOutcome.conflict(.invalidScope(error.localizedDescription))
+      lock.lock(); outcome = result; lock.unlock()
+      return result
+    }
+    guard let candidate = MozeInstanceGuard(scope: scope) else {
+      let result = MozeInstanceLaunchOutcome.conflict(.invalidScope("unable to inspect current process"))
+      lock.lock(); outcome = result; lock.unlock()
+      return result
+    }
+    for attempt in 0..<2 {
+      switch candidate.acquire() {
+      case .primary(let previous):
+        if let previous {
+          NSLog("[MozeMac] instance lock took over leftover record pid=%d", Int(previous.pid))
+        }
+        lock.lock()
+        guardInstance = candidate
+        registry = MozeOwnedChildrenRegistry(scope: scope)
+        outcome = .primary
+        lock.unlock()
+        NSLog("[MozeMac] single-instance primary pid=%d product=%@ scope=%@", Int(getpid()), product, scope.scopeHash)
+        return .primary
+      case .wakeExisting(let owner):
+        if candidate.wakeExisting(owner: owner) {
+          if let app = NSRunningApplication(processIdentifier: owner.pid) {
+            app.activate(options: [.activateAllWindows])
+          }
+          NSLog("[MozeMac] woke existing instance pid=%d", Int(owner.pid))
+          let result = MozeInstanceLaunchOutcome.secondary(ownerPid: owner.pid)
+          lock.lock(); outcome = result; lock.unlock()
+          return result
+        }
+        if attempt == 1 {
+          let result = MozeInstanceLaunchOutcome.conflict(.ownerMismatch("verified owner vanished before wake"))
+          lock.lock(); outcome = result; lock.unlock()
+          return result
+        }
+      case .conflict(let conflict):
+        let result = MozeInstanceLaunchOutcome.conflict(conflict)
+        lock.lock(); outcome = result; lock.unlock()
+        return result
+      }
+    }
+    let result = MozeInstanceLaunchOutcome.conflict(.unreadableOwner)
+    lock.lock(); outcome = result; lock.unlock()
+    return result
+  }
+
+  func beginWatching(onActivate: @escaping () -> Void) {
+    lock.lock()
+    let guardInstance = guardInstance
+    lock.unlock()
+    guard guardInstance?.startWatching(onActivate: onActivate) == true else { return }
+  }
+
+  func shutdown() {
+    lock.lock()
+    let active = guardInstance
+    guardInstance = nil
+    registry = nil
+    lock.unlock()
+    active?.release()
+  }
+}
+
+/// Conflict notice for an unverifiable lock holder. No process is signalled or
+/// terminated; the person decides what holds the data folder.
+enum MozeInstanceAlert {
+  static func show(_ conflict: MozeInstanceConflict) {
+    let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+    NSLog("[MozeMac] single-instance conflict: %@", String(describing: conflict))
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = zh ? "无法确认正在运行的 Moze 实例" : "Another Moze instance could not be verified"
+    alert.informativeText = zh
+      ? "此数据目录的实例锁由无法确认归属的进程持有。为避免影响其他程序，Moze 没有结束或通知任何进程。请手动检查或退出占用该目录的程序后重试。"
+      : "The instance lock for this data folder is held by a process that does not match this Moze app and data folder. Moze did not close or signal any process. Check or quit the program using this folder, then try again."
+    alert.addButton(withTitle: zh ? "退出" : "Quit")
+    app.activate(ignoringOtherApps: true)
+    alert.runModal()
+  }
+}
+
+class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
   private var statusBarController: MozeStatusBarController?
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
     super.applicationDidFinishLaunching(notification)
+    if !MozeInstanceScope.isQaIsolated(),
+       Bundle.main.bundleURL.pathExtension == "app",
+       Bundle.main.bundleIdentifier != nil {
+      UNUserNotificationCenter.current().delegate = self
+    }
     statusBarController = MozeStatusBarController(appDelegate: self)
     let target = mainFlutterWindow ?? NSApp.windows.first(where: { $0 is MainFlutterWindow })
     if let controller = target?.contentViewController as? FlutterViewController {
@@ -39,17 +188,20 @@ class AppDelegate: FlutterAppDelegate {
     if let menu = NSApp.windowsMenu, let mode = companionWindow {
       menu.insertItem(mode.menuItem(shortcut: true), at: min(2, menu.numberOfItems))
     }
+    MozeInstanceRuntime.shared.beginWatching { [weak self] in
+      self?.showMainWindow()
+    }
   }
 
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return !MozeFrontendBridge.shared.isPhoneCompanionRunning() &&
-      !UserDefaults.standard.bool(forKey: "moze.desktop.keepInMenuBar")
+      !MozeDefaults.shared.bool(forKey: "moze.desktop.keepInMenuBar")
   }
 
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-    if !flag {
-      showMainWindow()
-    }
+    // Dock reopen always wakes the original main window: deminiaturize it,
+    // make it key and bring it forward even if another panel is visible.
+    showMainWindow()
     return true
   }
 
@@ -60,6 +212,7 @@ class AppDelegate: FlutterAppDelegate {
   override func applicationWillTerminate(_ notification: Notification) {
     MozeDesktopTools.shared.shutdown()
     MozeFrontendBridge.shared.shutdown()
+    MozeInstanceRuntime.shared.shutdown()
   }
 
   fileprivate var companionWindow: MozeCompanionWindow? {
@@ -76,6 +229,17 @@ class AppDelegate: FlutterAppDelegate {
       }
       window.makeKeyAndOrderFront(nil)
     }
+  }
+
+  func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let info = response.notification.request.content.userInfo
+    showMainWindow()
+    MozeFrontendBridge.shared.handleNotificationLaunch(info)
+    completionHandler()
   }
 }
 
@@ -179,7 +343,7 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
     menu.addItem(MozeDesktopTools.shared.shortcutMenu())
     let stay = NSMenuItem(title: "关闭窗口后常驻菜单栏", action: #selector(handleStay), keyEquivalent: "")
     stay.target = self
-    stay.state = UserDefaults.standard.bool(forKey: "moze.desktop.keepInMenuBar") ? .on : .off
+    stay.state = MozeDefaults.shared.bool(forKey: "moze.desktop.keepInMenuBar") ? .on : .off
     menu.addItem(stay)
     menu.addItem(.separator())
 
@@ -218,7 +382,7 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
       menu.addItem(mode.menuItem(shortcut: false))
     }
 
-    let canPause = snap.companionRunning || UserDefaults.standard.bool(forKey: "moze.phoneAccess.enabled")
+    let canPause = snap.companionRunning || MozeDefaults.shared.bool(forKey: "moze.phoneAccess.enabled")
     let toggleTitle = canPause ? "暂停手机协同（本次运行）" : "启用手机协同"
     let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(handleTogglePhoneControl), keyEquivalent: "")
     toggleItem.target = self
@@ -256,7 +420,7 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
 
   @objc private func handleStay() {
     let key = "moze.desktop.keepInMenuBar"
-    UserDefaults.standard.set(!UserDefaults.standard.bool(forKey: key), forKey: key)
+    MozeDefaults.shared.set(!MozeDefaults.shared.bool(forKey: key), forKey: key)
   }
 
   @objc private func handleShowWindow() {
@@ -279,5 +443,35 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
 
   @objc private func handleQuit() {
     NSApp.terminate(nil)
+  }
+}
+
+
+/// Re-opens this .app bundle via LaunchServices so `launchd` is the parent and
+/// TCC sees Moze itself as the responsible process.
+enum MozeLaunchRelauncher {
+  static func relaunchViaWorkspace() -> Bool {
+    let semaphore = DispatchSemaphore(value: 0)
+    let stateLock = NSLock()
+    var launched = false
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = true
+    configuration.addsToRecentItems = false
+    var env = ProcessInfo.processInfo.environment
+    env[MozeLaunchParentPolicy.relaunchMarker] = "1"
+    configuration.environment = env
+    NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { app, error in
+      stateLock.lock()
+      launched = (app != nil && error == nil)
+      stateLock.unlock()
+      semaphore.signal()
+    }
+    guard semaphore.wait(timeout: .now() + 8.0) == .success else {
+      NSLog("[MozeMac] LaunchServices openApplication timed out")
+      return false
+    }
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return launched
   }
 }

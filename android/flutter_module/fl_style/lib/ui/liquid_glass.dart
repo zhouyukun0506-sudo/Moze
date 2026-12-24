@@ -129,25 +129,20 @@ class LiquidGlassStyle {
 
   factory LiquidGlassStyle.pill(ColorScheme colorScheme) {
     final dark = colorScheme.brightness == Brightness.dark;
-    return dark
-        ? LiquidGlassStyle(
-            tint: colorScheme.surfaceContainerHighest.withValues(alpha: 0.48),
-            contrast: -0.4,
-            blur: 0,
-            haze: 0.72,
-            hazeBlur: 15.6,
-            saturation: 1.925,
-            rim: 0.35,
-          )
-        : const LiquidGlassStyle(
-            tint: Color(0x93F4F4F4),
-            contrast: 0.4,
-            blur: 0,
-            haze: 0.72,
-            hazeBlur: 15.6,
-            saturation: 2.1,
-            hairline: 0.35,
-          );
+    return LiquidGlassStyle(
+      tint: (dark ? colorScheme.surfaceContainerHigh : colorScheme.surfaceContainerLowest)
+          .withValues(alpha: dark ? .68 : .64),
+      contrast: dark ? -.35 : .25,
+      blur: 8,
+      haze: .55,
+      hazeBlur: 16,
+      refraction: 7,
+      bevel: 5,
+      saturation: 1.2,
+      rim: dark ? .26 : .18,
+      rimWidth: .9,
+      hairline: .10,
+    );
   }
 
   /// Thicker than [LiquidGlassStyle.regular], for rows that read over anything.
@@ -202,7 +197,7 @@ class LiquidGlassStyle {
       rim: dark ? 0.3 : 0.6,
       rimWidth: 1.1,
       endShade: 0.045,
-      dispersion: 6.5,
+      dispersion: .45,
       rimBlur: 1.5,
       hairline: 0.42,
     );
@@ -875,6 +870,24 @@ class _RenderLiquidGlass extends RenderProxyBox {
     super.dispose();
   }
 
+  // A sampled radial outline does not follow long straight edges closely
+  // enough for the rim. Use the same four corners as the Flutter clip, also
+  // while the composer resizes or a sheet has two square bottom corners.
+  LiquidGlassShape get _currentShape {
+    final clipper = _clipper;
+    if (clipper is ShapeBorderClipper &&
+        clipper.shape is RoundedSuperellipseBorder) {
+      final shape = clipper.shape as RoundedSuperellipseBorder;
+      return LiquidGlassCorners(
+        shape.borderRadius.resolve(clipper.textDirection),
+      );
+    }
+    final outline = _currentOutline;
+    return outline == null
+        ? LiquidGlassCorners.circular(size.shortestSide / 2)
+        : LiquidGlassOutline(outline);
+  }
+
   Path? get _currentOutline {
     final clipper = _clipper;
     if (clipper == null) {
@@ -892,13 +905,10 @@ class _RenderLiquidGlass extends RenderProxyBox {
     if (size.isEmpty) {
       _pane.clear();
     } else {
-      final outline = _currentOutline;
       _pane.paint(
         context,
         offset & size,
-        shape: outline != null
-            ? LiquidGlassOutline(outline)
-            : LiquidGlassCorners(BorderRadius.circular(size.shortestSide / 2)),
+        shape: _currentShape,
         style: _style,
         shadows: _shadows,
         glow:

@@ -37,6 +37,8 @@ const _default = <String, Object?>{
   'defaultModel': 'short',
   'defaultInstanceId': 'desk'
 };
+Future<Object?> Function(MethodCall)? onEngineSetupMock;
+
 void main() {
   test('catalog overrides, scope and portable configs are strict', () {
     final rows = MozeModelOffer.list([
@@ -108,6 +110,7 @@ void main() {
   Completer<void>? writeGate;
   bool offline = false, reject = false, echo = true;
   setUp(() {
+    onEngineSetupMock = null;
     active = {'mode': 'local'};
     settings = {
       ..._default,
@@ -130,6 +133,10 @@ void main() {
         .setMockMethodCallHandler(_native, (call) async {
       calls.add(call.method);
       switch (call.method) {
+        case 'engineSetup':
+          final hook = onEngineSetupMock;
+          if (hook != null) return hook(call);
+          throw StateError('Unexpected engineSetup');
         case 'getActiveWorkspace':
           return active;
         case 'getAiSettings':
@@ -507,11 +514,8 @@ void main() {
   });
   testWidgets('provider setup hides diagnostics and login tokens by default',
       (t) async {
-    const cli = MethodChannel('com.openmausbot.android/cli-tools');
     const marker = 'synthetic-not-public';
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(cli, (call) async {
+    onEngineSetupMock = (call) async {
       expect(call.method, 'engineSetup');
       final action = call.arguments['action'];
       if (action == 'probe')
@@ -524,8 +528,7 @@ void main() {
         'flowId': 'fixture',
         'reason': marker,
       };
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(cli, null));
+    };
     await t.pumpWidget(MaterialApp(
         home: EngineSetupPage(engine: {
       ..._engine,

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { ModelCatalog, ProviderInstance } from "../contracts.ts";
+import { qaIsolated } from "../env-path.ts";
 import { isContextName, pickedName, servedModel, serveWithWindow } from "./ollama-context.ts";
 
 export interface LocalHost {
@@ -362,6 +363,8 @@ export async function probeLocalInjects(
   env: Record<string, string | undefined> = process.env,
   fetchImpl: typeof fetch = fetch,
 ): Promise<InjectedModel[]> {
+  const probe = env.OPENMAUSBOT_PROBE_LOCAL_INJECT ?? process.env.OPENMAUSBOT_PROBE_LOCAL_INJECT;
+  if (qaIsolated(env) && probe !== "1") return [];
   const seenHosts = new Set<string>();
   const hosts = LOCAL_HOSTS.filter((host) => {
     const key = host.baseUrl.replace(/\/$/, "");
@@ -413,7 +416,7 @@ export async function mergeLocalInject(
 ): Promise<ModelCatalog> {
   const vitest = env.VITEST ?? process.env.VITEST;
   const probe = env.OPENMAUSBOT_PROBE_LOCAL_INJECT ?? process.env.OPENMAUSBOT_PROBE_LOCAL_INJECT;
-  if (vitest === "true" && probe !== "1") return catalog;
+  if ((vitest === "true" || qaIsolated(env)) && probe !== "1") return catalog;
   // An engine's own config lists whatever it was last told to run, which may be a name that carries a window.
   catalog = { ...catalog, options: catalog.options.filter((option) => !isContextName(option.id)) };
   const extras = await probeLocalInjects(env, fetchImpl);

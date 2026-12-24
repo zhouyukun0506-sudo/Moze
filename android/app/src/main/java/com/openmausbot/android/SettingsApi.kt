@@ -201,6 +201,8 @@ object SettingsApi {
         val cliDefault: String? = null,
         val cliCandidates: List<String> = emptyList(),
         val installCommands: Map<String, String> = emptyMap(),
+        val installServerAvailable: Boolean = false,
+        val npmPackage: String? = null,
         val docsUrl: String? = null,
         val signInCommand: String? = null,
     ) {
@@ -293,6 +295,8 @@ object SettingsApi {
                     cliDefault = entry.optString("cliDefault").ifBlank { null },
                     cliCandidates = candidates,
                     installCommands = commands,
+                    installServerAvailable = install?.optJSONObject("server") != null,
+                    npmPackage = install?.optString("npmPackage")?.ifBlank { null },
                     docsUrl = install?.optString("docsUrl")?.ifBlank { null },
                     signInCommand = install?.optString("signInCommand")?.ifBlank { null },
                 ),

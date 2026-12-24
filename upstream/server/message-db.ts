@@ -107,6 +107,11 @@ function open(): DatabaseSync {
       read INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS notification_log_at ON notification_log(at);
+    CREATE TABLE IF NOT EXISTS fork_requests (
+      request_key TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
   `);
   const notificationColumns = db.prepare("PRAGMA table_info(notification_log)").all() as Array<{ name: string }>;
   for (const added of ["for_person", "read_by"]) if (!notificationColumns.some((column) => column.name === added)) db.exec(`ALTER TABLE notification_log ADD COLUMN ${added} TEXT`);
@@ -1025,6 +1030,19 @@ export function recallMemory(query: string, botId: string, limit = 12, mode: Sea
     // SAFETY: the SELECT names exactly these three columns; snippet() is never null
     .all(match, botId, limit) as Array<{ path: string; mtime_ms: number; snippet: string }>;
   return rows.map((row) => ({ file: row.path, at: row.mtime_ms, snippet: withoutSearchMarks(row.snippet).replace(/\s+/g, " ").trim() }));
+}
+
+export function findForkRequest(requestKey: string): string | null {
+  const row = db()
+    .prepare("SELECT thread_id FROM fork_requests WHERE request_key = ?")
+    .get(requestKey) as { thread_id: string } | undefined;
+  return row?.thread_id ?? null;
+}
+
+export function saveForkRequest(requestKey: string, threadId: string): void {
+  db()
+    .prepare("INSERT OR REPLACE INTO fork_requests (request_key, thread_id, created_at) VALUES (?, ?, ?)")
+    .run(requestKey, threadId, Date.now());
 }
 
 /** Await before maintenance replaces the database or shutdown releases its lease. */

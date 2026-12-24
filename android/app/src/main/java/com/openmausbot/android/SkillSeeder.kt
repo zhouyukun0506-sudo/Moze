@@ -20,7 +20,7 @@ import java.io.File
 object SkillSeeder {
 
     /** Bump when the guide or skills change materially. */
-    const val GUIDE_MARK = "<!-- omb-android-guide:v6 -->"
+    const val GUIDE_MARK = "<!-- omb-android-guide:v7 -->"
     const val MANAGED_HEADER = "# OpenMausBot on this Android phone"
 
     val AGENTS_V4 = """
@@ -71,13 +71,21 @@ object SkillSeeder {
           `android_vibrate`, `android_clipboard`, `android_share`
 
         ## Interactive Intelligence UI widgets
-        When the person explores math or physics, visualizes data, compares
-        options, works a calculation or studies with questions, include an
-        interactive widget: a fenced code block tagged `intelligence-ui` holding
-        compact JSON (kinds: math-explorer, calculator, chart, quiz, cards,
-        comparison, html) right after a short explanation. Full schema and
-        examples: skills/intelligence-ui/SKILL.md. Widgets run offline; never
-        reference external URLs inside them.
+        When structured interaction genuinely helps (planning an agenda with
+        leave-by times, multi-leg transit, comparing options with differences,
+        tracking budgets, step-by-step study walkthroughs, reviewing file diffs,
+        triaging follow-ups, citing sources, plotting math/charts, or running a
+        quiz/form), include an interactive widget: a fenced code block tagged
+        `intelligence-ui` holding compact JSON right after a short explanation.
+        New assistant kinds: `agenda`, `itinerary`, `decision`, `budget`,
+        `study-steps`, `visual`, `file-diff`, `follow-up`, `sources` (plus
+        existing `chart`, `table`, `weather`, `finance`, `sports`, `shopping`,
+        `restaurant`, `math-explorer`, `calculator`, `quiz`, `tasks`, `form`,
+        `cards`, `comparison`, `code`, `html`). Full schema and examples:
+        skills/intelligence-ui/SKILL.md. Do not force a widget onto ordinary
+        prose replies; respect the user's display-frequency setting. Widgets
+        run offline, never fabricate live data, and never reference external
+        URLs.
 
         Use these tools only when the request needs them. Text, links,
         notifications and speech are user-visible: say what you are about to do
@@ -161,12 +169,19 @@ object SkillSeeder {
         - `android_share` — Share Sheet with text, a URL or a file.
 
         ## Interactive Intelligence UI
-        - `android_intelligence_ui` — register a widget and get a ready-to-embed
-          ```intelligence-ui fenced block. Kinds: math-explorer, calculator,
-          chart, quiz, cards, comparison, table, dashboard, tasks, form,
-          diagram, gallery, map, accordion, actions, weather, finance, sports,
-          shopping, restaurant, writing, code, html. See
-          skills/intelligence-ui/SKILL.md for the schema and examples.
+        - Emit a fenced `intelligence-ui` JSON block directly, or call
+          `android_intelligence_ui` to register a widget (for new assistant
+          kinds through `android_intelligence_ui`, use base `kind` +
+          `spec.variant`, e.g. `kind:"cards", spec:{variant:"agenda", ...}`).
+          Use direct fences for kind:"answer" (native mixed content).
+          Kinds: agenda, itinerary, decision, budget, study-steps, visual,
+          file-diff, follow-up, sources, math-explorer, calculator, function,
+          chart, quiz, flashcards, cards, comparison, table, dashboard, tasks,
+          form, diagram, gallery, map, accordion, actions, status, kv,
+          progress, metric, usage, link, weather, finance, sports, shopping,
+          restaurant, writing, code, html. See skills/intelligence-ui/SKILL.md
+          for the schema and examples. Do not attach widgets to ordinary replies
+          unnecessarily.
 
         ## Rules
         - Act only for what the person asked. These tools are visible and personal.
@@ -286,137 +301,178 @@ object SkillSeeder {
     val IUI_SKILL = """
         ---
         name: intelligence-ui
-        description: Reply with ChatGPT-style interactive Intelligence UI widgets (math explorer, calculator, chart, quiz, cards, tables, dashboards, checklists, forms, diagrams, galleries, maps, accordions, action buttons, weather/finance/sports/shopping/restaurant/writing/code cards, custom html) inside OpenMausBot on Android.
+        description: Reply with quiet, structured interactive Intelligence UI widgets (agenda, itinerary, decision, budget, study-steps, visual, file-diff, follow-up, sources, charts, tables, domain facts, math explorers, calculators, quizzes, checklists, forms, code, html) inside OpenMausBot on Android.
         ---
 
         # Intelligence UI widgets
 
-        On this phone you can attach an interactive widget to your reply: a
-        fenced code block tagged `intelligence-ui` whose body is compact JSON
-        (or, for custom apps, a widgetId reference). It renders under your text
-        with sliders, live readouts, plots, quizzes and buttons. Always put a
-        short explanation before the widget. Never use external URLs inside a
-        widget: they must work offline.
+        When structured data, comparison, step-by-step guidance, or interactive
+        visuals genuinely help the person, attach a fenced code block tagged
+        `intelligence-ui` whose body is compact JSON (or `{"widgetId":"..."}`).
+        Always put a short explanation before the widget. Do not force cards
+        into ordinary conversational replies, and honor the user's configured
+        display frequency (`always` / `often` / `auto` / `off`). Never fabricate
+        real-time weather/scores/prices/times, never claim a draft or preview
+        modified a calendar/file/message, and never reference external URLs.
 
-        ## Template
+        Use plain prose by default. For an answer that benefits from graphics or interaction, weave prose and native controls in one fenced `intelligence-ui` JSON object (`schemaVersion:2`, `kind` first, `blocks` last, up to 64 blocks). Keep reasoning readable without taps. State assumptions and set `provenance` (`"real"` | `"estimated"` | `"simulated"`). Never fabricate live data, never claim external actions succeeded without tool evidence, never wrap every paragraph in a card, and never use HTML for native content.
+        ## IUI 2.0 Extended Formats
+        - Composition & Editorial: `answer` (`vars`, `derived`, `each`, `row`/`split`), `inline-var`, `glossary`, `callout`, `toc`, `bilingual`, `revision`, `editable-snippet`, `ask-followup`.
+        - Data & Science: `chart`, `radar`, `heatmap`, `box-plot`, `waterfall`, `treemap`, `sankey`, `gantt`, `calendar-heatmap`, `table`, `diagram`, `function`, `parametric` (cartesian / `mode:"polar"`), `surface-3d`, `visual`, `schematic` (`circuit`/`optics`/`mechanics`), `canvas`, `animator`.
+        - Life & Office: `agenda`, `week-plan`, `itinerary`, `map`, `booking`, `weather-compare`, `budget`, `recipe`, `decision`, `habit-tracker`, `goal-review`, `email-draft`, `file-preview`, `doc-review`, `spreadsheet`, `meeting-notes`, `source-matrix`, `report`, `batch-preview`.
+        - Learning, DevOps & Tools: `study-steps`, `quiz`, `flashcards`, `mind-map`, `language-study`, `history-timeline`, `code-tabs`, `file-tree`, `file-diff`, `task-log`, `error-card`, `device-status`, `handoff`, `permission-confirm`, `unit-converter`, `date-calc`, `timezone`, `dynamic-form`, `wizard`, `timer`.
+        Always include a plain-text `fallback` on complex blocks and require explicit user confirmation before any mutating action (`send`/`delete`/`apply`/`pay`).
+        Example for a 15:00 meeting with ten minutes to spare: {"kind":"answer","blocks":[{"kind":"text","text":"Arrive by 14:50. Adjust the journey to see when to leave."},{"kind":"range","id":"trip","label":"Journey","min":10,"max":60,"value":35,"divisions":10,"unit":" min"},{"kind":"time","label":"Leave","expr":"890-trip"},{"kind":"check","label":"Bring the contract"}]}
+        Up to 40 ordered blocks. Use unique stable lowercase ids. Later text or label can interpolate {{qty*75}} or {{time:890-trip}}. A block with when (arithmetic expression) appears only if positive. A result id binds its value; check id binds 1 when checked and 0 otherwise. Use guide with label and steps (strings) when practicing in stages; id binds the one-based step. Use trend with label, unit and points (2-128 [label, number or expression] pairs) for a scrubbable series; id binds selected value. For trend and choice, {{label:id}} returns the selected label. Revision includes an inline change view. heading/text use text (Markdown in text); detail uses label,text; revision uses before,after for draft comparison. range or choice (id, label, options of label and numeric value, first selected) binds a lowercase variable for later arithmetic expr (+ - * /). result and bar take label,expr,unit (bar also max); time uses minutes after midnight. sketch uses label (describe diagram), lines:[[x1,y1,x2,y2],...] up to 32 lines on a 2:1 canvas, 0..100 from top left. Use numbers or expression strings for moving points. Also embed native chart, diagram, visual, function or table. Put a fallback sentence in fallback for complex blocks. Use separate legacy widgets for external actions.
+
+        ## Personal Assistant Kinds (new & preferred for daily workflows)
+
+        - `agenda` (aliases `schedule`, `day-plan`; or `kind:"cards"` with
+          `variant:"agenda"`): `date`, `mode:"suggested"|"confirmed"`,
+          `items[{time,leaveAt,title,location,travel,status:"confirmed"|
+          "tentative"|"conflict"|"suggested"|"unknown",note,actionPrompt}]`.
+          Preview only; never writes to device calendar.
+        - `itinerary` (aliases `trip`, `route`; or `kind:"progress"` with
+          `variant:"itinerary"`): `origin`, `destination`, `totalDuration`,
+          `status:"suggested"|"booked"|"real"`, `source`, `updatedAt`,
+          `legs[{mode:"walk"|"metro"|"rail"|"flight"|"bus"|"car",title,
+          departTime,arriveTime,from,to,duration,platform,seat,buffer,
+          transferNote,detail}]`.
+        - `decision` (aliases `options`, `pros-cons`; or `kind:"comparison"`
+          with `variant:"decision"`): `recommendation`, `criteria:["..."]`,
+          `options[{title,badge,recommended,summary,fields:[{label,value}],
+          pros:["..."],cons:["..."],actionPrompt}]`. Supports a "Differences
+          only" toggle.
+        - `budget` (aliases `expense`, `allowance`; or `kind:"finance"` with
+          `variant:"budget"`): `currency`, `period`, `mode:"estimate"|"actual"`,
+          `totalBudget`, `spent`, `remaining`,
+          `categories[{label,allocated,spent,note,items:[{label,amount}]}]`.
+          Use `null` or omit unknown totals instead of guessing.
+        - `study-steps` (aliases `step-by-step`, `solution`, `walkthrough`; or
+          `kind:"progress"` with `variant:"study-steps"`): continuous readable
+          teaching walkthrough by default (`mode:"explain"`, or omit `mode`);
+          use `mode:"practice"` only when the user wants step-by-step try-it
+          practice, and `mode:"hint"` when the user asks for hints only without
+          spoiling the answer. Fields: `problem`, `given`, `goal`, `approach`,
+          `figure` (optional setup visual), `steps[{title,content,figure,
+          formula,result,why,alt,pitfall,transition,hint}]`, `answer`, `check`,
+          `units`, `pitfall`.
+          For a lesson, open with the idea that unlocks the problem. Give
+          a short topic title and start the reasoning immediately. Omit fields
+          that repeat the question. Use a short heading per meaningful step;
+          do not prefix the answer with a heading or box it. Emphasize only
+          the key value and unit. When asked for hints, omit the answer and
+          any headings or figure labels that would reveal it.
+          Teaching rules: match the question's language and familiar symbols;
+          explain *why* a method fits before substituting numbers; state
+          conditions, units, one key pitfall, and how to verify the result.
+          Only attach a `figure` when it clarifies a turning point, reference it
+          in prose, and derive coordinates strictly from given quantities (if a
+          problem or image lacks needed data, state what is missing first).
+        - `visual` (aliases `figure`, `geometry`, `vector`, `number-line`; or
+          inline `step.figure`): native offline diagrams with 4 teaching types:
+          1) `type:"function"`: `curves[{expr,label,style:"solid"|"dashed"}]`,
+             `shade[{from,to,expr,label}]`, `tangents[{at,expr,label}]`,
+             `points[{x,y,label,hollow,dropLines}]`, `domain`, `range`, `caption`.
+          2) `type:"geometry"`: `points[{id,x,y,label}]`,
+             `polygons[{points,fill}]`, `segments[{from,to,label,style,tickMarks}]`,
+             `circles[{center,radius}]`, `rightAngles[{vertex,p1,p2}]`,
+             `angles[{vertex,p1,p2,label}]`, `caption` (1:1 isotropic scale).
+          3) `type:"vector"` (or `forces`): `body:{type:"block"|"point",label,
+             slopeDeg}`, `axes:{show,angleDeg,xLabel,yLabel}`,
+             `vectors[{id,label,origin,dx,dy,magnitude,angleDeg,components,role}]`,
+             `angles[{fromAngleDeg,toAngleDeg,label}]`, `caption`.
+          4) `type:"number-line"`: `range:[min,max]`, `ticks`,
+             `regions[{from,to,sign:"+"|"-",label}]`,
+             `intervals[{from,to,leftOpen,rightOpen,label,row}]`, `points`, `caption`.
+        - `file-diff` (aliases `diff`, `patch`; or `kind:"code"` with
+          `variant:"file-diff"`): `path`, `status:"preview"|"applied"`,
+          `hunks[{header,lines:[" context","-removed","+added"]}]` or
+          `before`/`after` strings, or `files[{path,hunks,before,after}]`.
+        - `follow-up` (aliases `followup`, `waiting-reply`; or `kind:"tasks"`
+          with `variant:"follow-up"`): `items[{title,contact,channel,
+          status:"needs-reply"|"waiting"|"draft-ready"|"done",due,note,draft,
+          actionPrompt}]`. Draft preview only; never auto-sends.
+        - `sources` (aliases `citations`, `references`; or `kind:"cards"` with
+          `variant:"sources"`): `claim`, `verifiedAt`,
+          `items[{id,title,source,date,quote,url,path,verified}]`.
+
+        ## Charts, Tables & Domain Facts
+
+        - `chart`: `labels:["..."]`, `type:"bar"|"line"|"area"|"pie"|"donut"|
+          "scatter"`, `series[{name,type,data:[...]}]` (plus optional `sliders`).
+          Use `null` for missing points; scatter accepts `[[x,y],...]` or
+          `[{x,y},...]`. Pie/donut require non-negative values.
+        - `table`: `columns:["..."]`, `rows:[["a",true,null]]` (compact preview
+          + full expand/scroll).
+        - `weather`: `location`, `temp`, `unit`, `condition`, `feelsLike`,
+          `humidity`, `wind`, `source`, `asOf`, `hours[{time,temp,condition}]`,
+          `days[{day,condition,lo,hi}]`.
+        - `finance`: `title`, `total`, `totalLabel`, `currency`, `change`,
+          `period`, `source`, `asOf`, `items[{label,sub,value,change,tone}]`.
+        - `sports`: `league`, `source`, `asOf`, `matches[{home,away,homeScore,
+          awayScore,time,status,venue,note}]` (preserve `0` scores!).
+        - `shopping`: `currency`, `source`, `asOf`, `products[{name,price,
+          originalPrice,rating,merchant,note,cta,ctaPrompt}]`.
+        - `restaurant`: `area`, `source`, `asOf`, `restaurants[{name,cuisine,
+          price,rating,distance,address,note,slots:["18:30"]}]`.
+
+        ## Math, Study, Forms & Utility Kinds
+
+        - `math-explorer` (alias `formula`): `sliders[{id,label,min,max,step,
+          value,unit}]`, `readouts[{label,expr}]`, `plot:{mode:"complex-polar"|
+          "cartesian", curves:[{fn,label}], xMin,xMax,yMin,yMax}`.
+        - `function`: `expression` (or `functions:[{expr,label}]`), `domain`,
+          optional `sliders`.
+        - `calculator`: `sliders[]`, `readouts[{label,expr,unit}]`,
+          `breakdown[{label,expr,unit}]`.
+        - `quiz` / `flashcards`: `questions[]` `{q,options:[{text,correct}],
+          hint,explanation}` or `{q,a}` cards.
+        - `cards` / `comparison`: `cards[{title,subtitle,badge,fields:[{label,
+          value}],actionPrompt}]`.
+        - `tasks`, `form`, `dashboard`, `metric`, `status`, `kv`, `progress`,
+          `usage`, `diagram`, `gallery`, `map`, `accordion`, `actions`, `link`,
+          `writing`, `code`, `html` (use `android_intelligence_ui` for large
+          self-contained HTML apps).
+
+        ## Short Examples
 
         ```intelligence-ui
-        {"type":"intelligence-ui","kind":"math-explorer","title":"De Moivre",
-         "sliders":[{"id":"r","label":"r","min":0,"max":2,"step":0.05,"value":1,"unit":""},
-                    {"id":"theta","label":"theta (deg)","min":0,"max":360,"step":1,"value":45,"unit":"deg"},
-                    {"id":"n","label":"n","min":1,"max":12,"step":1,"value":3,"unit":""}],
-         "readouts":[{"label":"z","expr":"r*cos(theta*pi/180)+r*sin(theta*pi/180)*i"},
-                     {"label":"z^n (abs)","expr":"pow(r,n)"}],
-         "plot":{"mode":"complex-polar","r":"r","theta":"theta","n":"n"}}
+        {"type":"intelligence-ui","kind":"agenda","title":"Morning plan",
+         "date":"Wed","mode":"suggested",
+         "items":[{"time":"09:30","leaveAt":"08:45","title":"Design review",
+                   "location":"Building B","travel":"35 min metro","status":"confirmed"},
+                  {"time":"14:00","title":"Dentist","status":"conflict",
+                   "note":"Overlaps with 14:30 sync"}]}
         ```
-
-        ## Kinds and keys
-
-        - `math-explorer` (alias `formula`): `sliders[]` {id,label,min,max,step,
-          value,unit}, `readouts[]` {label,expr}, `plot` {mode:"complex-polar"|
-          "cartesian"|"geometry", curves:[{fn,label}], xMin,xMax,yMin,yMax,
-          points:[{x,yExpr,label}]}. complex-polar uses r/theta/n keys and draws
-          z and z^n on the complex plane. Expressions may use + - * / ^ %, and
-          sin cos tan asin acos atan atan2 sqrt abs exp log ln pow min max floor
-          ceil round pi e.
-        - `calculator`: `sliders[]` (inputs), `readouts[]` (KPIs), optional
-          `breakdown[]` {label,expr} rows shown as a formula table.
-        - `chart`: `series[]` {name,type:"bar"|"line"|"area"|"donut"|"pie"|
-          "scatter",data:[...]}, optional `labels:[...]`, optional sliders for
-          what-if modeling. Scatter data is [[x,y],...].
-        - `quiz`: `questions[]` {q,options:[{text,correct}],hint,explanation}.
-          Score is saved in widgetState; each card can offer an "Ask bot to
-          explain" button.
-        - `cards` / `comparison`: `filters:["..."]`, `cards[]` {title,subtitle,
-          badge,fields:[{label,value}],actionPrompt}. Tapping a card with
-          actionPrompt sends that prompt back to the chat.
-        - `table`: `columns:["..."]`, `rows:[["a","b"],[...]]`; booleans render
-          as a check or dash. Good for product/config comparisons.
-        - `dashboard`: `metrics[{label,value,delta,tone:"up"|"down"}]`, optional
-          `title` and `note`; a 2-column KPI grid.
-        - `tasks`: `items[{label,done}]`; tapping toggles a row, the progress
-          bar and done count update, and the state is saved.
-        - `form`: `fields[{id,label,type:"text"|"number"|"date"|"select"|
-          "textarea",value,options,placeholder}]`, optional `useLabel` (sends
-          the live JSON back to chat) and `outputLabel`.
-        - `diagram`: `nodes[{id,label,detail,row}]` plus `edges[{from,to,label}]`;
-          rows stack vertically like an architecture/flow/decision diagram.
-        - `gallery`: `items[{title,subtitle,image,tag}]`,
-          `variant:"carousel"|"grid"`.
-        - `map`: `markers[{label,x,y,detail}]` on an offline schematic grid
-          (x/y are percentages).
-        - `accordion`: `sections[{title,body}]` stacked reveal rows.
-        - `actions`: `actions[{label,prompt}]` buttons that send `prompt` back
-          to the chat.
-        - `weather`: `location,temp,unit,condition,feelsLike,hours[{time,temp}],
-          days[{day,condition,hi,lo}]`.
-        - `finance`: `title,total,totalLabel,currency,change,items[{label,sub,
-          value}]`.
-        - `sports`: `matches[{home,away,homeScore,awayScore,time,status}]`.
-        - `shopping`: `products[{name,price,rating,image,cta,ctaPrompt}]`.
-        - `restaurant`: `restaurants[{name,cuisine,price,rating,slots:["18:30"]}]`.
-        - `writing`: `title` plus `body`; editable draft with copy / send.
-        - `code`: `code` plus optional `lang`; read-only snippet with copy.
-        - `html`: self-contained HTML/CSS/SVG/Canvas. Use
-          `android_intelligence_ui` for these; the block then embeds as
-          {"widgetId":"..."} and resolves on device.
-
-        ## Mixing and self-check
-
-        Combine kinds freely in one reply: a short explanation, then two or
-        more complementary widgets (for example dashboard + chart + tasks,
-        or math-explorer + quiz + actions). Each block stands alone, so the
-        order in the message is the order on screen.
-
-        Before sending, self-check every block:
-
-        - the JSON parses, `kind` is one of the documented values, and the
-          required keys for that kind exist (curves, series, metrics, items,
-          fields, nodes, questions, ...);
-        - numbers are finite, expressions use only the supported operators
-          and functions, and cartesian curves are written in `x`
-          (for example `a*sin(2*pi*f*x)`);
-        - no placeholders like "..." or "TODO", and no external URLs;
-        - if the person says a widget is blank or broken, rewrite it with a
-          simpler spec (fewer keys, explicit values) instead of repeating the
-          same payload.
-
-        A widget that fails to render shows "Widget failed to load" with an
-        "Ask the bot to fix" button that sends the failing spec back to you.
-
-        ## Inside a widget (javascript)
-
-        Every widget runs sandboxed with the same bridge:
-
-        - `window.ombWidget` and `window.openai` both expose `toolOutput` (your
-          spec), `widgetState`, `setWidgetState(obj)` (persisted across
-          reloads), `sendFollowUpMessage({prompt})` (fills and sends the chat
-          composer), and `requestFullscreen()`.
-        - Theme arrives as CSS variables (`--omb-bg`, `--omb-surface`,
-          `--omb-card`, `--omb-ink`, `--omb-muted`, `--omb-accent`,
-          `--omb-border`, `--omb-chart-1..6`) and via `omb-themechange` /
-          `themechange` events. Size responsively; the phone is ~361px wide.
-
-        ## Example: quiz
 
         ```intelligence-ui
-        {"type":"intelligence-ui","kind":"quiz","title":"Complex numbers check",
-         "questions":[{"q":"What is i^2?","options":[{"text":"-1","correct":true},
-         {"text":"1","correct":false},{"text":"i","correct":false}],
-         "hint":"Euler","explanation":"By definition i*i = -1."}]}
+        {"type":"intelligence-ui","kind":"study-steps","title":"Definite integral",
+         "problem":"Evaluate $\\int_0^1 (3x^2+2x)\\,dx$.",
+         "approach":"Use the power rule to find an antiderivative ${'$'}F(x)$, then evaluate ${'$'}F(1)-F(0)$.",
+         "steps":[{"title":"Antiderivative & area",
+          "content":"Since ${'$'}f(x)\\ge 0$ on $[0,1]$, the integral is the shaded area in Fig. 1.",
+          "figure":{"type":"function","curves":[{"expr":"3*x^2+2*x","label":"y=3x^2+2x"}],
+           "shade":[{"from":0,"to":1,"expr":"3*x^2+2*x","label":"Area to find"}],
+           "domain":[-0.3,1.4],"caption":"Fig. 1: Shaded area on [0,1]"},
+          "formula":"F(x)=x^3+x^2","why":"Constant C cancels in ${'$'}F(1)-F(0)$."}],
+         "answer":"The definite integral is **2**.",
+         "check":"Check: ${'$'}F'(x)=3x^2+2x$ matches the integrand.",
+         "pitfall":"Divide by the new power when integrating."}
         ```
-
-        ## Example: chart
 
         ```intelligence-ui
         {"type":"intelligence-ui","kind":"chart","title":"Monthly spend",
          "labels":["Jan","Feb","Mar"],
-         "series":[{"name":"Food","type":"bar","data":[120,98,143]},
-                   {"name":"Transport","type":"line","data":[40,55,38]}]}
+         "series":[{"name":"Spend","type":"bar","data":[120,98,143]},
+                   {"name":"Net","type":"line","data":[40,55,-12]}]}
         ```
 
-        Keep the JSON valid and small (a few KB). For long html apps let
-        `android_intelligence_ui` assign a widgetId instead of inlining.
+        Before sending: ensure valid JSON, finite numbers, matching keys, no
+        placeholders (`"..."`/`"TODO"`), and no external URLs. If registering via
+        `android_intelligence_ui`, you may wrap any new assistant card inside a
+        supported base `kind` (`cards`, `comparison`, `progress`, `finance`,
+        `tasks`, `code`) with `"variant"` set in `spec`.
     """.trimIndent()
 
     /** Seeds/upgrades one workspace directory. Cheap and idempotent. */

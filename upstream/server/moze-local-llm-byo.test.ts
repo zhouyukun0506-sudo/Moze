@@ -17,7 +17,7 @@ async function fixture(work: (dir: string, endpoint: string, seen: Array<{method
       seen.push({method:request.method??"",path:request.url??"",body});
       response.setHeader("Content-Type","application/json");
       if (request.url==="/health") response.end(JSON.stringify({status:"ok"}));
-      else if (request.url==="/v1/models") response.end(JSON.stringify({data:model===null ? [] : [{id:model}]}));
+      else if (request.url==="/v1/models") response.end(JSON.stringify({data:model===null ? [] : [null, {id:model}]}));
       else if (request.url==="/v1/chat/completions") response.end(JSON.stringify({
         model: "synthetic-model", choices:[{message:{content:"Synthetic response."}}],
       }));
@@ -64,6 +64,11 @@ describe("Community BYO local model", ()=> {
       changeModel("synthetic-model");
       expect(await service.health()).toMatchObject({reachable:true,models:["synthetic-model"]});
       expect(()=>service.saveConfig({model:"unauthorized-retarget"})).toThrow(/Configure/);
+      // External consent is required before any text leaves for a BYO service.
+      const probeCount = seen.length;
+      await expect(service.humanizeText({text:"synthetic",stream:false})).rejects.toMatchObject({status:409});
+      expect(seen).toHaveLength(probeCount);
+      service.saveConfig({externalConsent:{endpoint,contextTurns:6,autoHumanize:true}});
       const response=await service.humanizeText({text:"synthetic",stream:false});
       expect(response.text).toBe("Synthetic response.");
       const body=JSON.parse(seen.find((x)=>x.path==="/v1/chat/completions")?.body??"{}");
@@ -97,6 +102,8 @@ describe("Community BYO local model", ()=> {
   });
 
   it("does not treat a DNS name beginning with private address digits as a private IP", ()=> {
+    expect(()=>normalizeLocalEndpoint("http://10.example.invalid/v1")).toThrow(/https/);
+    expect(()=>normalizeLocalEndpoint("http://172.16.example.invalid/v1")).toThrow(/https/);
     expect(()=>normalizeLocalEndpoint("http://192.168.example.invalid/v1")).toThrow(/https/);
     expect(normalizeLocalEndpoint("http://192.168.1.23:8090")).toBe("http://192.168.1.23:8090/v1");
   });

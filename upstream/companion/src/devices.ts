@@ -7,6 +7,34 @@ import { join } from "node:path";
 
 import { DATA_DIR, ensureDataDir, writeFileAtomic } from "./state.ts";
 
+/** Fine-grained per-device grants were introduced in companion protocol 2. A
+ * phone confirms support on pairing and with an authenticated request header;
+ * older clients stay restricted for these capabilities and get an upgrade
+ * hint instead of silently receiving broader access. */
+export const CLIENT_CAPABILITIES_VERSION = 2;
+export const CLIENT_CAPABILITIES_HEADER = "x-moze-client-capabilities";
+
+/** Capabilities the computer owner can grant or revoke per paired device. */
+export type DeviceCapability =
+  | "cloudDesktop"
+  | "browserControl"
+  | "desktopView"
+  | "desktopControl"
+  | "desktopFile"
+  | "desktopExec"
+  | "continuationHandoff";
+
+/** A positive safe integer advertised by an authenticated client, else 0. */
+export function parseClientCapabilities(value: unknown): number {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^\s*\d{1,6}\s*$/.test(value)
+        ? Number(value.trim())
+        : NaN;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, 1_000_000) : 0;
+}
+
 export interface DeviceRecord {
   id: string;
   name: string;
@@ -20,6 +48,29 @@ export interface DeviceRecord {
    * person's real accounts is a different risk from a disposable VM. Off on
    * every new and migrated device until the computer owner enables it. */
   browserControlAccess: boolean;
+  /** Legacy aggregate grant for the embedded Mac desktop. Kept for older
+   * callers and persisted records: true while any of the three fine-grained
+   * desktop grants below is on. Off on every new and migrated device. */
+  desktopAccess: boolean;
+  /** View the Mac screen: desktop info/health/frame/stream/h264/windows and
+   * macOS permission prompts. Off on every new and migrated device. */
+  desktopViewAccess: boolean;
+  /** Control input on the Mac: pointer, scroll, keyboard, paste and window
+   * focus. Separate from viewing so a held mouse/keyboard grant can be revoked
+   * while the screen stays visible. Off on every new and migrated device. */
+  desktopControlAccess: boolean;
+  /** Transfer files to the Mac (desktop upload append/finish/verify/cancel). */
+  desktopFileAccess: boolean;
+  /** Explicit continuation handoff grant (draft/location/doc copy between paired devices); never inferred from pairing or remote control. */
+  continuationHandoffAccess: boolean;
+  /** A separate, stricter assistant grant for shell commands on the Mac desktop
+   * (/api/companion/desktop/exec). Off by default; requires at least one Mac
+   * desktop grant or cloudDesktopAccess as well. */
+  desktopExecAccess: boolean;
+  /** Highest fine-grained capability protocol the phone confirmed (2+).
+   * 0 for legacy records and phones that never advertised support; those stay
+   * denied on the fine-grained desktop surface with an upgrade hint. */
+  capabilitiesVersion: number;
   /** "local": Wi-Fi and Tailscale only. The relay never admits it and its psk is never tried there. */
   routes: DeviceRoutes;
   /** First end-to-end encrypted session. From then on its token is refused on the plain listener. */
@@ -96,6 +147,31 @@ export function cleanDeviceName(raw: unknown): string {
 const timestamp = (value: unknown, fallback: number): number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 
+/** A record saved before the split only has `desktopAccess`: an explicit old
+ * grant maps to all three abilities it covered. New bits default off, and a
+ * record with any fine-grained field uses only those booleans. */
+function normalizeDesktopGrants(record: Partial<DeviceRecord>): {
+  desktopAccess: boolean;
+  desktopViewAccess: boolean;
+  desktopControlAccess: boolean;
+  desktopFileAccess: boolean;
+} {
+  const hasFineGrained =
+    typeof record.desktopViewAccess === "boolean" ||
+    typeof record.desktopControlAccess === "boolean" ||
+    typeof record.desktopFileAccess === "boolean";
+  const legacy = record.desktopAccess === true;
+  const desktopViewAccess = hasFineGrained ? record.desktopViewAccess === true : legacy;
+  const desktopControlAccess = hasFineGrained ? record.desktopControlAccess === true : legacy;
+  const desktopFileAccess = hasFineGrained ? record.desktopFileAccess === true : legacy;
+  return {
+    desktopViewAccess,
+    desktopControlAccess,
+    desktopFileAccess,
+    desktopAccess: desktopViewAccess || desktopControlAccess || desktopFileAccess,
+  };
+}
+
 /** `lastSeenAt` falls back to `createdAt`: a device not heard from since
  * pairing was last seen when it paired. */
 function normalizeDevice(record: Partial<DeviceRecord> & { id: string; tokenHash: string }): DeviceRecord {
@@ -108,6 +184,10 @@ function normalizeDevice(record: Partial<DeviceRecord> & { id: string; tokenHash
     lastSeenAt: timestamp(record.lastSeenAt, createdAt),
     cloudDesktopAccess: record.cloudDesktopAccess === true,
     browserControlAccess: record.browserControlAccess === true,
+    ...normalizeDesktopGrants(record),
+    continuationHandoffAccess: record.continuationHandoffAccess === true,
+    desktopExecAccess: record.desktopExecAccess === true,
+    capabilitiesVersion: parseClientCapabilities(record.capabilitiesVersion),
     routes: record.routes === "local" ? "local" : "any",
     ...(typeof record.e2eAt === "number" && record.e2eAt > 0 ? { e2eAt: record.e2eAt } : {}),
   };
@@ -329,6 +409,7 @@ export class DeviceRegistry {
     name: unknown,
     pairRequestId?: unknown,
     replacesToken?: unknown,
+    capabilitiesVersion?: unknown,
   ): { device: PublicDevice; token: string } | PairingRefusal {
     const presented = String(credential ?? "");
     const requestId =
@@ -377,6 +458,13 @@ export class DeviceRegistry {
       lastSeenAt: Date.now(),
       cloudDesktopAccess: false,
       browserControlAccess: false,
+      desktopAccess: false,
+      desktopViewAccess: false,
+      desktopControlAccess: false,
+      desktopFileAccess: false,
+      continuationHandoffAccess: false,
+      desktopExecAccess: false,
+      capabilitiesVersion: parseClientCapabilities(capabilitiesVersion),
       // The owner's restriction carries over; a grant never does.
       routes: replaced?.routes ?? "any",
     };
@@ -515,6 +603,115 @@ export class DeviceRegistry {
       this.persist();
     } catch (error) {
       device.browserControlAccess = previous;
+      throw error;
+    }
+    return true;
+  }
+
+  /** Legacy aggregate: enables or revokes all three fine-grained desktop grants. */
+  setDesktopAccess(id: string, allowed: boolean): boolean {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    if (!device) return false;
+    const previous = {
+      desktopAccess: device.desktopAccess,
+      desktopViewAccess: device.desktopViewAccess,
+      desktopControlAccess: device.desktopControlAccess,
+      desktopFileAccess: device.desktopFileAccess,
+    };
+    device.desktopViewAccess = allowed;
+    device.desktopControlAccess = allowed;
+    device.desktopFileAccess = allowed;
+    device.desktopAccess = allowed;
+    try {
+      this.persist();
+    } catch (error) {
+      Object.assign(device, previous);
+      throw error;
+    }
+    return true;
+  }
+
+  private setDesktopGrant(
+    id: string,
+    grant: "desktopViewAccess" | "desktopControlAccess" | "desktopFileAccess",
+    allowed: boolean,
+  ): boolean {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    if (!device) return false;
+    const previous = {
+      desktopAccess: device.desktopAccess,
+      desktopViewAccess: device.desktopViewAccess,
+      desktopControlAccess: device.desktopControlAccess,
+      desktopFileAccess: device.desktopFileAccess,
+    };
+    device[grant] = allowed;
+    device.desktopAccess = device.desktopViewAccess || device.desktopControlAccess || device.desktopFileAccess;
+    try {
+      this.persist();
+    } catch (error) {
+      Object.assign(device, previous);
+      throw error;
+    }
+    return true;
+  }
+
+  /** Host UI only: view the Mac screen; revoking it leaves control/file grants intact. */
+  setDesktopViewAccess(id: string, allowed: boolean): boolean {
+    return this.setDesktopGrant(id, "desktopViewAccess", allowed);
+  }
+
+  /** Host UI only: control Mac input; revoking it keeps picture streams available. */
+  setDesktopControlAccess(id: string, allowed: boolean): boolean {
+    return this.setDesktopGrant(id, "desktopControlAccess", allowed);
+  }
+
+  /** Host UI only: upload files to the Mac. */
+  setDesktopFileAccess(id: string, allowed: boolean): boolean {
+    return this.setDesktopGrant(id, "desktopFileAccess", allowed);
+  }
+
+  /** Host UI only: bidirectional continuation handoff is an independent content grant, off by default. */
+  setContinuationHandoffAccess(id: string, allowed: boolean): boolean {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    if (!device) return false;
+    const previous = device.continuationHandoffAccess;
+    device.continuationHandoffAccess = allowed;
+    try {
+      this.persist();
+    } catch (error) {
+      device.continuationHandoffAccess = previous;
+      throw error;
+    }
+    return true;
+  }
+
+  /** Host UI only: shell execution is an independent grant, off unless explicitly enabled. */
+  setDesktopExecAccess(id: string, allowed: boolean): boolean {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    if (!device) return false;
+    const previous = device.desktopExecAccess;
+    device.desktopExecAccess = allowed;
+    try {
+      this.persist();
+    } catch (error) {
+      device.desktopExecAccess = previous;
+      throw error;
+    }
+    return true;
+  }
+
+  /** Records the fine-grained capability version an authenticated phone advertised.
+   * Never lowers a stored version; a failed save keeps the previous value. */
+  confirmClientCapabilities(id: string, version: unknown): boolean {
+    const device = this.devices.find((candidate) => candidate.id === id);
+    const parsed = parseClientCapabilities(version);
+    if (!device || parsed < CLIENT_CAPABILITIES_VERSION || device.capabilitiesVersion >= parsed) return false;
+    const previous = device.capabilitiesVersion;
+    device.capabilitiesVersion = parsed;
+    try {
+      this.persist();
+    } catch (error) {
+      device.capabilitiesVersion = previous;
       throw error;
     }
     return true;

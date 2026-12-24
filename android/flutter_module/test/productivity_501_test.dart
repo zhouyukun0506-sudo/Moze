@@ -200,7 +200,7 @@ void main() {
         home: SearchPage(
             bots: const [],
             threads: const [],
-            onOpenChat: (_, __) async {
+            onOpenChat: (_, __, {messageId, query}) async {
               fail('phone hit routed locally');
             },
             phoneId: 'phone',

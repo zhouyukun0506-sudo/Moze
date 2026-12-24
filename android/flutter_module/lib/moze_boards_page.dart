@@ -6,6 +6,7 @@ import 'app_icon.dart';
 import 'package:fl_clash/ui/color.dart';
 import 'widgets/workbench_compact_header.dart';
 import 'widgets/moze_primitives.dart';
+import 'widgets/plan_quota_panel.dart';
 import 'dart:async';
 import 'dart:math';
 
@@ -1706,6 +1707,61 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
     return '';
   }
 
+  Future<void> _triggerDirectUsageRefresh(
+      BoardData board, BoardData block, BoardData content) async {
+    final blockId = _id(block);
+    if (blockId.isEmpty || _refreshingBlocks.contains(blockId)) return;
+    setState(() => _refreshingBlocks.add(blockId));
+    try {
+      final report = await PlanQuotaStore.shared.refresh(force: true);
+      if (!mounted) return;
+      final serviceHint = '${content['service'] ?? ''} ${block['title'] ?? ''}'.trim();
+      final provider = matchUsageProvider(report, serviceHint);
+      if (provider == null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(_label(context,
+                'No signed-in subscription account found for this card.',
+                '没有找到该服务已登录的订阅账号，请先在引擎设置中登录。'))));
+        return;
+      }
+      final zh = Localizations.localeOf(context)
+          .languageCode
+          .toLowerCase()
+          .startsWith('zh');
+      final newContent = buildDirectUsageContent(provider, content, zh: zh);
+      final payload = <String, Object?>{
+        ..._copyBlock(block, {'content': newContent}),
+        if (block['version'] != null) 'expectedVersion': block['version'],
+      };
+      final res = _map(await _call('putBlock', {
+        'boardId': _id(board),
+        'blockId': blockId,
+        'payload': payload,
+      }));
+      if (!mounted || _id(_selected ?? {}) != _id(board)) return;
+      final savedBlock = _map(res['block']);
+      final nextBlock = savedBlock.isNotEmpty
+          ? savedBlock
+          : <String, Object?>{...block, 'content': newContent};
+      final currentBlocks = _rows(_selected?['blocks']);
+      final nextBlocks = [
+        for (final b in currentBlocks)
+          if (_id(b) == blockId) nextBlock else b,
+      ];
+      setState(() {
+        _selected = <String, Object?>{
+          ..._selected!,
+          if (res['revision'] is num) 'revision': res['revision'],
+          'blocks': nextBlocks,
+        };
+      });
+    } catch (error) {
+      if (mounted) _notice(error);
+    } finally {
+      if (mounted) setState(() => _refreshingBlocks.remove(blockId));
+    }
+  }
+
   Future<void> _triggerBlockRefresh(
       BoardData board, BoardData block, String prompt) async {
     final id = _id(block);
@@ -1750,28 +1806,39 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
   }
 
   Widget _footerRow(
-      BoardData board, BoardData block, BoardData content, String refreshPrompt) {
+      BoardData board, BoardData block, BoardData content, String refreshPrompt,
+      {bool usageCard = false}) {
     final tsText = _blockTimestampText(
         context, content['updatedAt'] ?? block['updatedAt']);
     final refreshing = _refreshingBlocks.contains(_id(block));
-    if (tsText.isEmpty && refreshPrompt.isEmpty) return const SizedBox.shrink();
+    if (tsText.isEmpty && refreshPrompt.isEmpty && !usageCard) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: Row(children: [
         Expanded(
-          child: tsText.isEmpty
-              ? const SizedBox.shrink()
-              : Text(
+          child: tsText.isNotEmpty
+              ? Text(
                   '${_label(context, 'Updated', '更新于')} · $tsText',
                   style: Theme.of(context).textTheme.bodySmall,
-                ),
+                )
+              : (usageCard
+                  ? Text(_label(context, 'Direct API refresh', '接口直接刷新'),
+                      style: Theme.of(context).textTheme.bodySmall)
+                  : const SizedBox.shrink()),
         ),
-        if (refreshPrompt.isNotEmpty)
+        if (refreshPrompt.isNotEmpty || usageCard)
           IconButton(
-            tooltip: _label(context, 'Refresh card', '刷新卡片'),
+            key: ValueKey('board-usage-refresh-${_id(block)}'),
+            tooltip: usageCard
+                ? _label(context, 'Refresh quota from API', '直接从接口刷新额度')
+                : _label(context, 'Refresh card', '刷新卡片'),
             onPressed: refreshing
                 ? null
-                : () => _triggerBlockRefresh(board, block, refreshPrompt),
+                : (usageCard
+                    ? () => _triggerDirectUsageRefresh(board, block, content)
+                    : () => _triggerBlockRefresh(board, block, refreshPrompt)),
             icon: refreshing
                 ? const Icon(Icons.hourglass_top)
                 : const Icon(Icons.refresh),
@@ -1877,7 +1944,7 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
           padding: const EdgeInsets.only(bottom: 4),
           child: Text(note, style: Theme.of(context).textTheme.bodySmall),
         ),
-      _footerRow(board, block, content, refreshPrompt),
+      _footerRow(board, block, content, '', usageCard: true),
     ]);
   }
 
@@ -2457,7 +2524,7 @@ class _MozeGoUsageCardState extends State<MozeGoUsageCard> {
 
   void _showDetails() {
     showModalBottomSheet<void>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       showDragHandle: true,
       isScrollControlled: true,

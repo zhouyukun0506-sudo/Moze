@@ -11,6 +11,7 @@ import { reportableServerVersion } from "../environment.ts";
 import { fleetAvailable, fleetRequest, fleetSocketPath } from "../fleet-client.ts";
 import { noteKeyAccepted, noteKeyRejected } from "../key-rejections.ts";
 import { loadPlanUsage, planAccountsFromInstances } from "../plan-usage.ts";
+import { appendLocalKimiAccount } from "../plan-usage-kimi.ts";
 import { tregProviderApi } from "../included-services.ts";
 import { checkProviderKey, PROVIDER_KEY_KINDS, providerBaseUrl, type ProviderKeyKind } from "../provider-key-check.ts";
 import { checkTregKey } from "../research.ts";
@@ -19,7 +20,7 @@ import { readThreadEvents } from "../thread-events.ts";
 import { parseUsageRange } from "../usage-ledger.ts";
 import type { ConfigStatus } from "./config.ts";
 import type { PrivateRecords } from "../host/private-records.ts";
-import { fromPairedDevice, type RequestAuth } from "../request-auth.ts";
+import { fromPairedDevice, ownerOrAdmin, type RequestAuth } from "../request-auth.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 
 export interface StatusRouteDeps {
@@ -133,11 +134,21 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
       return json(res, 200, readThreadEvents({ eventsDir: EVENTS_DIR, nativeDir: NATIVE_DIR, threadId, limit }));
     }
 
+    if (method === "GET" && path === "/api/moze/plan-usage") {
+      if (!ownerOrAdmin(auth)) return json(res, 403, { error: "Subscription usage belongs to the workspace owner." });
+      res.setHeader("cache-control", "no-store");
+      const report = await loadPlanUsage({
+        accounts: appendLocalKimiAccount(planAccountsFromInstances(instanceConfigs(cfg))),
+        refresh: url.searchParams.get("refresh") === "1",
+      });
+      return json(res, 200, report);
+    }
+
     // Subscription windows (5-hour and weekly). Unlisted, so it stays admin.
     if (method === "GET" && path === "/api/plan-usage") {
       res.setHeader("cache-control", "no-store");
       const report = await loadPlanUsage({
-        accounts: planAccountsFromInstances(instanceConfigs(cfg)),
+        accounts: appendLocalKimiAccount(planAccountsFromInstances(instanceConfigs(cfg))),
         refresh: url.searchParams.get("refresh") === "1",
       });
       return json(res, 200, report);

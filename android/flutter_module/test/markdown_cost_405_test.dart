@@ -25,8 +25,10 @@ void main() {
       (t) async {
     final prefix = '${'**上海** 到小樽。' * 16}\n\n';
     await render(t, '${prefix}下一段');
+    // Frozen groups render directly under one shared SelectionArea (no nested
+    // ChatMarkdown wrapper), and their widget instances are cached and reused.
     final first = find.byWidgetPredicate(
-        (w) => w is ChatMarkdown && w.data == prefix.trimRight());
+        (w) => w is MarkdownBody && w.data == prefix.trimRight());
     expect(first, findsOneWidget);
     final group = t.widget(first);
     await render(t, '${prefix}下一段继续');

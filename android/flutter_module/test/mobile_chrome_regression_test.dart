@@ -146,7 +146,8 @@ void main() {
       await _mount(t, width, scale, glass: glass, floating: floating);
       final search = find.byTooltip('搜索');
       final add = find.byTooltip('新建助手');
-      final header = [_workspace, search, _settings, add];
+      final quota = find.byKey(const ValueKey('home-plan-quota-button'));
+      final header = [_workspace, search, quota, _settings, add];
       final bounds = header.map(t.getRect).toList();
       final searchField = find.byKey(const ValueKey('mobile-chats-search'));
       final top = t.getRect(searchField).top;
@@ -179,8 +180,8 @@ void main() {
               before));
       await t.pump(const Duration(milliseconds: 250));
       expect(state.position.pixels - before, greaterThan(30));
-      expect(t.getRect(searchField).top, lessThan(bounds[2].bottom));
-      expect(t.getRect(_settings), bounds[2]);
+      expect(t.getRect(searchField).top, lessThan(bounds[3].bottom));
+      expect(t.getRect(_settings), bounds[3]);
       await _shotIfRequested(t, 'behind-$id');
       await gesture.up();
       await t.pumpAndSettle();

@@ -38,6 +38,8 @@ const manageToolBody = z.object({
 export function mozeVpsSitesRoutes(deps: {
   sites: MozeVpsSites;
   on: () => boolean;
+  /** Explicit workspace scope for source_dir publishing; absent means source_dir is refused. */
+  allowedRoots?: () => Promise<{ roots: string[]; cwd: string | null }> | { roots: string[]; cwd: string | null };
 }): RouteHandler {
   return async ({ req, res, url, path, method, auth, json, readBody }) => {
     if (!deps.on() || (path !== basePath && !path.startsWith(`${basePath}/`))) return PASS;
@@ -55,16 +57,27 @@ export function mozeVpsSitesRoutes(deps: {
       if (path === `${basePath}/overview` && method === "GET") {
         return json(res, 200, await sites.overview());
       }
+      const resolvePublishFiles = async (parsed: { files?: unknown; source_dir?: string; sourceDir?: string }) => {
+        const sourceDir = parsed.source_dir ?? parsed.sourceDir;
+        if (parsed.files !== undefined || sourceDir === undefined) {
+          return resolveSiteFiles({ files: parsed.files });
+        }
+        if (!deps.allowedRoots) {
+          throw new VpsSitesError(403, "source_dir publishing requires an explicitly authorized workspace folder.");
+        }
+        const scope = await deps.allowedRoots();
+        return resolveSiteFiles({ sourceDir, allowedRoots: scope.roots, cwd: scope.cwd });
+      };
       if (path === `${basePath}/publish-static` && method === "POST") {
         const parsed = publishStaticBody.safeParse(await readBody(req, 32 * 1024 * 1024));
         if (!parsed.success) throw new VpsSitesError(400, parsed.error.issues[0]?.message ?? "Invalid static publish payload.");
-        const files = resolveSiteFiles({ files: parsed.data.files, sourceDir: parsed.data.source_dir ?? parsed.data.sourceDir });
+        const files = await resolvePublishFiles(parsed.data);
         return json(res, 200, await sites.publishStatic({ slug: parsed.data.slug, title: parsed.data.title, files }));
       }
       if (path === `${basePath}/publish-dynamic` && method === "POST") {
         const parsed = publishDynamicBody.safeParse(await readBody(req, 32 * 1024 * 1024));
         if (!parsed.success) throw new VpsSitesError(400, parsed.error.issues[0]?.message ?? "Invalid dynamic publish payload.");
-        const files = resolveSiteFiles({ files: parsed.data.files, sourceDir: parsed.data.source_dir ?? parsed.data.sourceDir });
+        const files = await resolvePublishFiles(parsed.data);
         return json(res, 200, await sites.publishDynamic({
           slug: parsed.data.slug,
           title: parsed.data.title,

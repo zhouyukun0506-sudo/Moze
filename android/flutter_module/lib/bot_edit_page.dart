@@ -12,6 +12,7 @@ import 'app_icon.dart';
 import 'bot_avatar_paint.dart';
 import 'design_system/moze_style.dart';
 import 'moze_assets.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _native = MethodChannel('com.openmausbot.android/frontend');
 
@@ -26,6 +27,80 @@ String _t(BuildContext context, String english, String chinese) =>
         : english;
 
 String _textOf(Object? value) => value?.toString() ?? '';
+
+/// 统一解析宿主模型目录中的 `models`（支持 List 或按模型 ID 索引的 Map）。
+/// 每项保证非空 `id` 与 `label`，绝不因类型强转抛异常。
+List<Map<String, Object?>> parseBotModels(Object? raw) {
+  final out = <Map<String, Object?>>[];
+  void addItem(Object? entry, String keyId) {
+    if (entry is Map) {
+      final map = Map<String, Object?>.from(entry);
+      final id = _textOf(map['id'] ??
+              map['modelId'] ??
+              (keyId.trim().isNotEmpty ? keyId : ''))
+          .trim();
+      if (id.isEmpty) return;
+      final label = _textOf(map['label'] ?? map['displayName']).trim();
+      out.add({...map, 'id': id, 'label': label.isEmpty ? id : label});
+      return;
+    }
+    if (entry is String || entry is num) {
+      final s = _textOf(entry).trim();
+      final id = (keyId.trim().isNotEmpty ? keyId.trim() : s);
+      if (id.isEmpty) return;
+      final label = entry is String && keyId.trim().isNotEmpty && s.isNotEmpty ? s : id;
+      out.add({'id': id, 'label': label});
+    }
+  }
+
+  if (raw is List) {
+    for (final entry in raw) {
+      addItem(entry, '');
+    }
+  } else if (raw is Map) {
+    for (final entry in raw.entries) {
+      addItem(entry.value, '${entry.key}');
+    }
+  }
+  return List.unmodifiable(out);
+}
+
+/// 原始 `models` 非空但结构既非 List/Map，或解析不出任何有效模型时视为异常。
+bool isBotModelsMalformed(Object? raw) {
+  if (raw == null) return false;
+  if (raw is List) return raw.isNotEmpty && parseBotModels(raw).isEmpty;
+  if (raw is Map) return raw.isNotEmpty && parseBotModels(raw).isEmpty;
+  // 非空标量（int/String/Bool 等未知类型）也属于异常目录结构。
+  return true;
+}
+
+/// 把实例目录中的 `models` 规范化为 List，并附带 `_modelsMalformed` 标记供 UI 展示恢复入口。
+List<Map<String, Object?>> normalizeBotModelInstances(Object? raw, {void Function()? onRootMalformed}) {
+  if (raw == null) return const [];
+  if (raw is! List && raw is! Map) {
+    onRootMalformed?.call();
+    return const [];
+  }
+  final entries = <MapEntry<String, Object?>>[
+    if (raw is List)
+      for (final e in raw) MapEntry('', e)
+    else
+      for (final e in (raw as Map).entries) MapEntry('${e.key}', e.value),
+  ];
+  final out = <Map<String, Object?>>[];
+  for (final entry in entries) {
+    if (entry.value is! Map) continue;
+    final inst = Map<String, Object?>.from(entry.value as Map);
+    final id = _textOf(inst['instanceId'] ?? inst['id'] ?? entry.key).trim();
+    if (id.isEmpty) continue;
+    inst['instanceId'] = id;
+    final malformed = isBotModelsMalformed(inst['models']);
+    inst['models'] = parseBotModels(inst['models']);
+    inst['_modelsMalformed'] = malformed;
+    out.add(inst);
+  }
+  return out;
+}
 
 Map<String, Object?>? _normalizeModelSelection(Object? raw) {
   if (raw is! Map) return null;
@@ -105,6 +180,7 @@ class _BotEditPageState extends State<BotEditPage> {
   List<Map<String, Object?>> _instances = const [];
   bool _catalogLoading = false;
   String? _catalogError;
+  String? _catalogStructureNotice;
 
   bool _loading = true;
   bool _loaded = false;
@@ -224,12 +300,25 @@ class _BotEditPageState extends State<BotEditPage> {
       final map = raw is Map
           ? Map<String, Object?>.from(raw)
           : <String, Object?>{};
-      final instances = (map['instances'] as List? ?? const [])
-          .whereType<Map>()
-          .map((row) => Map<String, Object?>.from(row))
-          .toList(growable: false);
+      var rootMalformed = false;
+      final instances = normalizeBotModelInstances(map['instances'], onRootMalformed: () {
+        rootMalformed = true;
+      });
+      final malformedIds = {
+        for (final inst in instances)
+          if (inst['_modelsMalformed'] == true) _textOf(inst['instanceId']),
+      }..remove('');
       setState(() {
         _instances = instances;
+        _catalogStructureNotice = malformedIds.isNotEmpty
+            ? _t(context,
+                'Some model lists came back in an unexpected format. Your current model is kept; retry loading or pick from a working provider.',
+                '部分实例的模型目录格式异常，已保留你当前的模型选择，可重试加载或改用其它实例。')
+            : (rootMalformed
+                ? _t(context,
+                    'Model catalog format was not recognized. Your current model was kept.',
+                    '模型目录格式无法识别，已保留你当前的模型配置。')
+                : null);
         _catalogLoading = false;
       });
     } on PlatformException catch (error) {
@@ -502,19 +591,23 @@ class _BotEditPageState extends State<BotEditPage> {
     }
   }
 
+  Future<Map<String, Object?>> _reloadCatalogForSheet() async {
+    await _loadCatalog();
+    return {
+      'instances': _instances,
+      'error': _catalogError,
+      'notice': _catalogStructureNotice,
+    };
+  }
+
   Future<void> _openModelPicker() async {
     if (!_loaded) return;
-    if (_instances.isEmpty) {
+    if (_instances.isEmpty && !_catalogLoading) {
       await _loadCatalog();
       if (!mounted) return;
-      if (_instances.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(_catalogError ??
-              _t(context, 'No models are available.', '暂无可用模型。')),
-        ));
-        return;
-      }
     }
+    // 即使目录为空或部分格式异常也打开可恢复的选择页（支持重试/退出），
+    // 已选 _selection 与未保存输入保持不动。
     final result = await showModalBottomSheet<_ModelSelectionResult>(
       context: context,
       showDragHandle: true,
@@ -526,6 +619,9 @@ class _BotEditPageState extends State<BotEditPage> {
         child: _ModelPickerSheet(
           instances: _instances,
           selection: _selection,
+          catalogError: _catalogError,
+          catalogNotice: _catalogStructureNotice,
+          onRetryCatalog: _reloadCatalogForSheet,
           canUseWorkspaceDefault:
               _normalizeModelSelection(_original['modelSelection']) == null,
         ),
@@ -572,9 +668,10 @@ class _BotEditPageState extends State<BotEditPage> {
         _bot = bot;
         _original = original;
       });
-    } catch (_) {
-      // The appearance editor itself reported its own failure.
-    }
+    } catch (e, st) {
+          // The appearance editor itself reported its own failure.
+          mozeLog.warn('bot_edit_page', 'caught exception in bot_edit_page.containsKey', e, st);
+        }
   }
 
   Map<String, Object?>? _instanceById(String id) {
@@ -587,10 +684,8 @@ class _BotEditPageState extends State<BotEditPage> {
   Map<String, Object?>? _modelById(
       Map<String, Object?>? instance, String id) {
     if (instance == null) return null;
-    for (final model in (instance['models'] as List? ?? const [])
-        .whereType<Map>()) {
-      final map = Map<String, Object?>.from(model);
-      if (_textOf(map['id']) == id) return map;
+    for (final model in parseBotModels(instance['models'])) {
+      if (_textOf(model['id']) == id) return model;
     }
     return null;
   }
@@ -1222,11 +1317,17 @@ class _ModelPickerSheet extends StatefulWidget {
     required this.instances,
     required this.selection,
     required this.canUseWorkspaceDefault,
+    this.catalogError,
+    this.catalogNotice,
+    this.onRetryCatalog,
   });
 
   final List<Map<String, Object?>> instances;
   final Map<String, Object?>? selection;
   final bool canUseWorkspaceDefault;
+  final String? catalogError;
+  final String? catalogNotice;
+  final Future<Map<String, Object?>> Function()? onRetryCatalog;
 
   @override
   State<_ModelPickerSheet> createState() => _ModelPickerSheetState();
@@ -1236,6 +1337,54 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
   Map<String, Object?>? _pendingInstance;
   Map<String, Object?>? _pendingModel;
   List<_EffortChoice> _pendingEfforts = const [];
+  late List<Map<String, Object?>> _sheetInstances = widget.instances;
+  String? _sheetCatalogError;
+  String? _sheetCatalogNotice;
+  bool _retryingCatalog = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sheetCatalogError = widget.catalogError;
+    _sheetCatalogNotice = widget.catalogNotice;
+  }
+
+  Future<void> _retryCatalog() async {
+    final callback = widget.onRetryCatalog;
+    if (callback == null || _retryingCatalog) return;
+    setState(() => _retryingCatalog = true);
+    try {
+      final res = await callback();
+      if (!mounted) return;
+      final next = (res['instances'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, Object?>.from(e))
+          .toList(growable: false);
+      setState(() {
+        _sheetInstances = next;
+        _sheetCatalogError = res['error'] as String?;
+        _sheetCatalogNotice = res['notice'] as String?;
+        if (_pendingInstance != null) {
+          final pid = _textOf(_pendingInstance!['instanceId']);
+          final matches = next.where((e) => _textOf(e['instanceId']) == pid).toList();
+          if (matches.isEmpty) {
+            _pendingInstance = null;
+            _pendingModel = null;
+            _pendingEfforts = const [];
+          } else {
+            _pendingInstance = matches.first;
+          }
+        }
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _sheetCatalogError = _t(context,
+            'Retry failed. Your current selection was not changed.', '重试加载失败，你当前的模型选择未被改动。'));
+      }
+    } finally {
+      if (mounted) setState(() => _retryingCatalog = false);
+    }
+  }
 
   void _chooseModel(
       Map<String, Object?> instance, Map<String, Object?> model) {
@@ -1310,6 +1459,47 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
               style: theme.textTheme.titleLarge,
             ),
           ),
+          if (_sheetCatalogError != null || _sheetCatalogNotice != null || _sheetInstances.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Container(
+                key: const ValueKey('model-catalog-recovery'),
+                padding: const EdgeInsets.all(12),
+                decoration: ShapeDecoration(
+                  color: SurfaceLevel.block.colorOf(scheme),
+                  shape: AppShape.md,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _sheetCatalogError ?? _sheetCatalogNotice ??
+                          _t(context, 'No models are available yet. Your current model was kept.',
+                              '暂无可用模型列表，你当前的模型未被改动。'),
+                      key: const ValueKey('model-catalog-recovery-text'),
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        TextButton.icon(
+                          key: const ValueKey('model-catalog-retry-btn'),
+                          onPressed: _retryingCatalog ? null : _retryCatalog,
+                          icon: AppIcon(_retryingCatalog ? Icons.hourglass_top : Icons.refresh, size: 16),
+                          label: Text(_retryingCatalog ? _t(context, 'Loading…', '加载中…') : _t(context, 'Retry', '重试加载')),
+                        ),
+                        TextButton(
+                          key: const ValueKey('model-catalog-close-btn'),
+                          onPressed: () => Navigator.pop(context),
+                          child: Text(_t(context, 'Close', '关闭')),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
           Flexible(
             child: ListView(
               shrinkWrap: true,
@@ -1338,8 +1528,8 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
                 if (_pendingInstance != null && _pendingModel != null)
                   _effortPanel(context, scheme),
                 for (final instance in [
-                  ...widget.instances.where((i) => i['available'] != false),
-                  ...widget.instances.where((i) => i['available'] == false),
+                  ..._sheetInstances.where((i) => i['available'] != false),
+                  ..._sheetInstances.where((i) => i['available'] == false),
                 ])
                   ..._instanceRows(context, scheme, instance),
               ],
@@ -1406,10 +1596,8 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
         ? instanceId
         : _textOf(instance['displayName']).trim();
     final available = instance['available'] != false;
-    final models = (instance['models'] as List? ?? const [])
-        .whereType<Map>()
-        .map((row) => Map<String, Object?>.from(row))
-        .toList(growable: false);
+    final models = parseBotModels(instance['models']);
+    final modelsMalformed = instance['_modelsMalformed'] == true;
     return [
       Padding(
         padding: const EdgeInsets.fromLTRB(8, 14, 8, 2),
@@ -1432,11 +1620,30 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
       if (models.isEmpty)
         Padding(
           padding: const EdgeInsets.fromLTRB(56, 2, 16, 6),
-          child: Text(
-            _t(context, 'No models', '暂无模型'),
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: scheme.onSurfaceVariant),
-          ),
+          child: modelsMalformed
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _t(context,
+                          'Model list format is not recognized. Nothing was written to this instance.',
+                          '该实例模型列表格式异常，未向该实例写入任何配置。'),
+                      key: ValueKey('model-malformed-$instanceId'),
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                    ),
+                    TextButton.icon(
+                      key: ValueKey('model-retry-$instanceId'),
+                      onPressed: _retryingCatalog ? null : _retryCatalog,
+                      icon: const AppIcon(Icons.refresh, size: 14),
+                      label: Text(_t(context, 'Retry loading', '重试加载')),
+                    ),
+                  ],
+                )
+              : Text(
+                  _t(context, 'No models', '暂无模型'),
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
+                ),
         ),
       for (final model in models)
         ListTile(

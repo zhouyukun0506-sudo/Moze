@@ -1573,7 +1573,7 @@ class _InlineChatState extends State<_InlineChat> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (_showHeld && text != null)
-            SelectableText(text, style: AppTextStyle.footnote.of(context)),
+            MozeSelectableText(text, style: AppTextStyle.footnote.of(context)),
           _bar(
               t('Delivery paused. Check the phone before discarding.',
                   '队列已暂停，丢弃前请核对手机上的结果。'),

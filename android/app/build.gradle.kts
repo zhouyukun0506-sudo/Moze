@@ -20,12 +20,23 @@ android {
         buildConfigField("int", "LOOPBACK_PORT", "8801")
         buildConfigField("boolean", "BYO_LOCAL_LLM_ONLY", mozeByoOnly.toString())
         buildConfigField("boolean", "TERMINAL_ONLY_OPTIONAL_CLI", mozeByoOnly.toString())
+        val mozeCommitFromGit = runCatching {
+            val proc = ProcessBuilder("git", "-C", rootDir.parentFile.absolutePath, "rev-parse", "HEAD")
+                .redirectErrorStream(true)
+                .start()
+            val text = proc.inputStream.bufferedReader().readText().trim()
+            if (proc.waitFor() == 0 && text.matches(Regex("[0-9a-fA-F]{40}"))) text.lowercase() else ""
+        }.getOrDefault("")
+        val mozeCommit = System.getenv("MOZE_SOURCE_COMMIT")
+            ?.takeIf { it.matches(Regex("[0-9a-fA-F]{7,40}")) }
+            ?: mozeCommitFromGit
+        buildConfigField("String", "MOZE_GIT_COMMIT", "\"$mozeCommit\"")
         resValue("string", "moze_application_id", applicationId!!)
         minSdk = 26
         targetSdk = 36
         // The local server uses this version to invalidate cached model catalogs across APK upgrades.
-        versionCode = 504
-        versionName = "0.5.4"
+        versionCode = 805
+        versionName = "0.8.5"
 
         // One ABI: every native artifact staged under jniLibs is aarch64.
         ndk {
@@ -118,6 +129,8 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.5.3")
     implementation("androidx.camera:camera-view:1.5.3")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    // Moze 0.7.0: bundled on-device Chinese OCR (no network/paid OCR). Falls back to manual entry when unavailable.
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     // Native Material 3 components for the View based shell and chat surfaces.
     implementation("com.google.android.material:material:1.12.0")
     // Flutter module provides the production Material 3 app shell and screens.

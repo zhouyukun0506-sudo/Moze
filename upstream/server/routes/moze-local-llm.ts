@@ -46,7 +46,7 @@ export function mozeLocalLlmRoutes(deps: {
         const health = await localLlm.health();
         if (health.reachable) await deps.syncInstance(config);
         const workerInfo = deps.workerSummary?.(config);
-        return json(res, 200, { config, health, ...(workerInfo ?? {}) });
+        return json(res, 200, { config, health, ...localLlm.externalStatus(), ...(workerInfo ?? {}) });
       }
       if (path === `${basePath}/config` && method === "PUT") {
         const body = await readBody(req, 32_768);
@@ -72,7 +72,7 @@ export function mozeLocalLlmRoutes(deps: {
         }
         const health = await localLlm.health();
         const workerInfo = deps.workerSummary?.(config);
-        return json(res, 200, { config, health, ...(workerInfo ?? {}) });
+        return json(res, 200, { config, health, ...localLlm.externalStatus(), ...(workerInfo ?? {}) });
       }
       if (path === `${basePath}/humanize` && method === "POST") {
         const parsed = humanizeBodySchema.safeParse(await readBody(req, 65_536));

@@ -1,10 +1,136 @@
 part of 'main.dart';
 
+/// 发送被服务端/本机队列接收后，返回应从输入岛清理的附件 intake id：
+/// 只清理由当前输入框挂载、且文件全部属于本次已发附件集合的 intake，
+/// 不影响其它独立分享、剪贴板或另一批尚未发送的附件草稿。
+List<String> mozeChatIntakeIdsToDismissAfterSend({
+  required Iterable<MozeV070Intake> workspaceIntakes,
+  required Set<String> trackedIds,
+  required List<Map<String, Object?>> sentAttachments,
+  required List<Map<String, Object?>> remainingAttachments,
+}) {
+  if (sentAttachments.isEmpty) return const <String>[];
+  bool matchesList(MozeV070FileContent file, List<Map<String, Object?>> list) {
+    return list.any((row) {
+      return MozeV070DisplayedAttachment(
+        path: '${row['localPath'] ?? row['local_path'] ?? row['path'] ?? ''}',
+        sha256: row['sha256'] is String ? row['sha256'] as String : '',
+        sourceUri: row['sourceUri'] is String
+            ? row['sourceUri'] as String
+            : (row['uri'] is String ? row['uri'] as String : ''),
+      ).matchesFile(file);
+    });
+  }
+
+  final out = <String>[];
+  for (final intake in workspaceIntakes) {
+    if (!trackedIds.contains(intake.eventId)) continue;
+    if (!const {'attachment', 'camera', 'drop'}.contains(intake.source)) {
+      continue;
+    }
+    if (intake.files.isEmpty) continue;
+    final allSent = intake.files.every((f) => matchesList(f, sentAttachments));
+    final anyRemaining =
+        intake.files.any((f) => matchesList(f, remainingAttachments));
+    if (allSent && !anyRemaining) out.add(intake.eventId);
+  }
+  return out;
+}
+
 /// The chat page owns all controller, thread and draft state. This extension
 /// renders the controls and delegates persisted changes to that same owner.
 extension _ComposerActions on _FlutterChatPageState {
   bool get _androidComposer => defaultTargetPlatform == TargetPlatform.android;
-  bool get _canDictate => _androidComposer && _chatLayoutVisible('voice');
+  bool get _macComposer => defaultTargetPlatform == TargetPlatform.macOS;
+  bool get _canDictate =>
+      (_androidComposer || _macComposer) && _chatLayoutVisible('voice');
+
+  void _openV070VoicePanel({bool startListening = false}) {
+    if (!mounted) return;
+    if (mozeIsComposing(_composer.value)) {
+      _notice(_text(context, 'Finish composing first.', '请先完成当前输入。'));
+      return;
+    }
+    MozeV070IslandCoordinator.shared.request('voice-panel');
+    _setComposer(() => _v070VoiceOpen = true);
+    if (startListening) {
+      unawaited(MozeV070VoiceService.shared.start(
+        resumeDraft: MozeV070VoiceService.shared.snapshot.draft,
+      ));
+    }
+  }
+
+  Future<void> _pickV070Intake(String source) async {
+    final controller = MozeV070IntakeController.shared;
+    final intake = await controller.pickIntoIntake(source: source);
+    if (!mounted) return;
+    if (intake == null && controller.lastError != null) {
+      _notice(controller.lastError!);
+    }
+  }
+
+  void _insertV070VoiceText(String text) {
+    if (!mounted || text.trim().isEmpty) return;
+    if (mozeIsComposing(_composer.value)) {
+      _notice(_text(
+        context,
+        'Finish the current IME composition before inserting voice text.',
+        '请先完成当前中文组合输入，再填入语音文字。',
+      ));
+      return;
+    }
+    final previous = _composer.value;
+    final cursor = previous.selection.isValid
+        ? previous.selection.end
+        : previous.text.length;
+    final insert = cursor == 0 ? text : ' $text';
+    _composer.value = TextEditingValue(
+      text: previous.text.replaceRange(cursor, cursor, insert),
+      selection: TextSelection.collapsed(offset: cursor + insert.length),
+    );
+    _composerFocus.requestFocus();
+  }
+
+  void _openV070ScheduleFromChat() {
+    if (!mounted) return;
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
+      builder: (_) => MozeV070SchedulePage(
+        workspaceScope: _activeWorkspaceScope,
+      ),
+    )));
+  }
+
+  void _openV070DelegationFromChat() {
+    if (!mounted) return;
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
+      builder: (_) => MozeV070DelegationPage(
+        workspaceScope: _activeWorkspaceScope,
+      ),
+    )));
+  }
+
+  void _openV070FollowUpsFromChat() {
+    if (!mounted) return;
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
+      builder: (_) => MozeV070FollowUpsPage(
+        workspaceScope: _activeWorkspaceScope,
+        onOpenSource: (item) async {
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+        },
+      ),
+    )));
+  }
+
+  void _openV070PreferencesFromChat() {
+    if (!mounted) return;
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
+      builder: (_) => MozeV070PreferenceRoutePage(
+        workspaceScope: _activeWorkspaceScope,
+      ),
+    )));
+  }
 
   // A long draft can put the add button several lines below the top of
   // the editor. Keep the popup on the button's side, clear of those lines.
@@ -43,6 +169,8 @@ extension _ComposerActions on _FlutterChatPageState {
     }) =>
         PopupMenuItem<String>(
           value: value,
+          height: 44,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
           child: Row(children: [
             AppIcon(icon,
                 size: MozeStyle.iconSize,
@@ -73,33 +201,54 @@ extension _ComposerActions on _FlutterChatPageState {
         option('photos', Icons.photo_library_outlined,
             _text(context, 'Photos', '照片')),
         option('files', Icons.attach_file, _text(context, 'Files', '文件')),
+        option('paste', Icons.content_paste_outlined,
+            _text(context, 'Paste text, image or file', '粘贴文字、图片或文件')),
         if (_androidComposer) ...[
           option('camera', Icons.camera_alt_outlined,
               _text(context, 'Take photo', '拍照')),
           option('system-camera', Icons.open_in_new,
               _text(context, 'System camera', '系统相机')),
         ],
-        const PopupMenuDivider(),
+        const PopupMenuDivider(height: 8),
         if (widget.botId.isNotEmpty)
           option('model', Icons.smart_toy_outlined,
               _text(context, 'Model & thinking', '模型与思考深度')),
-        if (_canDictate &&
+        if (_androidComposer &&
+            _canDictate &&
             (_composer.text.trim().isNotEmpty ||
                 _pendingAttachments.isNotEmpty ||
                 run))
           option(
               'voice', Icons.mic_none, _text(context, 'Voice input', '语音输入')),
+        option(
+          'continuousVoice',
+          Icons.graphic_eq_rounded,
+          _text(context, 'Continuous voice · keep editing', '连续语音 · 可打断和改口'),
+        ),
+        option('followUps', Icons.fact_check_outlined,
+            _text(context, 'Follow-ups & evidence', '跟进与证据')),
+        option('delegate', Icons.devices_other_outlined,
+            _text(context, 'Delegate to Mac', '跨设备委托')),
+        option('preferences', Icons.tune_rounded,
+            _text(context, 'Personal preferences', '个人偏好')),
         option('goal', Icons.flag, _text(context, 'Goal mode', '目标模式'),
             selected: _goalMode),
+        option('contextFolder', Icons.folder_open_rounded,
+            _text(context, 'Context folder', '资料夹与参考材料')),
+        option('handoff', Icons.devices_rounded,
+            _text(context, 'Continue on another device', '在另一台设备继续')),
         if (run) ...[
-          const PopupMenuDivider(),
+          const PopupMenuDivider(height: 8),
           option('queue', Icons.schedule_outlined,
               _text(context, 'Queue after this run', '本轮后排队'),
               selected: _followUpMode == 'queue'),
-          option('steer', Icons.tune,
+          option(
+              'steer',
+              Icons.tune,
               widget.groupId.isEmpty
                   ? _text(context, 'Steer current run', '引导当前运行')
-                  : _text(context, 'Try to steer the queue head', '尝试引导本轮（仅限队首）'),
+                  : _text(
+                      context, 'Try to steer the queue head', '尝试引导本轮（仅限队首）'),
               selected: _followUpMode == 'steer'),
         ],
       ],
@@ -119,19 +268,34 @@ extension _ComposerActions on _FlutterChatPageState {
         }
       case 'photos':
         await _addChatAttachments('photos');
+      case 'paste':
+        unawaited(_pickV070Intake('clipboard'));
       case 'model':
         await _chooseModel();
       case 'voice':
         await _sendVoiceInput();
+      case 'continuousVoice':
+        _openV070VoicePanel();
+      case 'followUps':
+        _openV070FollowUpsFromChat();
+      case 'delegate':
+        _openV070DelegationFromChat();
+      case 'preferences':
+        _openV070PreferencesFromChat();
       case 'goal':
         _setComposer(() {
           _goalMode = !_goalMode;
           if (_goalMode) _followUpMode = null;
         });
+      case 'contextFolder':
+        await _openContextFolderSheet();
+      case 'handoff':
+        await _openContinuationHandoffSheet();
       case 'queue':
       case 'steer':
         if (_busy) {
           if (_goalMode) {
+            if (!mounted) return;
             _notice(_text(context, _SendIssue.goal.en, _SendIssue.goal.zh));
             return;
           }
@@ -173,7 +337,7 @@ extension _ComposerActions on _FlutterChatPageState {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       backgroundColor: Colors.transparent,
       builder: (context) {
         sheet = ModalRoute.of<Object>(context);
@@ -244,6 +408,8 @@ extension _ComposerActions on _FlutterChatPageState {
     } else if (action is CameraDraftResult || action is Map<String, Object?>) {
       final camera = action is CameraDraftResult ? action : null;
       final attachment = camera?.attachment ?? action as Map<String, Object?>;
+      final workspace = await _verifiedIntakeWorkspace(epoch);
+      if (workspace == null || !_currentDraft(epoch)) return;
       _setComposer(() {
         _pendingAttachments.add(attachment);
         _cameraAttachmentId = camera == null ? null : attachment['id'];
@@ -252,6 +418,14 @@ extension _ComposerActions on _FlutterChatPageState {
       final saved = _saveAttachmentsDraft();
       if (camera != null) await _settleCameraPhoto(camera);
       await saved;
+      if (_currentDraft(epoch)) {
+        unawaited(MozeV070IntakeController.shared.ingestAttachmentRows(
+          workspace,
+          [attachment],
+          source: 'camera',
+          onCreated: (id) => _trackChatIntake(epoch, id),
+        ));
+      }
       await sheet?.completed;
       if (_currentDraft(epoch)) _composerFocus.requestFocus();
     }
@@ -348,11 +522,23 @@ extension _ComposerActions on _FlutterChatPageState {
   }
 
   Widget _draftAttachment(Map<String, Object?> attachment,
-      {required bool compact}) {
+      {required bool compact, required int index}) {
     final name = attachment['name'] as String? ?? _text(context, 'File', '文件');
     final epoch = _draftEpoch;
+    final status = _attachmentStatusFor(attachment, index);
+    final chinese = Localizations.localeOf(context)
+        .languageCode
+        .toLowerCase()
+        .startsWith('zh');
     void preview() {
       if (_currentDraft(epoch) && _pendingAttachments.contains(attachment)) {
+        if (!status.ok) {
+          _notice(_text(
+              context,
+              'Attachment unavailable. Re-select or remove it.',
+              '附件已失效，请重新选择或移除。'));
+          return;
+        }
         unawaited(_showTranscriptPreview(attachment));
       }
     }
@@ -361,8 +547,83 @@ extension _ComposerActions on _FlutterChatPageState {
       if (!_currentDraft(epoch) || !_pendingAttachments.contains(attachment)) {
         return;
       }
-      _setComposer(() => _pendingAttachments.remove(attachment));
+      _setComposer(() {
+        _pendingAttachments.remove(attachment);
+        _attachmentStatuses.remove(mozeAttachmentKey(attachment, index));
+      });
       unawaited(_saveAttachmentsDraft());
+      if (_currentDraft(epoch)) unawaited(_validateDraftAttachments());
+    }
+
+    if (!status.ok) {
+      final scheme = Theme.of(context).colorScheme;
+      final issueLabel =
+          mozeAttachmentIssueText(status.issue!, chinese: chinese);
+      return ConstrainedBox(
+        key: ValueKey(
+            'invalid-attachment-${mozeAttachmentKey(attachment, index)}'),
+        constraints: BoxConstraints(
+            maxWidth: compact ? 210 : 250, minHeight: compact ? 48 : 56),
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: SurfaceLevel.block.colorOf(scheme),
+            shape: AppShape.md,
+          ),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(10, 4, 4, 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AppIcon(Icons.error_outline, size: 18, color: scheme.error),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTextStyle.caption1
+                              .of(context, emphasized: true)),
+                      Text(issueLabel,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: MozeStyle.metadata(context)
+                              .copyWith(color: scheme.error)),
+                      Wrap(
+                          spacing: 2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            TextButton(
+                              onPressed: () =>
+                                  unawaited(_replaceChatAttachment(attachment)),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(48, 40),
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              child: Text(_text(context, 'Replace', '重新选择')),
+                            ),
+                            IconButton(
+                              tooltip:
+                                  _text(context, 'Remove attachment', '移除附件'),
+                              onPressed: remove,
+                              constraints: const BoxConstraints.tightFor(
+                                  width: 40, height: 40),
+                              padding: EdgeInsets.zero,
+                              icon: const AppIcon(Icons.close, size: 18),
+                            ),
+                          ]),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
     }
 
     if (attachment['kind'] == 'image' && attachment['path'] is String) {
@@ -415,19 +676,59 @@ extension _ComposerActions on _FlutterChatPageState {
     return ordered.toSet().toList(growable: false);
   }
 
-  Widget _composerBar(ColorScheme scheme, {required double availableHeight}) {
+  List<MozeV070DisplayedAttachment> _displayedComposerAttachments() => [
+        for (var i = 0; i < _pendingAttachments.length; i++)
+          MozeV070DisplayedAttachment(
+            path:
+                '${_pendingAttachments[i]['localPath'] ?? _pendingAttachments[i]['local_path'] ?? _pendingAttachments[i]['path'] ?? ''}',
+            sha256: '${_pendingAttachments[i]['sha256'] ?? ''}',
+            sourceUri:
+                '${_pendingAttachments[i]['sourceUri'] ?? _pendingAttachments[i]['uri'] ?? ''}',
+            displaysNameText:
+                !_attachmentStatusFor(_pendingAttachments[i], i).ok ||
+                    _pendingAttachments[i]['kind'] != 'image' ||
+                    _pendingAttachments[i]['path'] is! String,
+          ),
+      ];
+
+  bool _isChatComposerAttachedIntake(MozeV070Intake intake) {
+    if (!const {'attachment', 'camera', 'drop'}.contains(intake.source)) {
+      return false;
+    }
+    if (!_chatIntakeIds.contains(intake.eventId)) return false;
+    if (intake.files.isEmpty || _pendingAttachments.isEmpty) return false;
+    final displayed = _displayedComposerAttachments();
+    return intake.files.every(
+      (file) => displayed.any((d) => d.matchesFile(file)),
+    );
+  }
+
+  Widget _composerBar(
+    ColorScheme scheme, {
+    required double availableHeight,
+    bool floating = false,
+    bool? busyOverride,
+    ValueListenable<bool>? hideActionTooltipListenable,
+    ValueListenable<bool>? trailingReserveListenable,
+    bool invertTrailingReserve = false,
+  }) {
     final compact = availableHeight < 300;
     final showTools = _chatLayoutVisible('composerTools');
     final commands = MozeComposerCommands(
       controller: _composer,
       hasAttachments: _pendingAttachments.isNotEmpty,
       hasThread: _threadId?.isNotEmpty == true,
-      busy: _busy,
+      busy: busyOverride ?? _busy,
       sending: _sending,
       followUp: _followUpMode != null,
       onSend: _send,
       onStop: _stop,
-      onVoice: _canDictate ? _sendVoiceInput : null,
+      onVoice: !_canDictate
+          ? null
+          : _androidComposer
+              ? _sendVoiceInput
+              : () => _openV070VoicePanel(startListening: true),
+      onVoiceExpand: _canDictate ? _openV070VoicePanel : null,
       onFiles: showTools ? () => _addChatAttachments('files') : null,
     );
     final slots = _composerSlotOrder();
@@ -447,13 +748,23 @@ extension _ComposerActions on _FlutterChatPageState {
           enabled: showTools && !_sending && thread?.isNotEmpty == true,
           isCurrent: () async =>
               canDrop() &&
+              _activeWorkspaceScope == 'local' &&
               await _draftWorkspace == 'local' &&
               await _currentDraftWorkspace() == 'local' &&
               canDrop(),
           onFiles: (files) {
-            if (!canDrop() || files.isEmpty) return;
+            if (!canDrop() ||
+                files.isEmpty ||
+                _activeWorkspaceScope != 'local') {
+              return;
+            }
             _setComposer(() => _pendingAttachments.addAll(files));
             unawaited(_saveAttachmentsDraft());
+            unawaited(MozeV070IntakeController.shared.ingestDroppedFiles(
+              _activeWorkspaceScope,
+              files,
+              onCreated: (id) => _trackChatIntake(epoch, id),
+            ));
           },
           onFailure: () {
             if (canDrop()) {
@@ -463,32 +774,60 @@ extension _ComposerActions on _FlutterChatPageState {
           },
           child: child,
         );
+    final displayedAttachments = _displayedComposerAttachments();
+    final attachmentStrip = _pendingAttachments.isEmpty
+        ? null
+        : SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(10, compact ? 4 : 8, 10, 4),
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (var i = 0; i < _pendingAttachments.length; i++)
+                Padding(
+                  key: ObjectKey(_pendingAttachments[i]),
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: _draftAttachment(_pendingAttachments[i],
+                      compact: compact, index: i),
+                ),
+            ]),
+          );
+    final contextFolder = _attachContextFolder
+        ? MozeContextFolderStore.shared.activeFolderFor(_activeWorkspaceScope)
+        : null;
+    final folderCount = contextFolder == null
+        ? 0
+        : contextFolder.items.where((item) => item.selected).length;
+    final hasSummaryContext = _replyTarget != null ||
+        _goalMode ||
+        _followUpMode != null ||
+        _pendingAttachments.isNotEmpty ||
+        folderCount > 0;
+    final showSummary = _v070VoiceOpen || hasSummaryContext;
+    final destination = _title.trim().isEmpty
+        ? _text(context, 'Current assistant', '当前助手')
+        : _title;
+    final workspaceLabel = _activeWorkspaceScope == 'local'
+        ? _text(context, 'This device', '本机')
+        : _activeWorkspaceScope.startsWith('mac:')
+            ? _text(context, 'Mac workspace', 'Mac 工作区')
+            : _activeWorkspaceScope;
     return ChatComposerLayout(
+      floating: floating,
+      trailingReserveListenable: trailingReserveListenable,
+      invertTrailingReserve: invertTrailingReserve,
+      trailingReserveWidth:
+          MediaQuery.sizeOf(context).width >= 360 ? 58.0 : 56.0,
       wrapEditor:
           defaultTargetPlatform == TargetPlatform.macOS ? dropTarget : null,
       availableHeight: availableHeight,
       focusNode: _composerFocus,
       slotOrder: showTools ? slots : slots.where((s) => s != 'tools').toList(),
-      attachmentStrip: _pendingAttachments.isEmpty
-          ? null
-          : SingleChildScrollView(
-              padding: EdgeInsets.fromLTRB(10, compact ? 4 : 8, 10, 4),
-              scrollDirection: Axis.horizontal,
-              child: Row(children: [
-                for (final attachment in _pendingAttachments)
-                  Padding(
-                    key: ObjectKey(attachment),
-                    padding: const EdgeInsetsDirectional.only(end: 8),
-                    child: _draftAttachment(attachment, compact: compact),
-                  ),
-              ]),
-            ),
+      attachmentStrip: attachmentStrip,
       tools: Builder(
         builder: (anchor) => ElasticPress(
           child: IconButton(
             tooltip: _text(context, 'Attachments and options', '附件与输入选项'),
             onPressed: () => _showComposerOptions(anchor),
-            icon: AppIcon(Icons.add, size: 22, color: scheme.onSurfaceVariant),
+            icon: AppIcon(Icons.add, size: 21, color: scheme.onSurfaceVariant),
           ),
         ),
       ),
@@ -497,21 +836,100 @@ extension _ComposerActions on _FlutterChatPageState {
         focusNode: _composerFocus,
         availableHeight: availableHeight,
       ),
-      action: MozeComposerActions(commands: commands),
+      action: MozeComposerActions(
+        commands: commands,
+        hideTooltipListenable: hideActionTooltipListenable,
+      ),
       contextRows: [
-        if (_replyTarget != null || _goalMode || _followUpMode != null)
-          ChatComposerContextStrip(
-            showModelPill: false,
-            modelLabel: null,
-            onChooseModel: _chooseModel,
+        if (_carryAskStore.itemsFor(_threadId ?? '').isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: CarryAskContextRow(
+              items: _carryAskStore.itemsFor(_threadId ?? ''),
+              onRemove: (item) =>
+                  _carryAskStore.remove(_threadId ?? '', item.refId),
+              onMove: (from, to) =>
+                  _carryAskStore.reorder(_threadId ?? '', from, to),
+              onJumpToSource: (item) => unawaited(_jumpToCarrySource(item)),
+              onBuildActionDraft: () =>
+                  unawaited(_buildActionDraftFromCarryItems()),
+            ),
+          ),
+        if (showSummary)
+          MozeComposerInputIsland(
+            embedded: true,
+            destination: destination,
+            workspaceLabel: workspaceLabel,
+            modelLabel: (_modelId?.trim().isNotEmpty ?? false)
+                ? (_engine?.trim() ?? '')
+                : '',
+            expanded: _v070VoiceOpen || _v070ComposerSummaryExpanded,
+            onToggleExpanded: () {
+              if (_v070VoiceOpen) {
+                unawaited(MozeV070VoiceService.shared.stop(
+                  reason: 'collapsed',
+                  keepDraft: true,
+                ));
+                _setComposer(() {
+                  _v070VoiceOpen = false;
+                  _v070ComposerSummaryExpanded = false;
+                });
+              } else {
+                _setComposer(() => _v070ComposerSummaryExpanded =
+                    !_v070ComposerSummaryExpanded);
+              }
+            },
+            replyPreview:
+                _replyTarget == null ? null : '${_replyTarget?['text'] ?? ''}',
+            onCancelReply: () => _setComposer(() {
+              _replyTarget = null;
+              _v070ComposerSummaryExpanded = false;
+            }),
+            attachmentCount: _pendingAttachments.length,
+            attachmentStrip: null,
+            folderName: contextFolder?.name,
+            folderCount: folderCount,
+            folderScope: contextFolder?.workspace,
+            onInspectFolder: contextFolder == null
+                ? null
+                : () => unawaited(_openContextFolderSheet()),
+            onClearFolder: contextFolder == null
+                ? null
+                : () => _setComposer(() => _attachContextFolder = false),
             goalMode: _goalMode,
             onClearGoalMode: () => _setComposer(() => _goalMode = false),
             followUpMode: _followUpMode,
             onClearFollowUpMode: () => _setComposer(() => _followUpMode = null),
-            replyPreview:
-                _replyTarget == null ? null : '${_replyTarget?['text'] ?? ''}',
-            onCancelReply: () => _setComposer(() => _replyTarget = null),
+            inlineVoice: _v070VoiceOpen
+                ? MozeV070VoicePanel(
+                    workspaceScope: _activeWorkspaceScope,
+                    embedded: true,
+                    entryVisible: true,
+                    onInsertText: _insertV070VoiceText,
+                    onOpenSchedule: _openV070ScheduleFromChat,
+                    onClose: () {
+                      if (mounted) {
+                        _setComposer(() => _v070VoiceOpen = false);
+                      }
+                    },
+                  )
+                : null,
           ),
+        MozeV070IntakeQueue(
+          workspaceScope: _activeWorkspaceScope,
+          suppressAutoExpand:
+              _v070VoiceOpen && MozeV070VoiceService.shared.active,
+          displayedAttachments: displayedAttachments,
+          defaultCollapsedFor: _isChatComposerAttachedIntake,
+          scrollableBody: false,
+          onOpenSchedule: _openV070ScheduleFromChat,
+          maxVisible: 2,
+        ),
+        MozeV070DelegationIsland(
+          workspaceScope: _activeWorkspaceScope,
+          margin: const EdgeInsets.only(top: 4),
+          onOpenPage: _openV070DelegationFromChat,
+        ),
       ],
     );
   }

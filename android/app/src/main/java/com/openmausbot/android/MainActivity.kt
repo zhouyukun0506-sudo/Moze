@@ -7,6 +7,7 @@ import android.app.DownloadManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -15,6 +16,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -62,6 +64,9 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import kotlin.math.abs
 import com.openmausbot.android.app.AppFlags
@@ -384,11 +389,52 @@ class MainActivity : ComponentActivity() {
         target.addFlags(
             source.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION),
         )
+        // Android shares commonly carry their payload in extras rather than
+        // clipData. Losing these on the trampoline would turn a cold system
+        // share into an empty launch before the v070 intake ever sees it.
+        source.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let {
+            target.putExtra(Intent.EXTRA_TEXT, it)
+        }
+        source.getStringExtra(Intent.EXTRA_SUBJECT)?.let {
+            target.putExtra(Intent.EXTRA_SUBJECT, it)
+        }
+        source.getStringExtra(Intent.EXTRA_TITLE)?.let {
+            target.putExtra(Intent.EXTRA_TITLE, it)
+        }
+        if (source.action == Intent.ACTION_SEND_MULTIPLE) {
+            @Suppress("DEPRECATION")
+            source.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let {
+                target.putParcelableArrayListExtra(Intent.EXTRA_STREAM, it)
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            source.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let {
+                target.putExtra(Intent.EXTRA_STREAM, it)
+            }
+        }
         source.getStringExtra(NotificationHelper.EXTRA_BOT_ID)?.let {
             target.putExtra(NotificationHelper.EXTRA_BOT_ID, it)
         }
         source.getStringExtra(NotificationHelper.EXTRA_THREAD_ID)?.let {
             target.putExtra(NotificationHelper.EXTRA_THREAD_ID, it)
+        }
+        // Workspace/device/conversation/message identity and the per-tap launch
+        // event id must cross the trampoline intact so warm notification taps
+        // land in the right workspace and duplicates stay deduplicated.
+        for (key in arrayOf(
+            NotificationHelper.EXTRA_WORKSPACE_ID,
+            NotificationHelper.EXTRA_WORKSPACE_MODE,
+            NotificationHelper.EXTRA_DEVICE_ID,
+            NotificationHelper.EXTRA_MESSAGE_ID,
+            NotificationHelper.EXTRA_TURN_ID,
+            NotificationHelper.EXTRA_RUN_ID,
+            NotificationHelper.EXTRA_NOTICE_ID,
+            NotificationHelper.EXTRA_LAUNCH_EVENT_ID,
+            NotificationHelper.EXTRA_REMINDER_ID,
+            NotificationHelper.EXTRA_DOC_ID,
+            NotificationHelper.EXTRA_DOC_VERSION_ID,
+        )) {
+            source.getStringExtra(key)?.let { target.putExtra(key, it) }
         }
         source.getStringExtra(NativeChatEntry.EXTRA_BOT_ID)?.let {
             target.putExtra(NativeChatEntry.EXTRA_BOT_ID, it)
@@ -645,6 +691,16 @@ class MainActivity : ComponentActivity() {
             launchNativeShell()
             return
         }
+        // When the Flutter shell is the launch surface, a warm notification tap
+        // delivered to this singleTask trampoline must cross to FlutterHomeActivity
+        // with every identity extra intact instead of falling into the WebView path.
+        if (!intent.getBooleanExtra(AppFlags.EXTRA_WEB_FALLBACK, false) &&
+            AppFlags.resolveShell(AppFlags.NATIVE_DEFAULT_STAGE, AppFlags.requested(intent), false)
+        ) {
+            setIntent(intent)
+            launchNativeShell()
+            return
+        }
         setIntent(intent)
         deliverNotificationTarget(intent)
         handleShareIntent(intent)
@@ -867,7 +923,9 @@ class MainActivity : ComponentActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = false
-            allowContentAccess = true
+            allowContentAccess = false
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             mediaPlaybackRequiresUserGesture = false
@@ -896,17 +954,22 @@ class MainActivity : ComponentActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
-                val host = url.host
-                if ((host == "127.0.0.1" || host == "localhost") && url.port == BackendClient.PORT) return false
-                return when (url.scheme) {
+                val raw = url.toString()
+                // Only the exact app backend origin may load inside this
+                // authenticated WebView; every other http(s) opens externally.
+                if (SandboxUrlPolicy.isExactBackendOrigin(raw, BackendClient.origins)) return false
+                return when (url.scheme?.lowercase(Locale.ROOT)) {
+                    "http", "https" -> {
+                        openExternalUrl(raw)
+                        true
+                    }
                     "openmausbot", "mailto" -> try {
                         startActivity(Intent(Intent.ACTION_VIEW, url))
                         true
                     } catch (_: Throwable) {
-                        false
+                        true
                     }
-                    "http", "https" -> openExternalUrl(url.toString())
-                    else -> false
+                    else -> true // block content:, file:, intent:, data:, javascript: and unknown schemes
                 }
             }
 
@@ -1579,8 +1642,11 @@ class MainActivity : ComponentActivity() {
 
     fun openExternalUrl(url: String): Boolean {
         return try {
+            if (!SandboxUrlPolicy.isHttpUrl(url)) return false
+            // Hand only ordinary public links to the system browser: never
+            // loopback/own services or metadata addresses from a page/card.
+            if (SandboxUrlPolicy.virtualWebRefusal(url, BrowserBridge.ownPorts()) != null) return false
             val uri = Uri.parse(url)
-            if (uri.scheme != "http" && uri.scheme != "https") return false
             startActivity(Intent(Intent.ACTION_VIEW, uri))
             true
         } catch (_: Throwable) {
@@ -2053,8 +2119,17 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------- downloads
 
     private fun enqueueDownload(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        if (!SandboxUrlPolicy.isHttpUrl(url)) {
             Toast.makeText(this, "This download is not supported on Android.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // The loopback owner cookie is attached only to the exact backend
+        // origin. It is fetched without following redirects so a hosting
+        // redirect can never carry the cookie to another origin.
+        val backendOrigin = SandboxUrlPolicy.isLoopbackBackendOrigin(url, BackendClient.PORT) &&
+            SandboxUrlPolicy.downloadCookieAllowed(url, BackendClient.origins)
+        if (backendOrigin) {
+            startLoopbackDownload(url, userAgent, contentDisposition, mimeType)
             return
         }
         try {
@@ -2065,7 +2140,7 @@ class MainActivity : ComponentActivity() {
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
             if (userAgent.isNotBlank()) request.addRequestHeader("User-Agent", userAgent)
-            BackendClient.cookieHeader(this)?.let { request.addRequestHeader("Cookie", it) }
+            // Never attach the app's loopback owner session to external URLs.
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             manager.enqueue(request)
             Toast.makeText(this, "Downloading $name", Toast.LENGTH_SHORT).show()
@@ -2073,6 +2148,65 @@ class MainActivity : ComponentActivity() {
             Log.w(TAG, "download failed", t)
             Toast.makeText(this, "Could not start the download.", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** Authenticated backend download: exact loopback origin, no redirects. */
+    private fun startLoopbackDownload(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        if (!SandboxUrlPolicy.isExactBackendOrigin(url, BackendClient.origins)) {
+            Toast.makeText(this, "Could not start the download.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cookie = BackendClient.cookieHeader(this)
+        val name = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType)
+        Toast.makeText(this, "Downloading $name", Toast.LENGTH_SHORT).show()
+        Thread({
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    useCaches = false
+                    if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                    if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
+                }
+                val code = connection.responseCode
+                if (code !in 200..299) throw IOException("HTTP $code")
+                val resolvedMime = connection.contentType?.substringBefore(';')?.trim()?.takeIf { it.isNotBlank() } ?: mimeType
+                connection.inputStream.use { input ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                            put(MediaStore.MediaColumns.MIME_TYPE, resolvedMime)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                            put(MediaStore.MediaColumns.IS_PENDING, 1)
+                        }
+                        val target = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IOException("cannot create download entry")
+                        try {
+                            val output = contentResolver.openOutputStream(target) ?: throw IOException("cannot open download output")
+                            output.use { input.copyTo(it) }
+                            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                            contentResolver.update(target, done, null, null)
+                        } catch (t: Throwable) {
+                            runCatching { contentResolver.delete(target, null, null) }
+                            throw t
+                        }
+                    } else {
+                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).apply { mkdirs() }
+                        val file = File(dir, name)
+                        file.outputStream().use { input.copyTo(it) }
+                        MediaScannerConnection.scanFile(applicationContext, arrayOf(file.absolutePath), arrayOf(resolvedMime), null)
+                    }
+                }
+                runOnUiThread { Toast.makeText(this, "Downloaded $name", Toast.LENGTH_SHORT).show() }
+            } catch (t: Throwable) {
+                Log.w(TAG, "loopback download failed", t)
+                runOnUiThread { Toast.makeText(this, "Could not start the download.", Toast.LENGTH_SHORT).show() }
+            } finally {
+                connection?.disconnect()
+            }
+        }, "omb-loopback-download").start()
     }
 
     // ----------------------------------------------------------- folder URIs

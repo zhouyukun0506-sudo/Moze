@@ -133,7 +133,9 @@ export type RuntimeEvent = RuntimeEventBase &
     | { type: "content.delta"; streamKind: "assistant_text" | "reasoning_text"; delta: string;
         /** Set only by a driver receiving an explicitly user-visible reasoning summary. Never infer from text. */
         publicSummary?: true;
-        /** A room reply as it goes out: the member speaking. */ botId?: string }
+        /** A room reply as it goes out: the member speaking. */ botId?: string;
+        /** Set when a whole reply arrives without native deltas (render once, never typewriter-simulate). */
+        delivery?: "delta" | "final" }
     | {
         type: "request.opened";
         requestType: "permission" | "question";

@@ -232,8 +232,11 @@ final class MozeRemoteEditor {
   private var target: MozeEditTarget?
   private var token = ""
   private var seq = 0
+  var currentSeq: Int { seq }
   private var fingerprint: Data?
   private var secure = false
+  private var mirrorsText = false
+  private var observed: (revision: String, fingerprint: Data)?
 
   func open(_ field: MozeEditTarget?, automatic: Bool) -> [String: Any] {
     guard let field, field.focused else { return ["mode": "unavailable"] }
@@ -246,15 +249,40 @@ final class MozeRemoteEditor {
     token = UUID().uuidString
     seq = 0
     fingerprint = value?.fingerprint
+    mirrorsText = value != nil
+    observed = nil
     var result: [String: Any] = ["mode": "live", "target": token, "app": field.app, "secure": hidden]
     if !hidden && value == nil { result["reason"] = "text_unavailable" }
     if let v = value {
       result["mode"] = "sync"
+      result["canReadBack"] = true
       result["text"] = v.text
       result["start"] = v.range.location
       result["count"] = v.range.length
     }
     return result
+  }
+
+  // A read must not advance the write sequence or silently rebase an
+  // already queued phone edit. Only an adopted snapshot can be its base.
+  func snapshot(_ event: [String: Any]) -> [String: Any]? {
+    guard mirrorsText, !secure, let field = target,
+          event["target"] as? String == token, event["seq"] as? Int == seq,
+          field.focused, !field.protected, let value = field.read(),
+          field.focused, !field.protected else { return nil }
+    let digest = value.fingerprint
+    if observed?.fingerprint != digest {
+      observed = (UUID().uuidString, digest)
+    }
+    return ["target": token, "seq": seq, "text": value.text, "start": value.range.location,
+            "count": value.range.length, "revision": observed!.revision]
+  }
+
+  private func matchesBase(_ event: [String: Any], _ value: MozeEditValue) -> Bool {
+    if let revision = event["revision"] as? String {
+      return observed?.revision == revision && observed?.fingerprint == value.fingerprint
+    }
+    return fingerprint == value.fingerprint
   }
 
   var stillFocused: Bool { target?.focused == true && target?.protected == secure }
@@ -264,7 +292,7 @@ final class MozeRemoteEditor {
           event["seq"] as? Int == seq + 1, field.focused, field.protected == secure else { return false }
     seq += 1
     if event["checkValue"] as? Bool == true {
-      guard !secure, let current = field.read(), fingerprint == current.fingerprint, field.focused else { return false }
+      guard !secure, let current = field.read(), matchesBase(event, current), field.focused, !field.protected else { return false }
     }
     if secure && (event["type"] as? String == "paste" || ((event["text"] as? String)?.utf16.count ?? 0) > 20) { return false }
     return true
@@ -294,11 +322,12 @@ final class MozeRemoteEditor {
 
   func edit(_ event: [String: Any]) -> Bool {
     guard accepts(event), let field = target, !secure,
-          let before = field.read(), fingerprint == before.fingerprint,
+          let before = field.read(), matchesBase(event, before),
           let (patch, insert, after) = before.replacing(event), field.focused else { return false }
     let mode = field.writeMode
     guard mode != .unavailable else { return false }
     fingerprint = nil
+    observed = nil
     var current = before
     if patch.length > 0 || !insert.isEmpty {
       switch mode {

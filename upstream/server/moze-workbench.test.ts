@@ -125,8 +125,11 @@ it("notifies only watched turns and never includes chat text", async () => {
   await state.settled(botId, threadId, "next", true);
   expect(send).toHaveBeenCalledTimes(1);
   const args = JSON.parse((send.mock.calls[0][1] as RequestInit).body as string).args;
-  expect(Object.keys(args).sort()).toEqual(["body", "botId", "threadId", "title"]);
+  // 507: the watched-task notification carries its stable notice id (hash of
+  // botId/threadId/turnId) so tapping it resolves the exact run, never chat text.
+  expect(Object.keys(args).sort()).toEqual(["body", "botId", "noticeId", "threadId", "title"]);
   expect(args.threadId).toBe(threadId);
+  expect(args.noticeId).toMatch(/^[0-9a-f]{64}$/);
 });
 it("queues watched local notifications durably and retries after failure until a 2xx", async () => {
   const root = temp();

@@ -40,6 +40,12 @@ internal class RemoteComputerFailure(
     val mayHaveReachedServer: Boolean = false,
 ) : IllegalStateException(message)
 
+/** Structured pairing refusals; callers never infer a cause from prose. */
+internal class PairingFailureException(
+    val kind: String,
+    override val message: String,
+) : IllegalArgumentException(message)
+
 /** Client for the official OpenMausBot Companion pairing protocol and for the
  *  allowlisted workspace calls a paired phone may make through it. */
 internal object RemoteComputerLink {
@@ -53,6 +59,10 @@ internal object RemoteComputerLink {
     private val fpPattern = Regex("^[0-9a-f]{64}$")
     private val offlineUntilMs = ConcurrentHashMap<String, Long>()
     private const val OFFLINE_COOLDOWN_MS = 4_000L
+    // Confirms fine-grained per-device desktop grants to the Mac companion. Sent on
+    // both pairing and every authenticated request so older Macs ignore it harmlessly.
+    private const val CLIENT_CAPABILITIES_VERSION = 2
+    private const val CLIENT_CAPABILITIES_HEADER = "x-moze-client-capabilities"
 
     private enum class NetMode { OFFLINE, CELLULAR_ONLY, LAN_CAPABLE }
 
@@ -172,7 +182,7 @@ internal object RemoteComputerLink {
             clean.startsWith("/api/phones") ||
             clean.startsWith("/api/cloud") ||
             clean.startsWith("/api/updates") ||
-            clean.startsWith("/api/cli-")
+            (clean.startsWith("/api/cli-") && clean != "/api/cli-test" && clean != "/api/cli-candidates")
         ) {
             return null
         }
@@ -372,7 +382,7 @@ internal object RemoteComputerLink {
         val record = requireRecord(context, id)
         val token = SecureCredentialStore(context).get(TOKEN_PREFIX + id)
             ?: throw RemoteComputerFailure("expired", "本机保存的配对凭据不可读，请重新扫码配对。")
-        val bounded = maxWidth.coerceIn(320, 2_560)
+        val bounded = maxWidth.coerceIn(320, 3_840)
         val fp = recordFingerprint(record)
         for (candidate in candidateBases(context, record)) {
             val allowPinnedRemote = isPinnedRemoteHost(record, candidate)
@@ -508,9 +518,9 @@ internal object RemoteComputerLink {
         val record = requireRecord(context, id)
         val token = SecureCredentialStore(context).get(TOKEN_PREFIX + id)
             ?: throw RemoteComputerFailure("expired", "本机保存的配对凭据不可读，请重新扫码配对。")
-        val boundedW = maxWidth.coerceIn(640, 2_560)
+        val boundedW = maxWidth.coerceIn(640, 3_840)
         val boundedFps = fps.coerceIn(15, 60)
-        val boundedBitrate = bitrate.coerceIn(1_000_000, 20_000_000)
+        val boundedBitrate = bitrate.coerceIn(1_000_000, 45_000_000)
         val fp = recordFingerprint(record)
         for (candidate in candidateBases(context, record)) {
             val allowPinnedRemote = isPinnedRemoteHost(record, candidate)
@@ -579,12 +589,18 @@ internal object RemoteComputerLink {
     }
 
     fun connectInvite(context: Context, rawLink: String): Map<String, Any?> {
-        val invite = parsePairingInvite(rawLink)
+        val invite = try {
+            parsePairingInvite(rawLink)
+        } catch (error: IllegalArgumentException) {
+            throw PairingFailureException("bad_qr", error.message ?: "配对二维码无效或已失效。")
+        }
         val scheme = invite.scheme ?: if (invite.fp != null) "https" else "http"
         val rawCandidates = listOfNotNull(invite.address, invite.bonjour)
         var lastError: Throwable? = null
         for (rawHost in rawCandidates) {
-            val base = validateAddress(rawHost, scheme)
+            val base = runCatching { validateAddress(rawHost, scheme) }.getOrElse {
+                throw PairingFailureException("bad_qr", it.message ?: "配对二维码里的电脑地址无效。")
+            }
             try {
                 return connectCredential(
                     context = context,
@@ -677,25 +693,38 @@ internal object RemoteComputerLink {
         val pairBody = JSONObject()
             .put("deviceName", pairingLabel(android.os.Build.MODEL, "Android"))
             .put("pairRequestId", requestId)
+            .put("capabilitiesVersion", CLIENT_CAPABILITIES_VERSION)
         if (pairingTokenPattern.matches(credential)) pairBody.put("credential", credential)
         else pairBody.put("code", credential)
-        val reply = rawRequest(base, "POST", "/api/pair", pairBody, fingerprint = fingerprint)
-        if (reply.code !in 200..299) throw IllegalArgumentException(pairError(reply.code, reply.body))
+        val reply = try {
+            rawRequest(base, "POST", "/api/pair", pairBody, fingerprint = fingerprint)
+        } catch (failure: RemoteComputerFailure) {
+            throw PairingFailureException(pairingKindFor(failure), failure.message)
+        }
+        if (reply.code !in 200..299) {
+            val refusal = parse(reply.body)
+            val kind = pairingKindForReply(reply.code, refusal.optString("code"))
+            throw PairingFailureException(kind, pairError(reply.code, reply.body))
+        }
         val paired = parse(reply.body)
         val token = paired.optString("token")
         val device = paired.optJSONObject("device") ?: JSONObject()
         val deviceId = device.optString("id")
         if (token.isBlank() || deviceId.isBlank()) {
-            throw IllegalStateException("电脑没有返回有效的伴侣设备凭据，请在电脑端重新开启配对。")
+            throw PairingFailureException("host_rejected", "电脑没有返回有效的伴侣设备凭据，请在电脑端重新开启配对。")
         }
 
         // The official protocol intentionally has no token-read endpoint. This private,
         // bearer-authenticated route proves the new credential is usable before storing it,
         // and carries the Mac's current desktop (RustDesk) metadata when the host provides it.
-        val verified = rawRequest(base, "GET", "/api/companion/endpoints", token = token, fingerprint = fingerprint)
+        val verified = try {
+            rawRequest(base, "GET", "/api/companion/endpoints", token = token, fingerprint = fingerprint)
+        } catch (failure: RemoteComputerFailure) {
+            throw PairingFailureException(pairingKindFor(failure), failure.message)
+        }
         val verifiedJson = parse(verified.body)
         if (verified.code != 200 || verifiedJson.optJSONArray("endpoints") == null) {
-            throw IllegalStateException("配对请求已兑换，但设备凭据验证失败。请在电脑端移除此设备后重试。")
+            throw PairingFailureException("host_rejected", "配对请求已兑换，但设备凭据验证失败。请在电脑端移除此设备后重试。")
         }
         val id = UUID.randomUUID().toString()
         SecureCredentialStore(context).put(TOKEN_PREFIX + id, token)
@@ -742,17 +771,34 @@ internal object RemoteComputerLink {
                 val id = row.optString("id")
                 val token = SecureCredentialStore(context).get(TOKEN_PREFIX + id)
                 val selected = assistantGrant(context)?.takeIf { it.macId == id }
-                val response = if (token.isNullOrBlank()) null else runCatching {
-                    rawRequestWithFailover(context, row, "GET", "/api/companion/endpoints", token = token)
-                }.getOrNull()
+                val outcome: Pair<Reply?, String?>? = if (token.isNullOrBlank()) null else try {
+                    rawRequestWithFailover(context, row, "GET", "/api/companion/endpoints", token = token) to null
+                } catch (failure: RemoteComputerFailure) {
+                    if (failure.state == "certificate_changed") {
+                        if (selected != null) revokeIfCurrent(context, selected)
+                        PhoneCollaboration.pause(context, id)
+                        null to "certificate_changed"
+                    } else {
+                        null to "offline"
+                    }
+                } catch (_: Throwable) {
+                    null to "offline"
+                }
+                val response = outcome?.first
                 val state = when {
                     token.isNullOrBlank() -> "expired"
+                    outcome?.second == "certificate_changed" -> "certificate_changed"
                     response?.code == 200 -> "connected"
                     response?.code == 401 || response?.code == 403 -> "revoked"
                     else -> "offline"
                 }
                 if (selected != null && state == "revoked") revokeIfCurrent(context, selected)
-                add(recordMap(row, state) + ("assistantEnabled" to (assistantGrant(context)?.macId == id)))
+                add(
+                    recordMap(row, state) +
+                        ("assistantEnabled" to (state != "certificate_changed" && assistantGrant(context)?.macId == id)) +
+                        ("continuationHandoffAccess" to (state != "certificate_changed" &&
+                            com.openmausbot.android.feature.flutter.MozeV060Bridge.isComputerContinuationHandoffEnabled(context, id))),
+                )
             }
         }
     }
@@ -869,6 +915,352 @@ internal object RemoteComputerLink {
         return desktopJson(context, record)
     }
 
+    /**
+     * Read-only preflight for one paired Mac. It never writes files, sends chat,
+     * synthesizes input, saves an address, touches the offline cooldown or
+     * clears a pairing. Only fixed phase/capability codes and timings leave this
+     * function; messages, addresses, fingerprints and identifiers do not.
+     */
+    fun checkConnection(context: Context, id: String): Map<String, Any?> {
+        val started = System.currentTimeMillis()
+        val record = runCatching { requireRecord(context, id) }.getOrNull()
+        if (record == null) {
+            val steps = listOf(
+                step("host", "unavailable", "offline", started, 0),
+                step("identity", "unverified", "not_checked", started, 0),
+                step("pairing", "unavailable", "pairing_unavailable", started, 0),
+                step("capabilities", "unverified", "not_checked", started, 0),
+            )
+            return mapOf(
+                "checkedAt" to started,
+                "durationMs" to 0,
+                "steps" to steps,
+                "capabilities" to mapOf(
+                    "workspace" to capability("not_allowed", "unverified", "permission_denied"),
+                    "files" to capability("not_allowed", "unverified", "permission_denied"),
+                    "desktop" to capability("not_allowed", "unverified", "permission_denied"),
+                ),
+            )
+        }
+        val fp = recordFingerprint(record)
+        val netMode = currentNetMode(context)
+        val bases = if (netMode == NetMode.OFFLINE) emptyList() else candidateBases(context, record, netMode)
+        var usedBase: String? = null
+        var hostState = "unavailable"
+        var hostCode = if (netMode == NetMode.OFFLINE) "network_unavailable" else "offline"
+        var identityState = "unverified"
+        var identityCode = "not_checked"
+        var identityMismatch = false
+        var clientTooOld = false
+        val hostStarted = System.currentTimeMillis()
+        if (netMode == NetMode.OFFLINE) {
+            hostCode = "network_unavailable"
+        } else if (bases.isEmpty()) {
+            hostCode = "offline"
+        } else {
+            for (base in bases) {
+                try {
+                    val reply = rawRequest(
+                        base, "GET", "/api/health", token = null, readTimeoutMs = 4_000,
+                        fingerprint = fp, allowPinnedRemoteHost = isPinnedRemoteHost(record, base),
+                    )
+                    val parsed = parse(reply.body)
+                    if (reply.code == 200 && parsed.optString("app") == "openmausbot") {
+                        usedBase = base
+                        hostState = "confirmed"
+                        hostCode = "reachable"
+                        identityMismatch = false
+                        if (fp != null) {
+                            identityState = "confirmed"
+                            identityCode = "certificate_pinned"
+                        } else {
+                            identityState = "unverified"
+                            identityCode = "unencrypted"
+                        }
+                        break
+                    }
+                    if (reply.code == 426) {
+                        usedBase = base
+                        hostState = "confirmed"
+                        hostCode = "reachable"
+                        identityMismatch = false
+                        identityState = if (fp != null) "confirmed" else "unverified"
+                        identityCode = if (fp != null) "certificate_pinned" else "unencrypted"
+                        clientTooOld = true
+                        break
+                    }
+                } catch (failure: RemoteComputerFailure) {
+                    if (failure.state == "certificate_changed" || failure.message.contains("安全证书")) {
+                        hostState = "confirmed"
+                        hostCode = "reachable"
+                        identityState = "notAllowed"
+                        identityCode = "certificate_changed"
+                        identityMismatch = true
+                        continue
+                    }
+                    if (failure.message.contains("超时")) {
+                        hostCode = "timeout"
+                    } else if (failure.message.contains("无网络") || failure.message.contains("移动流量")) {
+                        hostCode = "network_unavailable"
+                    } else {
+                        hostCode = "offline"
+                    }
+                } catch (_: Throwable) {
+                    hostCode = "offline"
+                }
+            }
+        }
+        val hostDuration = (System.currentTimeMillis() - hostStarted).toInt()
+        val steps = mutableListOf<Map<String, Any?>>()
+        steps.add(step("host", hostState, hostCode, hostStarted, hostDuration))
+        steps.add(step("identity", identityState, identityCode, hostStarted, hostDuration))
+
+        var pairingState = "unverified"
+        var pairingCode = "not_checked"
+        var pairingStarted = System.currentTimeMillis()
+        val token = SecureCredentialStore(context).get(TOKEN_PREFIX + record.optString("id"))
+        var caps = mapOf(
+            "workspace" to capability("unknown", "unverified", "not_checked"),
+            "files" to capability("unknown", "unverified", "not_checked"),
+            "desktop" to capability("unknown", "unverified", "not_checked"),
+        )
+        if (clientTooOld) {
+            pairingState = "notAllowed"
+            pairingCode = "client_too_old"
+            caps = mapOf(
+                "workspace" to capability("unknown", "unavailable", "client_too_old"),
+                "files" to capability("unknown", "unavailable", "client_too_old"),
+                "desktop" to capability("unknown", "unavailable", "client_too_old"),
+            )
+        } else if (identityMismatch) {
+            pairingState = "notAllowed"
+            pairingCode = "certificate_changed"
+            caps = mapOf(
+                "workspace" to capability("not_allowed", "unverified", "permission_denied"),
+                "files" to capability("not_allowed", "unverified", "permission_denied"),
+                "desktop" to capability("not_allowed", "unverified", "permission_denied"),
+            )
+        } else if (usedBase != null) {
+            if (token.isNullOrBlank()) {
+                pairingState = "notAllowed"
+                pairingCode = "pairing_expired"
+                caps = mapOf(
+                    "workspace" to capability("not_allowed", "unverified", "permission_denied"),
+                    "files" to capability("not_allowed", "unverified", "permission_denied"),
+                    "desktop" to capability("not_allowed", "unverified", "permission_denied"),
+                )
+            } else {
+                try {
+                    val allowRemote = isPinnedRemoteHost(record, usedBase)
+                    val endpoints = rawRequest(
+                        usedBase, "GET", "/api/companion/endpoints", token = token, readTimeoutMs = 5_000,
+                        fingerprint = fp, allowPinnedRemoteHost = allowRemote,
+                    )
+                    val endpointsJson = parse(endpoints.body)
+                    val refusalCode = endpointsJson.optString("code")
+                    if (endpoints.code == 200 && endpointsJson.optJSONArray("endpoints") != null) {
+                        pairingState = "confirmed"
+                        pairingCode = "pairing_valid"
+                        // Read-only workspace probe. /api/instances is small and
+                        // consistently present on the Companion allowlist.
+                        val workspaceReply = runCatching {
+                            rawRequest(
+                                usedBase, "GET", "/api/instances", token = token, readTimeoutMs = 5_000,
+                                fingerprint = fp, allowPinnedRemoteHost = allowRemote,
+                            )
+                        }.getOrNull()
+                        val workspaceCap = when (workspaceReply?.code) {
+                            200 -> capability("allowed", "available", null)
+                            401 -> capability("not_allowed", "unverified", "permission_denied")
+                            else -> capability("allowed", "unavailable", null)
+                        }
+                        val (desktopCap, filesCap) = checkDesktopAndFileCapabilities(
+                            usedBase, token, fp, allowRemote,
+                        )
+                        caps = mapOf(
+                            "workspace" to workspaceCap,
+                            "files" to if (workspaceReply?.code == 401) {
+                                capability("not_allowed", "unverified", "permission_denied")
+                            } else {
+                                filesCap
+                            },
+                            "desktop" to desktopCap,
+                        )
+                        if (workspaceReply?.code == 401) {
+                            pairingState = "notAllowed"
+                            pairingCode = "pairing_revoked"
+                        }
+                    } else if (endpoints.code == 401) {
+                        pairingState = "notAllowed"
+                        pairingCode = "pairing_revoked"
+                        caps = mapOf(
+                            "workspace" to capability("not_allowed", "unverified", "permission_denied"),
+                            "files" to capability("not_allowed", "unverified", "permission_denied"),
+                            "desktop" to capability("not_allowed", "unverified", "permission_denied"),
+                        )
+                    } else if (endpoints.code == 426 || refusalCode == "client_upgrade_required") {
+                        pairingState = "notAllowed"
+                        pairingCode = "client_too_old"
+                        caps = mapOf(
+                            "workspace" to capability("unknown", "unavailable", "client_too_old"),
+                            "files" to capability("unknown", "unavailable", "client_too_old"),
+                            "desktop" to capability("unknown", "unavailable", "client_too_old"),
+                        )
+                    } else if (endpoints.code == 404) {
+                        pairingState = "unavailable"
+                        pairingCode = "unsupported"
+                    } else {
+                        pairingState = "unavailable"
+                        pairingCode = "pairing_unavailable"
+                    }
+                } catch (failure: RemoteComputerFailure) {
+                    if (failure.message.contains("安全证书")) {
+                        pairingState = "notAllowed"
+                        pairingCode = "certificate_changed"
+                    } else if (failure.message.contains("超时")) {
+                        pairingState = "unavailable"
+                        pairingCode = "timeout"
+                    } else {
+                        pairingState = "unavailable"
+                        pairingCode = "pairing_unavailable"
+                    }
+                } catch (_: Throwable) {
+                    pairingState = "unavailable"
+                    pairingCode = "pairing_unavailable"
+                }
+            }
+        }
+        val pairingDuration = (System.currentTimeMillis() - pairingStarted).toInt()
+        steps.add(step("pairing", pairingState, pairingCode, pairingStarted, pairingDuration))
+
+        val capStarted = System.currentTimeMillis()
+        val capState: String
+        val capCode: String
+        if (pairingState != "confirmed") {
+            capState = if (pairingState == "notAllowed") "notAllowed" else "unverified"
+            capCode = if (pairingState == "notAllowed") "not_checked" else "not_checked"
+        } else {
+            val allChecked = caps.values.all { row ->
+                row["available"] != "unverified" && row["grant"] != "unknown"
+            }
+            capState = "confirmed"
+            capCode = if (allChecked) "capabilities_checked" else "capabilities_partial"
+        }
+        steps.add(step("capabilities", capState, capCode, capStarted, (System.currentTimeMillis() - capStarted).toInt()))
+        return mapOf(
+            "checkedAt" to started,
+            "durationMs" to (System.currentTimeMillis() - started).toInt(),
+            "steps" to steps,
+            "capabilities" to caps,
+        )
+    }
+
+    private fun checkDesktopAndFileCapabilities(
+        base: String,
+        token: String,
+        fp: String?,
+        allowRemote: Boolean,
+    ): Pair<Map<String, Any?>, Map<String, Any?>> {
+        return try {
+            val reply = rawRequest(
+                base, "GET", "/api/companion/desktop/info", token = token, readTimeoutMs = 4_000,
+                fingerprint = fp, allowPinnedRemoteHost = allowRemote,
+            )
+            val json = parse(reply.body)
+            when (reply.code) {
+                200 -> {
+                    val screen = json.optBoolean("screenRecording", false)
+                    val accessibility = json.optBoolean("accessibility", false)
+                    val capsObj = json.optJSONObject("capabilities")
+                    val control = when {
+                        json.has("controlAvailable") -> json.optBoolean("controlAvailable")
+                        capsObj?.has("control") == true -> capsObj.optBoolean("control")
+                        else -> accessibility
+                    }
+                    val desktopCap = when {
+                        !screen -> capability("allowed", "unavailable", "screen_recording_missing")
+                        !accessibility || !control -> capability("allowed", "unavailable", "accessibility_missing")
+                        else -> capability("allowed", "available", null)
+                    }
+                    val filesCap = if (capsObj != null && capsObj.has("upload")) {
+                        if (capsObj.optBoolean("upload", false)) {
+                            capability("allowed", "available", null)
+                        } else {
+                            capability("not_allowed", "unverified", "permission_denied")
+                        }
+                    } else {
+                        capability("unknown", "unverified", "not_checked")
+                    }
+                    desktopCap to filesCap
+                }
+                403 -> {
+                    val code = json.optString("code")
+                    when (code) {
+                        "client_upgrade_required" -> {
+                            val cap = capability("unknown", "unavailable", "client_too_old")
+                            cap to cap
+                        }
+                        "file_revoked" -> capability("unknown", "unverified", "not_checked") to
+                            capability("not_allowed", "unverified", "permission_denied")
+                        "view_revoked", "control_revoked", "exec_revoked" ->
+                            capability("not_allowed", "unverified", "permission_denied") to
+                                capability("unknown", "unverified", "not_checked")
+                        else -> {
+                            val cap = capability("not_allowed", "unverified", "permission_denied")
+                            cap to cap
+                        }
+                    }
+                }
+                426 -> {
+                    val cap = capability("unknown", "unavailable", "client_too_old")
+                    cap to cap
+                }
+                503 -> capability("allowed", "unavailable", "desktop_service_unavailable") to
+                    capability("allowed", "unavailable", "desktop_service_unavailable")
+                404 -> {
+                    val cap = capability("unknown", "unverified", "not_checked")
+                    cap to cap
+                }
+                else -> {
+                    val cap = capability("unknown", "unverified", "not_checked")
+                    cap to cap
+                }
+            }
+        } catch (failure: RemoteComputerFailure) {
+            if (failure.state == "certificate_changed" || failure.message.contains("安全证书")) {
+                val cap = capability("not_allowed", "unavailable", "permission_denied")
+                cap to cap
+            } else {
+                val cap = capability("unknown", "unverified", "not_checked")
+                cap to cap
+            }
+        } catch (_: Throwable) {
+            val cap = capability("unknown", "unverified", "not_checked")
+            cap to cap
+        }
+    }
+
+    private fun capability(grant: String, available: String, reason: String?): Map<String, Any?> =
+        buildMap {
+            put("grant", grant)
+            put("available", available)
+            if (reason != null) put("reason", reason)
+        }
+
+    private fun step(
+        phase: String,
+        state: String,
+        code: String,
+        at: Long,
+        durationMs: Int,
+    ): Map<String, Any?> = mapOf(
+        "phase" to phase,
+        "state" to state,
+        "code" to code,
+        "at" to at,
+        "durationMs" to durationMs.coerceAtLeast(0),
+    )
+
     @Synchronized
     fun assistantGrant(context: Context): AssistantMacGrant? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -941,7 +1333,7 @@ internal object RemoteComputerLink {
     /** One JPEG frame from the Mac's own capture server, proxied for this paired device. */
     fun desktopFrame(context: Context, id: String, maxWidth: Int, dispatch: AssistantMacDispatch? = null): Map<String, Any?> {
         val record = requireRecord(context, id)
-        val bounded = maxWidth.coerceIn(320, 2_560)
+        val bounded = maxWidth.coerceIn(320, 3_840)
         val reply = rawBytesRequest(context, record, "GET", "/api/companion/desktop/frame?maxWidth=$bounded", dispatch)
         if (reply.code == 401 && dispatch != null) revokeIfCurrent(context, dispatch.grant)
         if (reply.code !in 200..299) throw failureFor(reply.code, parse(reply.text))
@@ -961,6 +1353,93 @@ internal object RemoteComputerLink {
         return authorizedJson(context, record, "POST", "/api/companion/desktop/upload", body, 30_000)
     }
 
+    /** F6 0.7.0 structured delegation to the paired Mac's desktop service. */
+    fun v070Delegate(context: Context, id: String, body: JSONObject, timeoutMs: Int = 15_000): JSONObject {
+        val record = handoffRecord(context, id) ?: throw RemoteComputerFailure("unpaired", "This Mac is no longer paired.")
+        return authorizedJson(context, record, "POST", "/api/companion/desktop/delegate", body, timeoutMs, updateAddress = false)
+    }
+
+    /** Per-device grants confirmed by the paired Mac Companion. Read-only. */
+    fun v070Capabilities(context: Context, id: String): JSONObject {
+        val record = handoffRecord(context, id) ?: throw RemoteComputerFailure("unpaired", "This Mac is no longer paired.")
+        return authorizedJson(
+            context,
+            record,
+            "GET",
+            "/api/companion/capabilities",
+            null,
+            8_000,
+            updateAddress = false,
+        )
+    }
+
+    /** Read-only saved-transfer verification through the companion's file route. */
+    fun handoffVerifyDesktopUpload(
+        context: Context,
+        id: String,
+        uploadId: String?,
+        transferId: String?,
+    ): JSONObject {
+        val body = JSONObject().put("action", "verify")
+        if (uploadId != null) body.put("id", uploadId)
+        if (transferId != null) body.put("transferId", transferId)
+        val record = handoffRecord(context, id) ?: throw RemoteComputerFailure("unpaired", "This Mac is no longer paired.")
+        return authorizedJson(context, record, "POST", "/api/companion/desktop/upload", body, 8_000, updateAddress = false)
+    }
+
+    /** Bidirectional F5 continuation handoff request over the paired Companion TLS link. */
+    fun continuationHandoffJson(
+        context: Context,
+        id: String,
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        timeoutMs: Int = 10_000,
+    ): JSONObject {
+        val record = handoffRecord(context, id) ?: throw RemoteComputerFailure("unpaired", "This Mac is no longer paired.")
+        return authorizedJson(context, record, method, path, body, timeoutMs, updateAddress = false)
+    }
+
+    /** User-triggered open/locate on the Mac; the Mac re-verifies its own receipt. */
+    fun handoffFileAction(
+        context: Context,
+        id: String,
+        action: String,
+        uploadId: String?,
+        transferId: String?,
+        name: String,
+        size: Long,
+        sha256: String?,
+    ): JSONObject {
+        require(action == "open" || action == "locate")
+        val body = JSONObject().put("action", action)
+            .put("name", name).put("size", size)
+        if (sha256 != null) body.put("sha256", sha256)
+        if (uploadId != null) body.put("id", uploadId)
+        if (transferId != null) body.put("transferId", transferId)
+        val record = handoffRecord(context, id) ?: throw RemoteComputerFailure("unpaired", "This Mac is no longer paired.")
+        return authorizedJson(context, record, "POST", "/api/companion/desktop/upload", body, 15_000)
+    }
+
+    fun isComputerPaired(context: Context, id: String): Boolean {
+        if (!idPattern.matches(id)) return false
+        val stored = records(context)
+        for (i in 0 until stored.length()) {
+            if (stored.optJSONObject(i)?.optString("id") == id) return true
+        }
+        return false
+    }
+
+    private fun handoffRecord(context: Context, id: String): JSONObject? {
+        if (!idPattern.matches(id)) return null
+        val stored = records(context)
+        for (i in 0 until stored.length()) {
+            val row = stored.optJSONObject(i) ?: continue
+            if (row.optString("id") == id) return row
+        }
+        return null
+    }
+
     /** Mouse, wheel, text and key events, applied by the Mac app's own desktop server. */
     fun sendDesktopInput(context: Context, id: String, events: List<Map<String, Any?>>, dispatch: AssistantMacDispatch? = null): Map<String, Any?> {
         val record = requireRecord(context, id)
@@ -968,7 +1447,13 @@ internal object RemoteComputerLink {
         val body = JSONObject().put("events", JSONArray(events))
         val reply = authorizedJson(context, record, "POST", "/api/companion/desktop/input", body, dispatch = dispatch)
         if (!reply.optBoolean("ok", false)) {
-            throw RemoteComputerFailure("permission", reply.optString("error").ifBlank { "Mac 没有应用这次输入。" })
+            val message = reply.optString("error").ifBlank { "Mac 没有应用这次输入。" }
+            throw when (reply.optString("code")) {
+                "accessibility_denied" -> RemoteComputerFailure("accessibility", message)
+                "control_revoked", "control_disabled", "control_unavailable" ->
+                    RemoteComputerFailure("control_revoked", message)
+                else -> RemoteComputerFailure("permission", message)
+            }
         }
         val out = linkedMapOf<String, Any?>(
             "ok" to true,
@@ -1094,11 +1579,19 @@ internal object RemoteComputerLink {
 
     private fun desktopJson(context: Context, record: JSONObject, dispatch: AssistantMacDispatch? = null): Map<String, Any?> {
         val info = authorizedJson(context, record, "GET", "/api/companion/desktop/info", dispatch = dispatch)
+        val accessibility = info.optBoolean("accessibility")
+        val capabilities = info.optJSONObject("capabilities")
+        val controlAvailable = when {
+            info.has("controlAvailable") -> info.optBoolean("controlAvailable")
+            capabilities != null && capabilities.has("control") -> capabilities.optBoolean("control")
+            else -> accessibility
+        }
         return mapOf(
             "available" to info.optBoolean("ok", true),
             "running" to info.optBoolean("running"),
             "screenRecording" to info.optBoolean("screenRecording"),
-            "accessibility" to info.optBoolean("accessibility"),
+            "accessibility" to accessibility,
+            "controlAvailable" to controlAvailable,
             "width" to info.optInt("width"),
             "height" to info.optInt("height"),
             "pixelWidth" to info.optInt("pixelWidth"),
@@ -1294,12 +1787,13 @@ internal object RemoteComputerLink {
         body: JSONObject? = null,
         readTimeoutMs: Int = 10_000,
         dispatch: AssistantMacDispatch? = null,
+        updateAddress: Boolean = true,
     ): JSONObject {
         val id = record.optString("id")
         val token = SecureCredentialStore(context).get(TOKEN_PREFIX + id)
             ?: throw RemoteComputerFailure("expired", "本机保存的配对凭据不可读，请重新扫码配对。")
         val reply = rawRequestWithFailover(context, record, method, path, body = body, token = token,
-            readTimeoutMs = readTimeoutMs, dispatch = dispatch)
+            readTimeoutMs = readTimeoutMs, dispatch = dispatch, updateAddress = updateAddress)
         if (reply.code == 401 && dispatch != null) revokeIfCurrent(context, dispatch.grant)
         val json = parse(reply.body)
         if (reply.code in 200..299) {
@@ -1309,7 +1803,17 @@ internal object RemoteComputerLink {
         val serverMessage = json.optString("error").ifBlank { json.optString("message") }.ifBlank { null }
         throw when (reply.code) {
             401 -> RemoteComputerFailure("revoked", serverMessage ?: "配对已在 Mac 上撤销，请在 Mac 设备页移除后重新扫码。")
-            403 -> RemoteComputerFailure("permission", serverMessage ?: "Mac 拒绝了此操作；请在 Mac 的远程访问设置中允许。")
+            403 -> when (json.optString("code")) {
+                "accessibility_denied" -> RemoteComputerFailure("accessibility",
+                    serverMessage ?: "Mac 还没有授予辅助功能权限；请在 Mac 的「系统设置 → 隐私与安全性 → 辅助功能」打开 Moze。")
+                "control_revoked", "control_disabled", "control_unavailable" -> RemoteComputerFailure("control_revoked",
+                    serverMessage ?: "控制权限已在 Mac 上撤销；请在 Mac 的「远程访问」设置中重新允许本机控制。")
+                "client_upgrade_required" -> RemoteComputerFailure("unsupported",
+                    serverMessage ?: "请在手机上更新 Moze 后再使用这台 Mac 的桌面权限。")
+                "view_revoked", "file_revoked", "exec_revoked" -> RemoteComputerFailure("permission",
+                    serverMessage ?: "Mac 的远程访问设置尚未允许这项操作。")
+                else -> RemoteComputerFailure("permission", serverMessage ?: "Mac 拒绝了此操作；请在 Mac 的远程访问设置中允许。")
+            }
             404 -> RemoteComputerFailure("unsupported", serverMessage ?: "Mac 上的 Companion 版本不支持此操作（HTTP 404）。")
             426 -> RemoteComputerFailure("unsupported", "Mac 要求先更新 Moze 客户端才能继续。")
             in 500..599 -> RemoteComputerFailure("failed", serverMessage ?: "Mac 工作区暂不可用（HTTP ${reply.code}）。")
@@ -1331,6 +1835,7 @@ internal object RemoteComputerLink {
             ?: throw RemoteComputerFailure("expired", "本机保存的配对凭据不可读，请重新扫码配对。")
         val fp = recordFingerprint(record)
         var lastFailure: RemoteComputerFailure? = null
+        var certFailure: RemoteComputerFailure? = null
         for (candidate in candidateBases(context, record)) {
             val allowPinnedRemote = isPinnedRemoteHost(record, candidate)
             val connection = try {
@@ -1363,7 +1868,8 @@ internal object RemoteComputerLink {
                 return ReplyBytes(code, bytes, headers, text)
             } catch (ssl: SSLException) {
                 if (isFingerprintMismatch(ssl)) {
-                    throw RemoteComputerFailure("failed", "Mac 安全证书已变更，请在 Mac 刷新二维码后重新扫码配对。")
+                    certFailure = RemoteComputerFailure("certificate_changed", "Mac 安全证书已变更，请先在 Mac 核实身份后重新扫码配对。")
+                    continue
                 }
                 lastFailure = RemoteComputerFailure("offline", "Mac 安全连接建立失败；请确认同一 Wi-Fi 且 Mac 在线。")
             } catch (_: SocketTimeoutException) {
@@ -1374,14 +1880,18 @@ internal object RemoteComputerLink {
                 connection.disconnect()
             }
         }
-        throw lastFailure ?: RemoteComputerFailure("offline", "连不上这台 Mac。")
+        throw certFailure ?: lastFailure ?: RemoteComputerFailure("offline", "连不上这台 Mac。")
     }
 
     private fun failureFor(code: Int, json: JSONObject): RemoteComputerFailure {
         val serverMessage = json.optString("error").ifBlank { json.optString("message") }.ifBlank { null }
         return when (code) {
             401 -> RemoteComputerFailure("revoked", serverMessage ?: "配对已在 Mac 上撤销，请重新扫码配对。")
-            403 -> RemoteComputerFailure("permission", serverMessage ?: "Mac 拒绝了这项操作。")
+            403 -> when (json.optString("code")) {
+                "client_upgrade_required" -> RemoteComputerFailure("unsupported",
+                    serverMessage ?: "请在手机上更新 Moze 后再使用这台 Mac 的桌面权限。")
+                else -> RemoteComputerFailure("permission", serverMessage ?: "Mac 拒绝了这项操作。")
+            }
             404 -> RemoteComputerFailure("unsupported", serverMessage ?: "Mac 上的 Companion 版本不支持这个操作。")
             426 -> RemoteComputerFailure("unsupported", "Mac 要求先更新 Moze 客户端。")
             in 500..599 -> RemoteComputerFailure("failed", serverMessage ?: "Mac 工作区暂不可用（HTTP ${code}）。")
@@ -1433,7 +1943,7 @@ internal object RemoteComputerLink {
         } catch (ssl: SSLException) {
             Log.w("RemoteComputerLink", "candidate $base failed for $path: SSLException ${ssl.message}")
             if (isFingerprintMismatch(ssl)) {
-                throw RemoteComputerFailure("failed", "Mac 安全证书已变更，请重新扫描 Mac 二维码配对。")
+                throw RemoteComputerFailure("certificate_changed", "Mac 安全证书已变更，请先在 Mac 核实身份后重新扫码配对。")
             }
             if (requestSent && !idempotent) {
                 throw RemoteComputerFailure("offline", "请求已发送到 Mac，但网络中断或超时，未自动重试以避免重复执行。", mayHaveReachedServer = true)
@@ -1470,6 +1980,7 @@ internal object RemoteComputerLink {
         val fp = recordFingerprint(record)
         val idempotent = isIdempotentMethod(method)
         var lastFailure: RemoteComputerFailure? = null
+        var certFailure: RemoteComputerFailure? = null
         for (candidate in candidateBases(context, record)) {
             val allowPinnedRemote = isPinnedRemoteHost(record, candidate)
             val connection = try {
@@ -1516,7 +2027,8 @@ internal object RemoteComputerLink {
                 return ReplyBytes(code, bytes, headers, text)
             } catch (ssl: SSLException) {
                 if (isFingerprintMismatch(ssl)) {
-                    throw RemoteComputerFailure("failed", "Mac 安全证书已变更，请在 Mac 刷新二维码后重新扫码配对。")
+                    certFailure = RemoteComputerFailure("certificate_changed", "Mac 安全证书已变更，请先在 Mac 核实身份后重新扫码配对。")
+                    continue
                 }
                 if (requestSent && !idempotent) {
                     throw RemoteComputerFailure("offline", "请求已发送到 Mac，但网络中断或超时，未自动重试以避免重复执行。", mayHaveReachedServer = true)
@@ -1536,7 +2048,7 @@ internal object RemoteComputerLink {
                 connection.disconnect()
             }
         }
-        throw lastFailure ?: RemoteComputerFailure("offline", "连不上这台 Mac。")
+        throw certFailure ?: lastFailure ?: RemoteComputerFailure("offline", "连不上这台 Mac。")
     }
 
     private fun openConnection(
@@ -1584,6 +2096,7 @@ internal object RemoteComputerLink {
             readTimeout = if (allowStreamingZeroTimeout && readTimeoutMs == 0) 0 else readTimeoutMs.coerceAtLeast(3_000)
             instanceFollowRedirects = false
             setRequestProperty("accept", accept)
+            setRequestProperty(CLIENT_CAPABILITIES_HEADER, CLIENT_CAPABILITIES_VERSION.toString())
             if (token != null) setRequestProperty("authorization", "Bearer $token")
             if (hasBody) {
                 doOutput = true
@@ -1679,6 +2192,7 @@ internal object RemoteComputerLink {
         token: String,
         readTimeoutMs: Int = 10_000,
         dispatch: AssistantMacDispatch? = null,
+        updateAddress: Boolean = true,
     ): Reply {
         val computerId = record.optString("id")
         val netMode = currentNetMode(context)
@@ -1704,6 +2218,7 @@ internal object RemoteComputerLink {
         }
         val fp = recordFingerprint(record)
         var lastFailure: RemoteComputerFailure? = null
+        var certFailure: RemoteComputerFailure? = null
         for (candidate in bases) {
             val allowPinnedRemote = isPinnedRemoteHost(record, candidate)
             try {
@@ -1719,15 +2234,26 @@ internal object RemoteComputerLink {
                     beforeSend = dispatch?.let { { checkDispatch(context, record, it) } },
                 )
                 if (computerId.isNotEmpty()) offlineUntilMs.remove(computerId)
-                if (reply.code in 200..299) rememberAddress(context, record, candidate)
+                if (updateAddress && reply.code in 200..299) rememberAddress(context, record, candidate)
                 return reply
             } catch (failure: RemoteComputerFailure) {
+                if (failure.state == "certificate_changed") {
+                    certFailure = failure
+                    continue
+                }
                 if (failure.state != "offline" || (failure.mayHaveReachedServer && !isIdempotentMethod(method))) {
                     if (computerId.isNotEmpty() && failure.state != "offline") offlineUntilMs.remove(computerId)
                     throw failure
                 }
                 lastFailure = failure
             }
+        }
+        if (certFailure != null) {
+            if (computerId.isNotEmpty()) {
+                assistantGrant(context)?.takeIf { it.macId == computerId }?.let { revokeIfCurrent(context, it) }
+                PhoneCollaboration.pause(context, computerId)
+            }
+            throw certFailure
         }
         if (computerId.isNotEmpty()) {
             offlineUntilMs[computerId] = System.currentTimeMillis() + OFFLINE_COOLDOWN_MS
@@ -1887,11 +2413,40 @@ internal object RemoteComputerLink {
         val reason = parse(body).optString("code")
         return when (reason) {
             "pairing_not_open" -> "电脑尚未开启手机配对。请在电脑端设置 → 设备 → 手机和平板中开启手机链接。"
-            "pairing_code_wrong" -> "配对码错误或已过期，请在电脑端重新生成。"
+            "pairing_code_wrong" -> "配对码无效、已过期或已被使用，请在电脑端重新生成。"
             "pairing_too_many" -> "尝试次数过多，电脑已关闭本次配对，请生成新码。"
             "pairing_device_limit" -> "电脑的已配对设备数量已满，请先在电脑设备页移除旧设备。"
             else -> "电脑拒绝了配对请求（HTTP $status）。请确认配对仍有效并检查电脑端状态。"
         }
+    }
+
+    private fun pairingKindForReply(status: Int, code: String): String = when (code) {
+        "pairing_expired", "pairing_code_expired" -> "code_expired"
+        "pairing_code_used", "pairing_already_used", "pairing_replayed" -> "code_used"
+        "pairing_code_wrong", "pairing_code_invalid" -> "code_wrong"
+        "pairing_not_open", "pairing_too_many", "pairing_device_limit",
+        "pairing_bad_request", "pairing_failed" -> "host_rejected"
+        "client_upgrade_required" -> "client_too_old"
+        else -> if (status == 426) "client_too_old" else "host_rejected"
+    }
+
+    private fun pairingKindFor(failure: RemoteComputerFailure): String = when {
+        failure.state == "certificate_changed" || failure.message.contains("安全证书") -> "certificate_changed"
+        failure.state == "offline" &&
+            (failure.message.contains("无网络") || failure.message.contains("移动流量")) ->
+            "network_unavailable"
+        failure.state == "offline" -> "host_not_found"
+        failure.state == "unsupported" -> "client_too_old"
+        else -> "host_rejected"
+    }
+
+    fun pairingFailureCode(error: Throwable): String {
+        val kind = when (error) {
+            is PairingFailureException -> error.kind
+            is RemoteComputerFailure -> pairingKindFor(error)
+            else -> if (error.message?.contains("安全证书") == true) "certificate_changed" else "unknown"
+        }
+        return "pairing_$kind"
     }
 
     /** Reads the optional desktop object from `GET /api/companion/endpoints`. */

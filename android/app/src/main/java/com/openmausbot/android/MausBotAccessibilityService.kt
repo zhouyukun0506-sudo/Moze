@@ -122,53 +122,64 @@ class MausBotAccessibilityService : AccessibilityService() {
      */
     private fun pausedByUser(): Boolean {
         if (AgentTaskTracker.current().state == AgentTaskTracker.State.PAUSED) return true
-        // The :app process writes the store too; agree with it so both
+        // The :harness process writes the store too; agree with it so both
         // processes report the same thing.
         return try {
             AgentTaskStore.read(applicationContext).state == AgentTaskTracker.State.PAUSED
-        } catch (t: Throwable) {
-            false
+        } catch (_: Throwable) {
+            true // unknown durable state: fail closed
+        }
+    }
+
+    /** Durable task state is authoritative across :harness and :app. */
+    private fun taskStateWire(): String {
+        val memory = AgentTaskTracker.current().state
+        val stored = try {
+            AgentTaskStore.read(applicationContext).state
+        } catch (_: Throwable) {
+            null
+        }
+        if (memory == AgentTaskTracker.State.PAUSED || stored == AgentTaskTracker.State.PAUSED) return "paused"
+        return when {
+            stored != null && stored != AgentTaskTracker.State.IDLE -> stored.wire
+            memory != AgentTaskTracker.State.IDLE -> memory.wire
+            stored != null -> stored.wire
+            else -> memory.wire
         }
     }
 
     private class Guard(val blocked: Boolean, val reason: String)
 
-    private fun guard(needPasswordScan: Boolean, displayId: Int = android.view.Display.DEFAULT_DISPLAY): Guard {
-        if (pausedByUser()) {
-            return Guard(true, "blocked_by_safety_policy: paused")
-        }
-        val task = AgentTaskTracker.current()
-        if (!task.active) {
-            // Idle service: observation stays allowed (an explicit MCP call is
-            // operator intent); gesture callers stamp task activity via the
-            // bridge, so this is a pass-through rather than a refusal.
-            return Guard(false, "idle")
-        }
-        val keyguard = try {
-            (getSystemService(KEYGUARD_SERVICE) as? android.app.KeyguardManager)?.isKeyguardLocked == true
+    private fun guard(
+        needPasswordScan: Boolean,
+        displayId: Int = android.view.Display.DEFAULT_DISPLAY,
+        expectedPackage: String? = null,
+        checkScreen: Boolean = true,
+    ): Guard {
+        val paused = try {
+            pausedByUser()
         } catch (_: Throwable) {
-            false
+            null
         }
-        if (keyguard) {
-            return Guard(true, "blocked_by_safety_policy: keyguard locked")
+        val keyguard: Boolean? = try {
+            (getSystemService(KEYGUARD_SERVICE) as? android.app.KeyguardManager)?.isKeyguardLocked
+        } catch (_: Throwable) {
+            null
         }
         val root = rootFor(displayId)
-        if (root == null) {
-            // The display's content cannot be read (permission dialogs,
-            // some secure screens hide it). Fail closed for gestures: never
-            // tap into a screen the AI cannot see.
-            if (needPasswordScan) {
-                return Guard(true, "blocked_by_safety_policy: active window cannot be verified")
-            }
-            return Guard(false, "no-window")
-        }
-        val pkg = root.packageName?.toString().orEmpty()
-        if (isSensitivePackage(pkg)) {
-            return Guard(true, "blocked_by_safety_policy: sensitive screen ($pkg)")
-        }
-        if (needPasswordScan && treeHasPasswordNode(root, 0)) {
-            return Guard(true, "blocked_by_safety_policy: password field on screen")
-        }
+        val refusal = AutomationPolicy.guardRefusal(
+            paused = paused,
+            taskState = taskStateWire(),
+            keyguardLocked = keyguard,
+            rootAvailable = root != null,
+            rootPackage = root?.packageName?.toString(),
+            hasPasswordField = root != null && treeHasPasswordNode(root, 0),
+            requireActiveTask = needPasswordScan,
+            expectedPackage = expectedPackage,
+            checkScreen = checkScreen,
+        )
+        if (refusal != null) return Guard(true, refusal)
+        val pkg = root?.packageName?.toString().orEmpty()
         // Focused overlay windows only: the status bar / IME layers are always
         // present and must not block; a focused SystemUI window (keyguard,
         // pulled-down shade) or a permission dialog must.
@@ -177,7 +188,7 @@ class MausBotAccessibilityService : AccessibilityService() {
                 if (!window.isActive && !window.isFocused) continue
                 val windowRoot = window.root ?: continue
                 val windowPkg = windowRoot.packageName?.toString().orEmpty()
-                if (windowPkg.isNotBlank() && windowPkg != pkg && isSensitivePackage(windowPkg)) {
+                if (windowPkg.isNotBlank() && windowPkg != pkg && AutomationPolicy.isSensitivePackage(windowPkg)) {
                     return Guard(true, "blocked_by_safety_policy: sensitive overlay ($windowPkg)")
                 }
             }
@@ -185,13 +196,7 @@ class MausBotAccessibilityService : AccessibilityService() {
         return Guard(false, pkg)
     }
 
-    private fun isSensitivePackage(pkg: String): Boolean {
-        if (pkg.isBlank()) return false
-        for (entry in SENSITIVE_PACKAGES) if (pkg == entry) return true
-        val lower = pkg.lowercase()
-        for (keyword in SENSITIVE_KEYWORDS) if (lower.contains(keyword)) return true
-        return false
-    }
+    private fun isSensitivePackage(pkg: String): Boolean = AutomationPolicy.isSensitivePackage(pkg)
 
     private fun treeHasPasswordNode(node: AccessibilityNodeInfo?, depth: Int): Boolean {
         if (node == null || depth > 14) return false
@@ -212,7 +217,9 @@ class MausBotAccessibilityService : AccessibilityService() {
     fun uiTree(displayId: Int): JSONObject = uiTree("", DEFAULT_MAX_NODES, displayId)
 
     fun uiTree(query: String, maxNodes: Int, displayId: Int = android.view.Display.DEFAULT_DISPLAY): JSONObject {
-        val checked = guard(needPasswordScan = false)
+        // Observation checks the same lock/sensitive/password rules as input;
+        // idle is not an exemption.
+        val checked = guard(needPasswordScan = true, displayId = displayId)
         if (checked.blocked) throw SecurityException(checked.reason)
         val root = rootFor(displayId) ?: throw IllegalStateException("No active window on display $displayId.")
         val nodes = JSONArray()
@@ -221,8 +228,8 @@ class MausBotAccessibilityService : AccessibilityService() {
         val trimmedQuery = query.trim()
         val budget = maxNodes.coerceIn(20, MAX_NODES_LIMIT)
         val snap = Snap(
-            text = root.text?.toString().orEmpty(),
-            cd = root.contentDescription?.toString().orEmpty(),
+            text = if (root.isPassword) "" else root.text?.toString().orEmpty(),
+            cd = if (root.isPassword) "" else root.contentDescription?.toString().orEmpty(),
             vid = root.viewIdResourceName?.substringAfter('/').orEmpty(),
             cls = root.className?.toString().orEmpty(),
             clickable = root.isClickable,
@@ -295,8 +302,8 @@ class MausBotAccessibilityService : AccessibilityService() {
         if (!bounds.intersects(screen.left, screen.top, screen.right, screen.bottom)) return
         budget[0] -= 1
         val snap = Snap(
-            text = node.text?.toString().orEmpty(),
-            cd = node.contentDescription?.toString().orEmpty(),
+            text = if (node.isPassword) "" else node.text?.toString().orEmpty(),
+            cd = if (node.isPassword) "" else node.contentDescription?.toString().orEmpty(),
             vid = node.viewIdResourceName?.substringAfter('/').orEmpty(),
             cls = node.className?.toString().orEmpty(),
             clickable = node.isClickable,
@@ -354,9 +361,9 @@ class MausBotAccessibilityService : AccessibilityService() {
                 put("bounds", JSONArray()
                     .put(snap.bounds.left).put(snap.bounds.top)
                     .put(snap.bounds.width()).put(snap.bounds.height()))
-                if (snap.text.isNotBlank()) put("text", snap.text.take(160))
-                if (snap.hoisted.isNotBlank()) put("text", snap.hoisted.take(160))
-                if (snap.cd.isNotBlank()) put("cd", snap.cd.take(160))
+                if (!snap.password && snap.text.isNotBlank()) put("text", snap.text.take(160))
+                if (!snap.password && snap.hoisted.isNotBlank()) put("text", snap.hoisted.take(160))
+                if (!snap.password && snap.cd.isNotBlank()) put("cd", snap.cd.take(160))
                 if (snap.vid.isNotBlank()) put("vid", snap.vid)
                 if (snap.cls.isNotBlank()) put("cls", snap.cls.substringAfterLast('.'))
                 if (snap.clickable || snap.editable) {
@@ -581,8 +588,8 @@ class MausBotAccessibilityService : AccessibilityService() {
 
     private fun findBySelector(node: AccessibilityNodeInfo?, text: String, viewId: String, depth: Int): AccessibilityNodeInfo? {
         if (node == null || depth > MAX_DEPTH) return null
-        val nodeText = node.text?.toString().orEmpty()
-        val nodeDesc = node.contentDescription?.toString().orEmpty()
+        val nodeText = if (node.isPassword) "" else node.text?.toString().orEmpty()
+        val nodeDesc = if (node.isPassword) "" else node.contentDescription?.toString().orEmpty()
         val nodeVid = node.viewIdResourceName?.substringAfter('/').orEmpty()
         if (viewId.isNotBlank() && nodeVid == viewId) return node
         if (text.isNotBlank() && (nodeText.contains(text, ignoreCase = true) || nodeDesc.contains(text, ignoreCase = true))) return node
@@ -777,12 +784,20 @@ class MausBotAccessibilityService : AccessibilityService() {
     }
 
     fun launchApp(packageName: String, appName: String, maxSettleMs: Long = 1_200, displayId: Int = android.view.Display.DEFAULT_DISPLAY): JSONObject {
-        val checked = guard(needPasswordScan = false, displayId)
+        // Launching is not input on the current screen, but it still must not
+        // happen while paused or with an unknown task state.
+        val checked = guard(needPasswordScan = false, displayId, checkScreen = false)
         if (checked.blocked) throw SecurityException(checked.reason)
         val target = when {
-            packageName.isNotBlank() -> packageName
+            packageName.isNotBlank() -> packageName.trim()
             appName.isNotBlank() -> resolveAppByName(appName)
             else -> throw IllegalArgumentException("packageName or appName is required.")
+        }
+        if (!AutomationPolicy.validPackageName(target)) {
+            throw IllegalArgumentException("Invalid package name: $target")
+        }
+        if (packageManager.getLaunchIntentForPackage(target) == null) {
+            throw IllegalArgumentException("No launchable app: $target")
         }
         val onMain = displayId == android.view.Display.DEFAULT_DISPLAY
         if (onMain) {
@@ -934,6 +949,9 @@ class MausBotAccessibilityService : AccessibilityService() {
         val text = args.optString("text").trim()
         val viewId = args.optString("viewId").trim()
         val packageName = args.optString("packageName").trim()
+        if (packageName.isNotEmpty() && !AutomationPolicy.validPackageName(packageName)) {
+            throw IllegalArgumentException("Invalid package name: $packageName")
+        }
         if (text.isEmpty() && viewId.isEmpty() && packageName.isEmpty()) {
             throw IllegalArgumentException("text, viewId or packageName is required.")
         }

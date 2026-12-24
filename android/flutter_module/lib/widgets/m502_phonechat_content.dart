@@ -100,6 +100,8 @@ class _PhoneContentState extends State<MozePairedMessageContent> {
         pairedPhone: true,
         previewOnly: preview,
         messageId: widget.messageId,
+        cardIndex: slot,
+        persistState: false,
         rev: 0,
         root: spec,
         onPress: (_, __) async {
@@ -220,10 +222,13 @@ class _PeerTableBudget {
   }
 
   void beforeNormalize(Map raw) {
-    final kind = '${raw['kind'] ?? raw['type']}'.trim().toLowerCase();
+    final target = raw['spec'] is Map ? raw['spec'] as Map : raw;
+    final kind = '${target['kind'] ?? target['type'] ?? raw['kind'] ?? raw['type']}'
+        .trim()
+        .toLowerCase();
     // Reject map-row expansion before the shared normalizer allocates it.
     if (const {'table', 'grid', 'spreadsheet'}.contains(kind)) {
-      _checkShape(raw);
+      _checkShape(target);
     }
   }
 
@@ -282,6 +287,14 @@ Map<String, Object?>? _validatedSpec(String body, _PeerTableBudget tables) {
   void validate(Map node) {
     final kind = node['kind'];
     final type = node['type'];
+    if (kind == 'answer') {
+      final blocks = node['blocks'];
+      if (blocks is! List || blocks.length > 64) throw const FormatException();
+      for (final block in blocks) {
+        if (block is! Map || block['kind'] == 'answer') throw const FormatException();
+        validate(block);
+      }
+    }
     if (kind == 'progress') numeric(node, ['percent']);
     if (type == 'Progress') {
       numeric(node, ['value']);
@@ -316,7 +329,10 @@ Map<String, Object?>? _validatedSpec(String body, _PeerTableBudget tables) {
         for (final p in data) {
           if (p != null &&
               p is! num &&
-              !(p is List && p.length > 1 && p[1] is num)) {
+              !(p is List &&
+                  p.length > 1 &&
+                  (p[0] == null || p[0] is num) &&
+                  p[1] is num)) {
             throw const FormatException();
           }
         }
@@ -343,7 +359,10 @@ Map<String, Object?>? _validatedSpec(String body, _PeerTableBudget tables) {
         numeric(marker, ['x', 'y']);
       }
     }
-    if (kind == 'function' || kind == 'math-explorer' || kind == 'formula') {
+    if (kind == 'function' ||
+        kind == 'math-explorer' ||
+        kind == 'formula' ||
+        kind == 'visual') {
       for (final bounds in [node, node['plot']].whereType<Map>()) {
         numeric(bounds,
             ['xMin', 'xMax', 'yMin', 'yMax', 'xmin', 'xmax', 'ymin', 'ymax']);
@@ -354,6 +373,44 @@ Map<String, Object?>? _validatedSpec(String body, _PeerTableBudget tables) {
             throw const FormatException();
           }
         }
+      }
+    }
+    if (kind == 'visual') {
+      for (final listKey in [
+        'curves',
+        'functions',
+        'points',
+        'keyPoints',
+        'segments',
+        'lines',
+        'polygons',
+        'circles',
+        'vectors',
+        'forces',
+        'intervals',
+        'regions',
+        'signs',
+        'angles',
+        'rightAngles',
+        'shade',
+        'shaded',
+        'integrals',
+        'tangents',
+      ]) {
+        final v = node[listKey];
+        if (v is List && v.length > 64) throw const FormatException();
+      }
+      for (final exprKey in ['expr', 'expression', 'formula', 'fn']) {
+        final expr = node[exprKey];
+        if (expr is String && expr.length > 512) {
+          throw const FormatException();
+        }
+      }
+    }
+    if (kind == 'study-steps') {
+      final steps = node['steps'];
+      if (steps is List && steps.length > 32) {
+        throw const FormatException();
       }
     }
     if (node['children'] case final List children) {

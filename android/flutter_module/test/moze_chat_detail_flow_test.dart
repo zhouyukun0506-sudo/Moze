@@ -162,7 +162,13 @@ void main() {
     expect(find.text('Local preview'), findsOneWidget);
     final field = find.byType(TextField).last;
     await t.enterText(field, 'My draft.');
-    await t.tap(find.text('Retry'));
+    if (find.text('Retry').evaluate().isNotEmpty) {
+      await t.tap(find.text('Retry'));
+    } else {
+      await t.tap(find.text('More'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Retry in composer'));
+    }
     await t.pumpAndSettle();
     expect(find.text('Add to your draft?'), findsOneWidget);
     await t.tap(find.text('Cancel'));

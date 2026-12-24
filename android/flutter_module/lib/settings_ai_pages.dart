@@ -72,9 +72,10 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
     if (!_local || !mounted) return false;
     try {
       if (await _modelWorkspace() == 'local' && mounted) return true;
-    } catch (_) {
-      // Workspace lookup failed. Never infer local ownership from a timeout.
-    }
+    } catch (e, st) {
+          // Workspace lookup failed. Never infer local ownership from a timeout.
+          mozeLog.warn('settings_ai_pages', 'caught exception in settings_ai_pages._modelWorkspace', e, st);
+        }
     if (mounted) {
       _notice('Workspace changed. Refreshing the catalog.', '工作区已变化，正在刷新目录。');
       await _load();
@@ -172,7 +173,10 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
         _recent = recent;
         _tracking = true;
       });
-    } catch (_) {/* Read-only catalogs remain usable. */}
+    } catch (e, st) {
+          /* Read-only catalogs remain usable. */
+          mozeLog.warn('settings_ai_pages', 'caught exception in settings_ai_pages.setState', e, st);
+        }
   }
 
   Future<void> _remember(MozeModelRef model, {bool star = false}) async {
@@ -618,7 +622,7 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
       return;
     }
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    final target = await Navigator.of(context).push<String>(MaterialPageRoute(
+    final target = await Navigator.of(context).push<String>(MozePageRoute(
         builder: (_) => _AiProviderPage(engine: engine, scope: _scope)));
     if (!mounted) return;
     await _load();
@@ -657,9 +661,23 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
                 for (final e in modes.entries)
                   _choiceRow(e.value, e.key == _frequency,
                       () => Navigator.pop(ctx, e.key)),
+                const Divider(height: 16),
+                SimpleDialogOption(
+                  key: const ValueKey('iui-preview-examples'),
+                  onPressed: () => Navigator.pop(ctx, '__preview__'),
+                  child: Row(children: [
+                    const AppIcon(Icons.visibility_outlined, size: 20),
+                    const SizedBox(width: 12),
+                    Expanded(child: Text(t('Preview examples', '查看示例'))),
+                  ]),
+                ),
               ],
             ));
     if (!mounted || selected == null || _busy) return;
+    if (selected == '__preview__') {
+      await showIuiExamplesSheet(context);
+      return;
+    }
     setState(() => _saving = true);
     try {
       if (_scope != 'local' || _scope != await _modelWorkspace()) {
@@ -687,12 +705,12 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
     switch (action) {
       case _ModelAction.local:
         await Navigator.of(context).push<void>(
-            MaterialPageRoute(builder: (_) => const LocalLlmPage()));
+            MozePageRoute(builder: (_) => const LocalLlmPage()));
         if (mounted) await _load();
       case _ModelAction.cards:
         await _cards();
       case _ModelAction.layout:
-        await Navigator.of(context).push<void>(MaterialPageRoute(
+        await Navigator.of(context).push<void>(MozePageRoute(
             builder: (_) => MozeLayoutEditorPage(pageId: 'models')));
         if (mounted) setState(() {});
       case _ModelAction.export:
@@ -1154,7 +1172,10 @@ class _AiProviderPageState extends State<_AiProviderPage> {
           mounted) {
         return true;
       }
-    } catch (_) {/* Fail closed if the active workspace cannot be verified. */}
+    } catch (e, st) {
+          /* Fail closed if the active workspace cannot be verified. */
+          mozeLog.warn('settings_ai_pages', 'caught exception in settings_ai_pages._modelWorkspace', e, st);
+        }
     if (mounted) {
       setState(() {
         _providerMissing = true;
@@ -1198,92 +1219,171 @@ class _AiProviderPageState extends State<_AiProviderPage> {
   }
 
   Future<void> _addPoolKey() async {
-    var label = '';
-    var key = '';
-    var baseUrl = '';
-    final payload = await showDialog<Map<String, String>>(
+    final labelCtl = TextEditingController();
+    final keyCtl = TextEditingController();
+    final baseUrlCtl = TextEditingController();
+    String? formError;
+    var saving = false;
+    Map<String, Object?>? added;
+    final submitted = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          scrollable: true,
-          title: Text(_text(context, 'Add backup API key', '添加备用 API 密钥')),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                autofocus: true,
-                decoration: InputDecoration(
-                    labelText: _text(context, 'Label', '备注名称（如 备用号 1）')),
-                onChanged: (v) => setDialogState(() => label = v.trim()),
+        builder: (dialogContext, setDialogState) {
+          Future<void> submit() async {
+            if (saving) return;
+            final labelIssue = MozeCredentialRules.keyLabel(labelCtl.text,
+                optional: true);
+            final keyIssue = MozeCredentialRules.apiKey(keyCtl.text);
+            final urlIssue = MozeCredentialRules.serviceUrl(
+              baseUrlCtl.text,
+              optional: true,
+              maxLength: MozeCredentialRules.maxPoolBaseUrlLength,
+            );
+            final issue = labelIssue ?? keyIssue ?? urlIssue;
+            if (issue != null) {
+              setDialogState(() => formError =
+                  MozeCredentialRules.issueText(issue, t));
+              return;
+            }
+            setDialogState(() {
+              saving = true;
+              formError = null;
+            });
+            if (!await _checkScope()) {
+              if (dialogContext.mounted) {
+                setDialogState(() {
+                  saving = false;
+                  formError = t('Workspace changed. Reopen the provider.',
+                      '工作区已变化，请重新打开服务商。');
+                });
+              }
+              return;
+            }
+            final labelText = labelCtl.text.trim();
+            final key = keyCtl.text.trim();
+            final baseUrl = baseUrlCtl.text.trim();
+            try {
+              final res = await _native.invokeMapMethod<String, Object?>(
+                'addProviderKey',
+                {
+                  'instanceId': _engine['instanceId'],
+                  if (_poolSection != null) 'section': _poolSection,
+                  'label': labelText.isEmpty ? 'Backup key' : labelText,
+                  'key': key,
+                  if (baseUrl.isNotEmpty) 'baseUrl': baseUrl,
+                  'activate': false,
+                },
+              );
+              if (!mounted) return;
+              if (!await _checkScope()) {
+                if (dialogContext.mounted) {
+                  setDialogState(() {
+                    saving = false;
+                    formError = t('Workspace changed. Reopen the provider.',
+                        '工作区已变化，请重新打开服务商。');
+                  });
+                }
+                return;
+              }
+              added = res;
+              if (dialogContext.mounted) Navigator.pop(dialogContext, true);
+            } catch (_) {
+              if (dialogContext.mounted) {
+                setDialogState(() {
+                  saving = false;
+                  formError = t(
+                    'Could not add this key. Your entry was kept; check it and try again.',
+                    '密钥添加失败，已保留输入，请检查后重试。',
+                  );
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text(_text(dialogContext, 'Add backup API key', '添加备用 API 密钥')),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  key: const ValueKey('pool-key-label'),
+                  controller: labelCtl,
+                  autofocus: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  smartDashesType: SmartDashesType.disabled,
+                  maxLength: MozeCredentialRules.maxKeyLabelLength,
+                  decoration: InputDecoration(
+                      labelText:
+                          _text(dialogContext, 'Label', '备注名称（如 备用号 1）')),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  key: const ValueKey('pool-key-value'),
+                  controller: keyCtl,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  smartDashesType: SmartDashesType.disabled,
+                  autofillHints: const [],
+                  keyboardType: TextInputType.visiblePassword,
+                  textInputAction: TextInputAction.done,
+                  maxLength: MozeCredentialRules.maxApiKeyLength,
+                  decoration: InputDecoration(
+                    labelText: _text(dialogContext, 'API key', 'API 密钥'),
+                    errorText: formError,
+                    errorMaxLines: 3,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  key: const ValueKey('pool-key-base-url'),
+                  controller: baseUrlCtl,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  enableIMEPersonalizedLearning: false,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  smartDashesType: SmartDashesType.disabled,
+                  autofillHints: const [],
+                  keyboardType: TextInputType.url,
+                  decoration: InputDecoration(
+                      labelText: _text(dialogContext, 'Base URL (optional)',
+                          '自定义接口地址（可选）')),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                key: const ValueKey('pool-key-cancel'),
+                onPressed: saving ? null : () => Navigator.pop(dialogContext),
+                child: Text(_text(dialogContext, 'Cancel', '取消')),
               ),
-              const SizedBox(height: 8),
-              TextField(
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: InputDecoration(
-                    labelText: _text(context, 'API key', 'API 密钥')),
-                onChanged: (v) => setDialogState(() => key = v.trim()),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                decoration: InputDecoration(
-                    labelText:
-                        _text(context, 'Base URL (optional)', '自定义接口地址（可选）')),
-                onChanged: (v) => setDialogState(() => baseUrl = v.trim()),
+              FilledButton(
+                key: const ValueKey('pool-key-submit'),
+                onPressed: saving ? null : () => unawaited(submit()),
+                child: Text(_text(dialogContext, 'Add', '添加')),
               ),
             ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: Text(_text(context, 'Cancel', '取消')),
-            ),
-            FilledButton(
-              onPressed: key.isEmpty
-                  ? null
-                  : () => Navigator.pop(dialogContext, {
-                        'label': label.isEmpty ? 'Backup key' : label,
-                        'key': key,
-                        'baseUrl': baseUrl,
-                      }),
-              child: Text(_text(context, 'Add', '添加')),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
-    if (payload == null || !mounted || !await _checkScope()) return;
+    _disposeControllersSoon([labelCtl, keyCtl, baseUrlCtl]);
+    if (submitted != true || !mounted) return;
     setState(() => _saving = true);
     try {
-      final res = await _native.invokeMapMethod<String, Object?>(
-        'addProviderKey',
-        {
-          'instanceId': _engine['instanceId'],
-          if (_poolSection != null) 'section': _poolSection,
-          'label': payload['label'],
-          'key': payload['key'],
-          if ((payload['baseUrl'] ?? '').isNotEmpty)
-            'baseUrl': payload['baseUrl'],
-          'activate': false,
-        },
-      );
-      if (!mounted || !await _checkScope()) return;
-      if (res?['provider'] is Map) {
-        setState(() =>
-            _keyPool = Map<String, Object?>.from(res!['provider'] as Map));
+      final provider = added?['provider'];
+      if (provider is Map) {
+        setState(() => _keyPool = Map<String, Object?>.from(provider));
       } else {
         await _loadKeyPool();
       }
       if (mounted) await _refreshProvider(fresh: true);
-    } on PlatformException {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content:
-                  Text(_text(context, 'Could not add this key.', '密钥添加失败。'))),
-        );
-      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -1382,43 +1482,85 @@ class _AiProviderPageState extends State<_AiProviderPage> {
   }
 
   Future<void> _editKey() async {
-    var value = '';
-    final key = await showDialog<String>(
+    final controller = TextEditingController();
+    String? formError;
+    var saving = false;
+    final saved = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          scrollable: true,
-          title: Text(_text(context, 'API key', 'API 密钥')),
-          content: TextField(
-            autofocus: true,
-            obscureText: true,
-            autocorrect: false,
-            enableSuggestions: false,
-            keyboardType: TextInputType.visiblePassword,
-            textInputAction: TextInputAction.done,
-            maxLength: 512,
-            decoration: InputDecoration(labelText: '${_engine['keyLabel']}'),
-            onChanged: (input) => setDialogState(() => value = input.trim()),
-            onSubmitted: (_) {
-              if (value.isNotEmpty) Navigator.pop(dialogContext, value);
-            },
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: Text(_text(context, 'Cancel', '取消')),
+        builder: (dialogContext, setDialogState) {
+          Future<void> submit() async {
+            if (saving) return;
+            final issue = MozeCredentialRules.apiKey(controller.text);
+            if (issue != null) {
+              setDialogState(() =>
+                  formError = MozeCredentialRules.issueText(issue, t));
+              return;
+            }
+            setDialogState(() {
+              saving = true;
+              formError = null;
+            });
+            final error = await _persistKey(controller.text.trim());
+            if (!dialogContext.mounted) return;
+            if (error == null) {
+              Navigator.pop(dialogContext, true);
+            } else {
+              setDialogState(() {
+                saving = false;
+                formError = error;
+              });
+            }
+          }
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text(_text(dialogContext, 'API key', 'API 密钥')),
+            content: TextField(
+              key: const ValueKey('provider-key-input'),
+              controller: controller,
+              autofocus: true,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              smartQuotesType: SmartQuotesType.disabled,
+              smartDashesType: SmartDashesType.disabled,
+              autofillHints: const [],
+              keyboardType: TextInputType.visiblePassword,
+              textInputAction: TextInputAction.done,
+              maxLength: MozeCredentialRules.maxApiKeyLength,
+              decoration: InputDecoration(
+                labelText: '${_engine['keyLabel']}',
+                errorText: formError,
+                errorMaxLines: 3,
+              ),
+              onSubmitted: (_) => unawaited(submit()),
             ),
-            FilledButton(
-              onPressed: value.isEmpty
-                  ? null
-                  : () => Navigator.pop(dialogContext, value),
-              child: Text(_text(context, 'Save', '保存')),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                key: const ValueKey('provider-key-cancel'),
+                onPressed:
+                    saving ? null : () => Navigator.pop(dialogContext),
+                child: Text(_text(dialogContext, 'Cancel', '取消')),
+              ),
+              FilledButton(
+                key: const ValueKey('provider-key-save'),
+                onPressed: saving ? null : () => unawaited(submit()),
+                child: Text(_text(dialogContext, 'Save', '保存')),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (key != null && mounted) await _updateKey(key);
+    _disposeControllersSoon([controller]);
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(t('API key configured', 'API 密钥已配置')),
+      ));
+      await _loadKeyPool();
+    }
   }
 
   Future<void> _removeKey() async {
@@ -1434,13 +1576,24 @@ class _AiProviderPageState extends State<_AiProviderPage> {
             child: Text(_text(context, 'Cancel', '取消')),
           ),
           TextButton(
+            key: const ValueKey('provider-key-remove-confirm'),
             onPressed: () => Navigator.pop(context, true),
             child: Text(_text(context, 'Remove', '移除')),
           ),
         ],
       ),
     );
-    if (confirmed == true && mounted) await _updateKey(null);
+    if (confirmed != true || !mounted) return;
+    setState(() => _saving = true);
+    try {
+      final error = await _persistKey(null);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(error ?? t('API key removed', 'API 密钥已移除')),
+      ));
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   Future<ModelRow?> _readProvider({required bool fresh}) async {
@@ -1480,42 +1633,58 @@ class _AiProviderPageState extends State<_AiProviderPage> {
     }
   }
 
-  Future<void> _updateKey(String? key) async {
-    if (_saving || !await _checkScope() || _saving) return;
+  /// Saves or clears one provider key. Returns a localized failure message
+  /// without echoing the key, or null when the provider state was confirmed.
+  Future<String?> _persistKey(String? key) async {
+    if (!await _checkScope()) {
+      return t('Workspace changed. Reopen the provider.', '工作区已变化，请重新打开服务商。');
+    }
     setState(() => _saving = true);
     try {
       await _native.invokeMethod<void>(
         key == null ? 'clearAiProviderKey' : 'saveAiProviderKey',
         {'instanceId': _engine['instanceId'], if (key != null) 'value': key},
       ).timeout(const Duration(seconds: 25));
-      if (!await _checkScope()) return;
+      if (!await _checkScope()) {
+        return t('Workspace changed. Reopen the provider.', '工作区已变化，请重新打开服务商。');
+      }
       // Never claim success from a local toggle or echo a key for comparison.
       var confirmed = false;
       for (var attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) {
           await Future<void>.delayed(const Duration(milliseconds: 800));
         }
-        if (!mounted) return;
-        final matched = await _readProvider(fresh: attempt == 0);
-        if (!mounted || matched == null) return;
-        confirmed = matched['keyConfigured'] == (key != null);
-        if (confirmed && (key == null || _maps(matched['options']).isNotEmpty))
-          break;
+        if (!mounted) {
+          return t('Key update unconfirmed. Refresh to check.',
+              '密钥更新未确认，请刷新核对。');
+        }
+        try {
+          final matched = await _readProvider(fresh: attempt == 0);
+          if (!mounted || matched == null) {
+            return t('Key update unconfirmed. Refresh to check.',
+                '密钥更新未确认，请刷新核对。');
+          }
+          confirmed = matched['keyConfigured'] == (key != null);
+          if (confirmed && (key == null || _maps(matched['options']).isNotEmpty)) {
+            break;
+          }
+        } catch (e, st) {
+          // Keep retrying a short confirmation window; never surface raw errors.
+          mozeLog.warn('settings_ai_pages', 'caught exception in settings_ai_pages._maps', e, st);
+        }
       }
-      if (!mounted) return;
-      if (!confirmed) throw const FormatException();
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(key != null
-            ? t('API key configured', 'API 密钥已配置')
-            : t('API key removed', 'API 密钥已移除')),
-      ));
-      await _loadKeyPool();
+      if (!mounted) return null;
+      if (!confirmed) {
+        return t('Key update unconfirmed. Refresh to check.',
+            '密钥更新未确认，请刷新核对。');
+      }
+      return null;
+    } on PlatformException {
+      return t('Key update failed. Your entry was kept.',
+          '密钥保存失败，已保留输入。');
     } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(
-            t('Key update unconfirmed. Refresh to check.', '密钥更新未确认，请刷新核对。')),
-      ));
+      return t('Key update failed. Your entry was kept.',
+          '密钥保存失败，已保留输入。');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -1535,7 +1704,7 @@ class _AiProviderPageState extends State<_AiProviderPage> {
     if (!mounted) return;
     if (defaultTargetPlatform == TargetPlatform.android) {
       await Navigator.of(context).push<void>(
-          MaterialPageRoute(builder: (_) => EngineSetupPage(engine: _engine)));
+          MozePageRoute(builder: (_) => EngineSetupPage(engine: _engine)));
       if (mounted && !localSetup) await _refreshProvider();
       return;
     }

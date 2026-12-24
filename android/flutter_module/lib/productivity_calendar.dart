@@ -435,7 +435,7 @@ class _MozeRunCalendarState extends State<MozeRunCalendar> {
       showDragHandle: true,
       constraints: BoxConstraints(
           maxWidth: 520, maxHeight: MediaQuery.sizeOf(context).height * .82),
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       builder: (context) {
         final colors = Theme.of(context).colorScheme;
         Widget line(String title, String value, {Color? dot}) => Padding(
@@ -459,7 +459,7 @@ class _MozeRunCalendarState extends State<MozeRunCalendar> {
                           child:
                               Text(title, style: MozeStyle.metadata(context))),
                     ]),
-                  SelectableText(value,
+                  MozeSelectableText(value,
                       style: MozeStyle.time(context).copyWith(
                           fontWeight: FontWeight.w600,
                           color: colors.onSurface,
@@ -505,9 +505,47 @@ class _MozeRunCalendarState extends State<MozeRunCalendar> {
                     (run['threadId'] as String).isNotEmpty)
                   Padding(
                       padding: const EdgeInsets.only(top: 16),
-                      child: FilledButton(
-                          onPressed: () => Navigator.pop(context, true),
-                          child: Text(_t('Open result', '打开结果')))),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton(
+                              onPressed: () => Navigator.pop(context, true),
+                              child: Text(_t('Open result', '打开结果'))),
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              await MozeFollowUpReminderStore.shared
+                                  .ensureLoaded();
+                              if (!context.mounted) return;
+                              final bot = '${run['botId'] ?? ''}';
+                              final thr = '${run['threadId'] ?? ''}';
+                              final runId = '${run['id'] ?? run['runId'] ?? ''}';
+                              await showModalBottomSheet<MozeFollowUpReminder>(
+                                context: context,
+                                isScrollControlled: true,
+                                showDragHandle: true,
+                                builder: (_) => MozeSetReminderSheet(
+                                  store: MozeFollowUpReminderStore.shared,
+                                  workspace: widget.workspace.scope,
+                                  deviceId: widget.workspace.computerId ?? 'local',
+                                  targetKind: MozeReminderTargetKind.routineRun,
+                                  source: MozeSourceRef(
+                                    workspace: widget.workspace.scope,
+                                    deviceId: widget.workspace.computerId ?? 'local',
+                                    botId: bot.isEmpty ? null : bot,
+                                    threadId: thr.isEmpty ? null : thr,
+                                    runId: runId.isEmpty ? null : runId,
+                                    displayTitle: entry.title,
+                                  ),
+                                  defaultTitle: entry.title,
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.alarm_add_outlined, size: 18),
+                            label: Text(_t('Remind me', '稍后提醒')),
+                          ),
+                        ],
+                      )),
               ],
             ]));
       },
@@ -582,12 +620,28 @@ class _MozeRunCalendarState extends State<MozeRunCalendar> {
                     color: Theme.of(context).colorScheme.onSurfaceVariant),
                 onTap: () => _details(e)),
           ],
+          const SizedBox(height: 12),
+          MozeReminderListSection(
+            store: MozeFollowUpReminderStore.shared,
+            includeFuture: true,
+            onOpenReminder: (rem) {
+              MozeFollowUpReminderStore.shared.markArrived(rem.reminderId);
+              if (!mounted) return;
+              Navigator.pop(context, {
+                'botId': rem.source.botId ?? '',
+                'threadId': rem.source.threadId ?? '',
+                'runId': rem.source.runId ?? '',
+                'messageId': rem.source.messageId ?? '',
+                'reminderId': rem.reminderId,
+              });
+            },
+          ),
         ]);
   }
 
   @override
   Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < 810 ||
+    final narrow = !usesMozeDesktop(MediaQuery.sizeOf(context).width) ||
         MediaQuery.textScalerOf(context).scale(14) > 18;
     return Scaffold(
       appBar: settingsPageBar(context,

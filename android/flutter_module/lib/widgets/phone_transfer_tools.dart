@@ -14,6 +14,7 @@ import 'moze_anchored_menu.dart';
 import 'moze_primitives.dart';
 import 'moze_product_motion.dart';
 import 'phone_delivery_queue.dart';
+import '../moze_selectable_text.dart';
 
 final _identifier = RegExp(r'^[a-zA-Z0-9_-]{1,120}$');
 final _photoId = RegExp(
@@ -486,7 +487,7 @@ class PhoneTransferToolsState extends State<PhoneTransferTools> {
           for (final row in rows)
             Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: SelectableText(row)),
+                child: MozeSelectableText(row)),
         ]));
   }
 
@@ -545,7 +546,7 @@ class PhoneTransferToolsState extends State<PhoneTransferTools> {
           if (text.isNotEmpty)
             Padding(
                 padding: const EdgeInsets.only(top: 12),
-                child: SelectableText(text)),
+                child: MozeSelectableText(text)),
         ]),
         action: t('Send', '发送'));
     if (preview != true || !active() || !widget.enabled || _composing) return;

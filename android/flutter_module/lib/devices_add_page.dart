@@ -12,14 +12,20 @@ import 'widgets/mobile_access_badge.dart';
 
 import 'app_icon.dart';
 import 'computer_workspace_page.dart';
+import 'connection_preflight.dart';
+import 'device_contact.dart';
 import 'primary_core.dart';
 import 'workspace_scope.dart';
+import 'widgets/assistant_compute_route.dart';
 import 'widgets/paired_phone_panel.dart';
 import 'widgets/phone_relay_page.dart';
 import 'moze_selectable_text.dart';
 import 'remote_desktop_page.dart';
 import 'widgets/moze_remote_theme_guard.dart';
 import 'widgets/moze_product_components.dart';
+import 'widgets/moze_connection_preflight.dart';
+import 'widgets/moze_device_contact.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
 
@@ -53,7 +59,8 @@ class DeviceAddPage extends StatefulWidget {
   State<DeviceAddPage> createState() => _DeviceAddPageState();
 }
 
-class _DeviceAddPageState extends State<DeviceAddPage> {
+class _DeviceAddPageState extends State<DeviceAddPage>
+    with WidgetsBindingObserver {
   final TextEditingController _computerAddress = TextEditingController();
   final TextEditingController _computerCode = TextEditingController();
   final _codeFocus = FocusNode();
@@ -66,10 +73,18 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
   bool _phoneAccessEnabled = false;
   bool _phoneAccessBusy = false;
   bool _phoneAccessTls = false;
+  String _phoneAccessProtocol = 'disabled';
+  bool _phoneAccessListening = false;
+  bool _phoneAccessTlsRequired = false;
+  String? _phoneAccessTlsError;
+  bool _phoneAccessTlsIdentityChanged = false;
+  bool _reverifyTlsBusy = false;
   String? _phoneAccessAddress;
   String? _phoneAccessFingerprint;
   Map<String, Object?> _hostDesktop = const {};
   String? _computerMessage;
+  MozePairingFailure? _pairingFailure;
+  String? _preflightBusyId;
   String? _phoneAccessError;
   List<Map<String, Object?>> _computers = const [];
   List<Map<String, Object?>> _discovered = const [];
@@ -82,6 +97,10 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
   String _scope = 'admin';
   Timer? _discoveryTimer;
   Timer? _pairingTimer;
+  Timer? _offerCountdownTimer;
+  final Stopwatch _offerClock = Stopwatch();
+  final Map<String, int> _offerInitialRemainingMs = <String, int>{};
+  int _offerClockAnchorMs = 0;
   String? _watchRef;
   String? _pairingMessage;
   int _watchLimit = 0;
@@ -96,6 +115,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_load());
     unawaited(_loadPhoneAccessState());
     unawaited(_loadComputerConnections());
@@ -109,13 +129,72 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(_refresh());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _discoveryTimer?.cancel();
+    _offerCountdownTimer?.cancel();
     _stopWatching();
     _computerAddress.dispose();
     _computerCode.dispose();
     _codeFocus.dispose();
     super.dispose();
+  }
+
+  void _syncOfferCountdowns(List<Map<String, Object?>> offers) {
+    _offerInitialRemainingMs.clear();
+    if (!_offerClock.isRunning) {
+      _offerClock.start();
+    }
+    _offerClockAnchorMs = _offerClock.elapsedMilliseconds;
+    var hasExpiry = false;
+    final clientNow = DateTime.now().millisecondsSinceEpoch;
+    for (final offer in offers) {
+      final id = '${offer['id'] ?? ''}';
+      if (id.isEmpty) continue;
+      final explicit = (offer['remainingMs'] as num?)?.toInt();
+      final serverNow = (offer['serverNow'] as num?)?.toInt();
+      final expiresAt = (offer['expiresAt'] as num?)?.toInt() ?? 0;
+      int? remaining;
+      if (explicit != null && explicit >= 0) {
+        remaining = explicit;
+      } else if (expiresAt > 0 && serverNow != null && serverNow > 0) {
+        remaining = (expiresAt - serverNow).clamp(0, 86400000);
+      } else if (expiresAt > 0) {
+        remaining = (expiresAt - clientNow).clamp(0, 86400000);
+      }
+      if (remaining != null) {
+        _offerInitialRemainingMs[id] = remaining;
+        hasExpiry = true;
+      }
+    }
+    _offerCountdownTimer?.cancel();
+    _offerCountdownTimer = null;
+    if (hasExpiry && mounted) {
+      _offerCountdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || _offers.isEmpty) {
+          _offerCountdownTimer?.cancel();
+          _offerCountdownTimer = null;
+          return;
+        }
+        setState(() {});
+      });
+    }
+  }
+
+  int? _remainingOfferSeconds(Map<String, Object?> offer) {
+    final id = '${offer['id'] ?? ''}';
+    final initial = _offerInitialRemainingMs[id];
+    if (initial == null) return null;
+    final elapsed = _offerClock.elapsedMilliseconds - _offerClockAnchorMs;
+    final leftMs = (initial - elapsed).clamp(0, 86400000);
+    return (leftMs / 1000).ceil();
   }
 
   void _stopWatching() {
@@ -160,16 +239,36 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
   void _applyPhoneAccess(Map<String, Object?> state, {bool poll = false}) {
     _phoneAccessSupported = state['supported'] == true || _mac;
     _phoneAccessEnabled = state['enabled'] == true;
-    _phoneAccessTls = state['tls'] == true || state['endToEndEncrypted'] == true;
+    final tls = state['tls'] == true || state['endToEndEncrypted'] == true;
+    _phoneAccessTls = tls;
+    _phoneAccessProtocol = state['protocol'] is String
+        ? state['protocol'] as String
+        : (_phoneAccessEnabled
+            ? (tls ? 'https' : 'http')
+            : 'disabled');
+    _phoneAccessListening = state['listening'] is bool
+        ? state['listening'] as bool
+        : (_phoneAccessEnabled && state['ready'] != false);
+    _phoneAccessTlsRequired = state['tlsRequired'] == true;
+    final rawTlsError = state['tlsError'];
+    _phoneAccessTlsError = rawTlsError is String && rawTlsError.trim().isNotEmpty
+        ? rawTlsError.trim()
+        : null;
+    _phoneAccessTlsIdentityChanged = state['tlsIdentityChanged'] == true;
     _phoneAccessAddress = state['address'] as String?;
     _phoneAccessFingerprint = state['tlsFingerprint'] as String?;
     final desktop = state['desktop'];
     if (!poll && desktop is Map) {
       _hostDesktop = Map<String, Object?>.from(desktop);
     }
-    _phoneAccessError = state['ready'] == false && _phoneAccessEnabled
-        ? _t(context, 'No local network address is available.', '未找到可用的局域网地址。')
-        : null;
+    final tlsBlocked =
+        _phoneAccessEnabled && !_phoneAccessListening && _phoneAccessTlsError != null;
+    _phoneAccessError = tlsBlocked
+        ? _t(context, 'Remote device access is disabled: ${_phoneAccessTlsError}',
+            '远程设备访问已停用：${_phoneAccessTlsError}')
+        : (_phoneAccessEnabled && state['ready'] == false && _phoneAccessListening
+            ? _t(context, 'No local network address is available.', '未找到可用的局域网地址。')
+            : null);
     if (!_mac) return;
     _phones = PairedPhone.read(state);
     _registryUnavailable = _phoneAccessEnabled &&
@@ -296,6 +395,116 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
     }
   }
 
+  Future<void> _changePhoneCapability(
+      PairedPhone phone, String capability, bool allowed) async {
+    if (!_mac ||
+        _changingPhone ||
+        _phoneAccessBusy ||
+        !_phoneAccessEnabled ||
+        _registryUnavailable ||
+        _phones?.any((p) => p.id == phone.id) != true) {
+      return;
+    }
+    _readEpoch++;
+    _pairingTimer?.cancel();
+    setState(() => _changingPhone = true);
+    try {
+      final response = await _frontend.invokeMapMethod<String, Object?>(
+          'setPairedPhoneCapability', {
+        'id': phone.id,
+        'capability': capability,
+        'allowed': allowed,
+      });
+      if (!mounted) return;
+      if (response?['ok'] != true || response?['id'] != phone.id) {
+        _notice(_t(context, 'Permission change was not confirmed.', '权限变更未得到确认。'));
+        return;
+      }
+      await _loadPhoneAccessState();
+      if (!mounted) return;
+      _notice(allowed
+          ? _t(context, 'Permission allowed', '已允许该权限')
+          : _t(context, 'Permission revoked', '已撤销该权限'));
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _notice(error.message ??
+            _t(context, 'Could not update this permission.', '无法更新这项权限。'));
+        await _loadPhoneAccessState();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _changingPhone = false);
+        _scheduleStatus();
+      }
+    }
+  }
+
+  Future<void> _checkPhoneAccess() async {
+    if (_phoneAccessBusy || _changingPhone) return;
+    await _loadPhoneAccessState();
+    if (!mounted) return;
+    final zh = Localizations.localeOf(context)
+        .languageCode
+        .toLowerCase()
+        .startsWith('zh');
+    if (_registryUnavailable || _phones == null) {
+      _notice(zh ? '暂时无法读取 Mac 手机连接状态。' : 'Mac phone connection status is unavailable.');
+      return;
+    }
+    if (!_phoneAccessEnabled) {
+      _notice(zh ? '手机连接当前关闭。' : 'Phone connection is off.');
+      return;
+    }
+    final rows = _phones!;
+    final live = rows.where((p) => p.connected && !p.pending).length;
+    _notice(zh
+        ? '已核对：${_phoneAccessListening ? '监听中' : '监听未就绪'} · 已配对 ${rows.length} 台，其中在线 $live 台。'
+        : 'Checked: ${_phoneAccessListening ? 'listening' : 'listener not ready'} · ${rows.length} paired, $live online.');
+  }
+
+  Future<void> _reverifyTls() async {
+    if (!_mac || _reverifyTlsBusy || !_phoneAccessEnabled) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(_t(dialogContext, 'Confirm phones re-paired?', '确认已重新配对？')),
+        content: Text(_t(
+          dialogContext,
+          'Clearing this notice does not make phones trust the new certificate automatically. Only dismiss it after affected phones have scanned a new QR code or been removed from this Mac.',
+          '清除此提示不会让旧手机自动信任新证书。请确认受影响的手机都已重新扫码配对或已从此 Mac 移除，然后再清除提示。',
+        )),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(_t(dialogContext, 'Cancel', '取消')),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-reverify-companion-tls'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(_t(dialogContext, 'Confirm & clear', '确认已重配')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _reverifyTlsBusy = true);
+    try {
+      await _frontend.invokeMethod<void>('reverifyCompanionTls');
+      if (!mounted) return;
+      await _loadPhoneAccessState();
+      if (!mounted) return;
+      _notice(_t(context, 'TLS notice cleared after re-pairing confirmation', '已确认重配并清除证书变更提示'));
+    } on PlatformException catch (error) {
+      if (mounted) {
+        _notice(error.message ??
+            _t(context, 'Could not record the certificate verification.', '无法记录证书核验。'));
+      }
+    } finally {
+      if (mounted) setState(() => _reverifyTlsBusy = false);
+    }
+  }
+
   Future<void> _setPhoneAccess(bool enabled) async {
     if (_phoneAccessBusy || _changingPhone || _creating || _busyOffer != null) {
       return;
@@ -334,7 +543,34 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       final rows =
           await _frontend.invokeListMethod<Object?>('getComputerConnections');
       if (!mounted) return;
-      setState(() => _computers = _maps(rows));
+      final mapped = _maps(rows);
+      final trace = MozeDeviceContactTrace.instance;
+      final now = DateTime.now();
+      trace.retainOnly([
+        for (final row in mapped)
+          if (row['online'] == true &&
+              '${row['state'] ?? ''}' != 'revoked' &&
+              '${row['state'] ?? ''}' != 'expired')
+            '${row['id'] ?? ''}',
+      ]);
+      for (final row in mapped) {
+        if (row['online'] == true) trace.markContact('${row['id'] ?? ''}', now);
+      }
+      final enabled = mapped.where((row) => row['assistantEnabled'] == true).length;
+      setState(() {
+        if (enabled > 1) {
+          _computers = [
+            for (final row in mapped) {...row, 'assistantEnabled': false},
+          ];
+          _computerMessage = _t(
+            context,
+            'Access state could not be verified. Refresh before trying again.',
+            '授权状态未能核实，请刷新后重试。',
+          );
+        } else {
+          _computers = mapped;
+        }
+      });
     } on PlatformException catch (error) {
       if (mounted) setState(() => _computerMessage = error.message);
     }
@@ -347,9 +583,10 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
           await _frontend.invokeListMethod<Object?>('getDiscoveredComputers');
       if (!mounted) return;
       setState(() => _discovered = _maps(rows));
-    } catch (_) {
-      // Discovery is best-effort on LAN; silent if unsupported in mock tests.
-    }
+    } catch (e, st) {
+          // Discovery is best-effort on LAN; silent if unsupported in mock tests.
+          mozeLog.warn('devices_add_page', 'caught exception in devices_add_page._maps', e, st);
+        }
   }
 
   Future<void> _refresh() async {
@@ -376,6 +613,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
     }
     setState(() {
       _computerConnecting = true;
+      _pairingFailure = null;
       _computerMessage =
           _t(context, 'Connecting and verifying the pairing…', '正在连接并验证配对…');
     });
@@ -392,6 +630,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       if (!mounted) return;
       if (codeOverride == null) _computerCode.clear();
       setState(() {
+        _pairingFailure = null;
         _computerMessage = _t(context,
             'Computer connected. Pairing was verified.', '电脑已连接，配对凭证已验证。');
         if (row != null) {
@@ -404,15 +643,54 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       await _loadComputerConnections();
     } on PlatformException catch (error) {
       if (mounted) {
-        setState(() => _computerMessage = error.message ??
-            _t(
-                context,
-                'Connection failed. Check the address and pairing code.',
-                '连接失败，请检查地址和配对码。'));
+        final failure = MozePairingFailure.fromCode(error.code);
+        final zh = Localizations.localeOf(context)
+            .languageCode
+            .toLowerCase()
+            .startsWith('zh');
+        setState(() {
+          _pairingFailure = failure;
+          _computerMessage = failure.kind == MozePairingFailureKind.unknown
+              ? (error.message ??
+                  _t(
+                      context,
+                      'Connection failed. Check the address and pairing code.',
+                      '连接失败，请检查地址和配对码。'))
+              : failure.message(zh);
+        });
       }
     } finally {
       if (mounted) setState(() => _computerConnecting = false);
     }
+  }
+
+  Future<void> _checkComputerConnection(Map<String, Object?> computer) async {
+    final id = '${computer['id'] ?? ''}';
+    if (id.isEmpty || _preflightBusyId != null) return;
+    setState(() => _preflightBusyId = id);
+    MozeConnectionPreflight? report;
+    try {
+      final raw = await _frontend.invokeMapMethod<String, Object?>(
+          'checkComputerConnection', {'id': id});
+      if (!mounted) return;
+      report = MozeConnectionPreflight.fromBridge(raw);
+      if (raw == null) {
+        setState(() => _computerMessage = _t(
+            context,
+            'This host cannot run the read-only connection check yet.',
+            '当前宿主暂不能完成只读连接检查。'));
+      }
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      report = MozeConnectionPreflight.fromBridge(null);
+      setState(() => _computerMessage = error.message ??
+          _t(context, 'Connection check could not finish.',
+              '连接自检未能完成。'));
+    } finally {
+      if (mounted) setState(() => _preflightBusyId = null);
+    }
+    if (!mounted || report == null) return;
+    await showMozeConnectionPreflight(context, preflight: report);
   }
 
   Future<void> _pairDiscoveredMac(Map<String, Object?> discovered) async {
@@ -435,6 +713,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
     if (_computerConnecting || _scanningQr) return;
     setState(() {
       _scanningQr = true;
+      _pairingFailure = null;
       _computerMessage = null;
     });
     try {
@@ -450,6 +729,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
           'connectComputerQr', {'link': link});
       if (!mounted) return;
       setState(() {
+        _pairingFailure = null;
         _computerMessage = _t(
             context,
             'Mac paired. The connection is limited to your trusted local network.',
@@ -464,9 +744,19 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       await _loadComputerConnections();
     } on PlatformException catch (error) {
       if (mounted) {
-        setState(() => _computerMessage = error.message ??
-            _t(context, 'QR pairing failed. Scan a current Moze Mac QR.',
-                '二维码配对失败，请扫描当前有效的 Mac Moze 二维码。'));
+        final failure = MozePairingFailure.fromCode(error.code);
+        final zh = Localizations.localeOf(context)
+            .languageCode
+            .toLowerCase()
+            .startsWith('zh');
+        setState(() {
+          _pairingFailure = failure;
+          _computerMessage = failure.kind == MozePairingFailureKind.unknown
+              ? (error.message ??
+                  _t(context, 'QR pairing failed. Scan a current Moze Mac QR.',
+                      '二维码配对失败，请扫描当前有效的 Mac Moze 二维码。'))
+              : failure.message(zh);
+        });
       }
     } finally {
       if (mounted) {
@@ -523,25 +813,118 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
 
   bool _changingGrant = false;
 
-  Future<void> _shareWithAssistant(Map<String, Object?> computer, bool enabled) async {
-    if (_changingGrant) return;
+  void _applyAssistantPeers(List<AssistantMacPeer> peers) {
+    final selectedId = peers.where((m) => m.selected).firstOrNull?.id;
+    _computers = [
+      for (final item in _computers)
+        {
+          ...item,
+          'assistantEnabled': selectedId != null && item['id'] == selectedId,
+        },
+    ];
+  }
+
+  Future<void> _setContinuationHandoff(
+      Map<String, Object?> computer, bool enabled) async {
+    if (_changingGrant || defaultTargetPlatform != TargetPlatform.android) return;
     final id = computer['id'];
-    if (enabled && (id is! String || id.isEmpty)) return;
-    setState(() => _changingGrant = true);
+    if (id is! String || id.isEmpty) return;
+    setState(() {
+      _changingGrant = true;
+      _computerMessage = null;
+    });
     try {
-      await _frontend.invokeMethod<void>('setAssistantMac', {'id': enabled ? id : null});
+      await _frontend.invokeMapMethod<String, Object?>(
+        'setComputerHandoffAccess',
+        {'id': id, 'allowed': enabled},
+      );
       if (!mounted) return;
       setState(() {
         _computers = [
           for (final item in _computers)
-            {...item, 'assistantEnabled': enabled && item['id'] == id},
+            item['id'] == id
+                ? {...item, 'continuationHandoffAccess': enabled}
+                : item,
         ];
-        _computerMessage = enabled
-            ? _t(context, 'Only this Mac is shared with the assistant.', '仅允许助手操作这台 Mac。')
-            : _t(context, 'Assistant access is off.', '已关闭助手访问。');
       });
-    } on PlatformException catch (error) {
-      if (mounted) setState(() => _computerMessage = error.message ?? error.code);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _computerMessage = _t(
+              context,
+              'Could not update continuation handoff setting.',
+              '无法更新跨端接力开关。',
+            ));
+      }
+    } finally {
+      if (mounted) setState(() => _changingGrant = false);
+    }
+  }
+
+  Future<void> _shareWithAssistant(Map<String, Object?> computer, bool enabled) async {
+    if (_changingGrant || defaultTargetPlatform != TargetPlatform.android) return;
+    final id = computer['id'];
+    if (id is! String || id.isEmpty) return;
+    setState(() {
+      _changingGrant = true;
+      _computerMessage = null;
+    });
+    try {
+      final scope = await WorkspaceScope.capture();
+      if (!mounted) return;
+      if (scope == null || !scope.isLocal || scope.nativeEpoch == null || !scope.isCurrent) {
+        setState(() => _computerMessage = _t(context,
+            'Open this phone’s workspace to manage access.', '请切到本机工作区管理授权。'));
+        return;
+      }
+      final fresh = await readAssistantMacPeers(scope);
+      if (!mounted) return;
+      final previous = fresh.where((m) => m.selected).firstOrNull;
+      final target = fresh.where((m) => m.id == id).firstOrNull;
+      if (enabled && (target == null || !target.available)) {
+        setState(() {
+          _applyAssistantPeers(fresh);
+          _computerMessage = _t(context,
+              'This Mac is unavailable. Reconnect or pair again before allowing access.',
+              '这台 Mac 当前不可用，请重新连接或重新配对后再授权。');
+        });
+        return;
+      }
+      final next = enabled ? target : null;
+      final outcome = await applyAssistantMacGrantChange(
+        context: context,
+        scope: scope,
+        previous: previous,
+        next: next,
+      );
+      if (!mounted) return;
+      if (outcome.peers == null) {
+        await _loadComputerConnections();
+        if (!mounted) return;
+        setState(() => _computerMessage = outcome.notice ??
+            _t(context, 'Access status unknown. Refresh before trying again.',
+                '授权状态待核实，请刷新后查看。'));
+        return;
+      }
+      final actual = outcome.peers!.where((m) => m.selected).firstOrNull;
+      setState(() {
+        _applyAssistantPeers(outcome.peers!);
+        if (outcome.notice != null) {
+          _computerMessage = outcome.notice;
+        } else if (actual == null) {
+          _computerMessage = _t(context, 'Assistant access is off.', '已关闭助手访问。');
+        } else {
+          _computerMessage = _t(context, 'Only this Mac is shared with the assistant.',
+              '仅允许助手操作这台 Mac。');
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      await _loadComputerConnections();
+      if (mounted) {
+        setState(() => _computerMessage = _t(context,
+            'Could not verify the paired Macs. Refresh and try again.',
+            '无法核实已配对的 Mac，请刷新后重试。'));
+      }
     } finally {
       if (mounted) setState(() => _changingGrant = false);
     }
@@ -555,8 +938,8 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
         title: Text(_t(context, 'Disconnect computer?', '断开电脑连接？')),
         content: Text(_t(
             context,
-            'This removes the saved credential from this phone. To revoke the device completely, remove it in the Mac companion device settings.',
-            '这会从本机删除已保存凭据。要彻底撤销设备，请在 Mac 伴侣应用的设备设置中移除此手机。')),
+            'Removes the saved credential on this phone only so this phone stops connecting to that Mac. Your local workspace, drafts, saved files and other paired devices stay untouched. To revoke access from the Mac host too, remove this phone in the Mac’s device settings.',
+            '仅删除本机保存的配对凭据，停止本机与该 Mac 的连接。本机工作区、草稿、已保存文件以及其他已配对设备均不受影响。若要从 Mac 宿主彻底撤销，请在 Mac 设备设置中移除此手机。')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -571,6 +954,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
     try {
       await _frontend
           .invokeMethod<void>('disconnectComputer', {'id': computer['id']});
+      MozeDeviceContactTrace.instance.clear('${computer['id'] ?? ''}');
       if (!mounted) return;
       setState(() {
         _computers =
@@ -605,6 +989,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       setState(() {
         _host = '${payload?['host'] ?? ''}';
         _offers = _maps(payload?['offers']);
+        _syncOfferCountdowns(_offers);
         if (_offers.isNotEmpty) _watch(_offers.first);
         _error = payload?['error'] as String?;
         _loading = false;
@@ -643,6 +1028,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
             offer,
             if (!_mac) ..._offers.where((item) => '${item['id']}' != '${offer['id']}'),
           ];
+          _syncOfferCountdowns(_offers);
           _watch(offer);
         });
         _notice(_t(context, 'Pairing code created', '已创建配对码'));
@@ -675,7 +1061,8 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       setState(() {
         if (_watchRef == offer['pairingRef']) _stopWatching();
         _offers = _offers.where((item) => '${item['id']}' != id).toList();
-        _pairingMessage = null;
+        _syncOfferCountdowns(_offers);
+        _pairingMessage = _t(context, 'Pairing code cancelled. Create a new code to pair.', '已取消配对码；如需配对请重新生成。');
       });
       _notice(_t(context, 'Pairing code cancelled', '已取消配对码'));
     } on PlatformException catch (error) {
@@ -770,6 +1157,8 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                 busy: _changingPhone || _phoneAccessBusy,
                 onRefresh: () => unawaited(_loadPhoneAccessState()),
                 onChange: (phone, name) => unawaited(_changePhone(phone, name)),
+                onSetCapability: (phone, capability, allowed) =>
+                    unawaited(_changePhoneCapability(phone, capability, allowed)),
               ),
             const SizedBox(height: 12),
             _macDesktopCard(context),
@@ -797,6 +1186,12 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
             _phoneAccessFingerprint!.length >= 12)
         ? _phoneAccessFingerprint!.substring(0, 12)
         : null;
+    final protocol = _phoneAccessProtocol;
+    final listening = _phoneAccessListening;
+    final tlsActive = listening && protocol == 'https';
+    final plainHttp = listening && protocol == 'http';
+    final tlsBlocked =
+        _phoneAccessEnabled && !listening && _phoneAccessTlsError != null;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -807,9 +1202,11 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
             children: [
               Row(mainAxisSize: MainAxisSize.min, children: [
                 AppIcon(
-                  _phoneAccessTls
+                  tlsActive
                       ? Icons.verified_user_outlined
-                      : Icons.wifi_tethering,
+                      : tlsBlocked
+                          ? Icons.gpp_bad_outlined
+                          : Icons.wifi_tethering,
                   color: _phoneAccessEnabled
                       ? scheme.primary
                       : scheme.onSurfaceVariant,
@@ -821,27 +1218,123 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                       style: Theme.of(context).textTheme.titleMedium),
                 ),
               ]),
-              if (_phoneAccessEnabled && _phoneAccessTls)
+              if (_phoneAccessEnabled && listening)
                 MozeStatusLabel(
-                  _t(context, 'TLS Pinned', 'TLS 指纹加密'),
-                  icon: Icons.lock_outline,
-                  tone: MozeTone.active,
+                  tlsActive
+                      ? _t(context, 'TLS Pinned', 'TLS 指纹加密')
+                      : _t(context, 'Unencrypted HTTP', '未加密 HTTP'),
+                  icon: tlsActive
+                      ? Icons.lock_outline
+                      : Icons.no_encryption_gmailerrorred,
+                  tone: tlsActive ? MozeTone.active : MozeTone.attention,
+                ),
+              if (_phoneAccessEnabled && !listening)
+                MozeStatusLabel(
+                  _t(context, 'Listener off', '监听已停用'),
+                  icon: Icons.block,
+                  tone: MozeTone.error,
                 ),
             ],
           ),
           const SizedBox(height: 6),
           Text(
-            _phoneAccessTls
+            tlsBlocked
                 ? _t(
                     context,
-                    'Open on the same trusted Wi‑Fi over TLS with certificate fingerprint pinning. Pair once via QR or 6-digit code.',
-                    '仅在同一可信 Wi‑Fi 下开放直连，已启用自签名 TLS 与证书指纹校验，扫码或输入 6 位配对码即可加密连接。')
-                : _t(
-                    context,
-                    'Makes this Mac available on the same trusted Wi‑Fi. Pairing is required.',
-                    '仅在同一可信 Wi‑Fi 开放此电脑，仍需扫码配对，不会启用公网中继。'),
+                    'Remote device access is disabled because the encrypted listener could not start. Local work on this Mac still works. Check the desktop app or restart phone access; plaintext HTTP is never used when TLS is required.',
+                    '加密监听未能启动，远程设备访问已停用。Mac 本机工作不受影响；请检查桌面应用或重新开启手机连接，要求 TLS 时不会降级为明文 HTTP。')
+                : tlsActive
+                    ? _t(
+                        context,
+                        'Open on the same trusted Wi‑Fi over TLS with certificate fingerprint pinning. Pair once via QR or 6-digit code.',
+                        '仅在同一可信 Wi‑Fi 下开放直连，已启用自签名 TLS 与证书指纹校验，扫码或输入 6 位配对码即可加密连接。')
+                    : plainHttp
+                        ? _t(
+                            context,
+                            'Phone access is using unencrypted HTTP on this network. Use it only on a trusted Wi‑Fi or turn on TLS on the Mac.',
+                            '当前手机连接在此网络上使用未加密的 HTTP。仅限可信 Wi‑Fi，或请在 Mac 上启用 TLS。')
+                        : _t(
+                            context,
+                            'Makes this Mac available on the same trusted Wi‑Fi. Pairing is required.',
+                            '仅在同一可信 Wi‑Fi 开放此电脑，仍需扫码配对，不会启用公网中继。'),
             style: Theme.of(context).textTheme.bodySmall,
           ),
+          if (tlsBlocked && _phoneAccessTlsError != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(8)),
+              child: Text(
+                _t(context, 'TLS error: $_phoneAccessTlsError',
+                    'TLS 错误：$_phoneAccessTlsError'),
+                key: const ValueKey('phone-access-tls-error'),
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: scheme.onErrorContainer),
+              ),
+            ),
+          ],
+          if (_phoneAccessEnabled && _phoneAccessTlsIdentityChanged) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                  color: scheme.errorContainer,
+                  borderRadius: BorderRadius.circular(8)),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _t(
+                          context,
+                          'The TLS certificate changed. Phones that pinned the old certificate must verify the new identity or pair again.',
+                          'TLS 证书已变更。固定旧证书的手机需要核验新身份或重新配对。'),
+                      key: const ValueKey('phone-access-tls-identity'),
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onErrorContainer),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(spacing: 8, runSpacing: 6, children: [
+                      FilledButton.icon(
+                        key: const ValueKey('recreate-pairing-after-tls'),
+                        onPressed: !_phoneAccessEnabled ||
+                                !listening ||
+                                _creating ||
+                                _phoneAccessBusy ||
+                                _changingPhone ||
+                                _busyOffer != null
+                            ? null
+                            : () => unawaited(_create()),
+                        icon: const AppIcon(Icons.qr_code_2, size: 18),
+                        label: Text(_t(context, 'Show new pairing QR', '显示新的配对二维码')),
+                      ),
+                      OutlinedButton.icon(
+                        key: const ValueKey('reverify-companion-tls'),
+                        onPressed: _reverifyTlsBusy ||
+                                _phoneAccessBusy ||
+                                _changingPhone
+                            ? null
+                            : () => unawaited(_reverifyTls()),
+                        icon: _reverifyTlsBusy
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2))
+                            : const AppIcon(Icons.verified_outlined, size: 18),
+                        label: Text(_t(
+                            context, 'Dismiss after re-pairing', '已重配并清除提示')),
+                      ),
+                    ]),
+                  ]),
+            ),
+          ],
           const SizedBox(height: 6),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
@@ -853,7 +1346,18 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                 ? null : _setPhoneAccess,
           ),
           if (_phoneAccessBusy) const LinearProgressIndicator(minHeight: 2),
-          if (_phoneAccessEnabled && _phoneAccessAddress != null) ...[
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              key: const ValueKey('check-phone-access'),
+              onPressed: _phoneAccessBusy || _changingPhone
+                  ? null
+                  : () => unawaited(_checkPhoneAccess()),
+              icon: const AppIcon(Icons.network_check, size: 18),
+              label: Text(_t(context, 'Check connection', '检查连接')),
+            ),
+          ),
+          if (_phoneAccessEnabled && listening && _phoneAccessAddress != null) ...[
             MozeSelectableText(
               _phoneAccessAddress!,
               key: const ValueKey('phone-access-address'),
@@ -861,6 +1365,17 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                   .textTheme
                   .titleSmall
                   ?.copyWith(color: scheme.primary),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                '${_t(context, 'Protocol', '协议')}: $protocol',
+                key: const ValueKey('phone-access-protocol'),
+                style: Theme.of(context)
+                    .textTheme
+                    .labelSmall
+                    ?.copyWith(color: scheme.onSurfaceVariant),
+              ),
             ),
             if (fpPrefix != null)
               Padding(
@@ -890,6 +1405,11 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
       'connected' when computer['online'] == true =>
         (_t(context, 'Connected · session verified', '已连接 · 会话已验证'),
          Icons.check_circle_outline, MozeTone.active),
+      'certificate_changed' => (
+        _t(context, 'Certificate changed · verify on Mac & re-pair', '证书已变更 · 请在 Mac 核实后重新配对'),
+        Icons.gpp_maybe_outlined,
+        MozeTone.error
+      ),
       'revoked' => (_t(context, 'Revoked on Mac · pair again', '已在 Mac 撤销 · 需重新配对'),
                     Icons.link_off, MozeTone.attention),
       'expired' => (_t(context, 'Session expired or revoked', '会话已过期或被撤销'),
@@ -965,6 +1485,31 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                 ),
               ),
             ),
+          if (_pairingFailure != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('pairing-next-action'),
+                  onPressed: _computerConnecting || _scanningQr
+                      ? null
+                      : _pairingFailure!.canRetryScan
+                          ? () => unawaited(_scanAndConnectComputer())
+                          : null,
+                  icon: AppIcon(
+                      _pairingFailure!.canRetryScan
+                          ? Icons.qr_code_scanner
+                          : Icons.system_update_alt,
+                      size: 18),
+                  label: Text(_pairingFailure!.actionLabel(
+                      Localizations.localeOf(context)
+                          .languageCode
+                          .toLowerCase()
+                          .startsWith('zh'))),
+                ),
+              ),
+            ),
           if (_computers.isNotEmpty) ...[
             const Divider(height: 24),
             Text(_t(context, 'Paired computers', '已配对的电脑'),
@@ -982,7 +1527,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                       onTap: () => Navigator.of(context).push<void>(
                         MaterialPageRoute(
                           builder: (_) =>
-                              ComputerWorkspacePage(computer: computer),
+                              ComputerWorkspacePage(computer: computer, autoRetryOnTransient: true),
                         ),
                       ),
                       leading: AppIcon(
@@ -1005,7 +1550,21 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                           AppIcon(Icons.lock, size: 14, color: scheme.primary),
                         ],
                       ]),
-                      subtitle: _connectionBadge(context, computer),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _connectionBadge(context, computer),
+                          const SizedBox(height: 4),
+                          MozeDeviceContactStrip(
+                            contact: MozeDeviceContact.forComputer(
+                              computer,
+                              trace: MozeDeviceContactTrace.instance,
+                              now: DateTime.now(),
+                            ),
+                          ),
+                        ],
+                      ),
                       trailing: IconButton(
                         tooltip: _t(context, 'Disconnect this phone', '在本机断开'),
                         onPressed: () => _disconnectComputer(computer),
@@ -1024,6 +1583,17 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                           ? null
                           : (v) => _shareWithAssistant(computer, v),
                     ),
+                    SwitchListTile(
+                      key: ValueKey('handoff-mac-${computer['id']}'),
+                      title: Text(_t(context, 'Continuation handoff', '跨端接力')),
+                      subtitle: Text(_t(context,
+                          'Allow draft, doc copy, and location handoff with this Mac only. Off by default; separate from remote control.',
+                          '仅允许与这台 Mac 接力草稿、文稿副本与当前位置。默认关闭，与远控权限相互独立。')),
+                      value: computer['continuationHandoffAccess'] == true,
+                      onChanged: _changingGrant
+                          ? null
+                          : (v) => _setContinuationHandoff(computer, v),
+                    ),
                     if (_eligibleForRelay(computer))
                       ListTile(
                         key: ValueKey('phone-collaboration-${computer['id']}'),
@@ -1033,6 +1603,25 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                         onTap: () => unawaited(_openRelay(computer)),
                       ),
                     Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 2),
+                      child: Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: TextButton.icon(
+                          key: ValueKey('check-connection-${computer['id']}'),
+                          onPressed: _preflightBusyId != null
+                              ? null
+                              : () => unawaited(
+                                  _checkComputerConnection(computer)),
+                          icon: _preflightBusyId == computer['id']
+                              ? const SizedBox.square(
+                                  dimension: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2))
+                              : const AppIcon(Icons.network_check, size: 18),
+                          label: Text(_t(context, 'Check connection', '检查连接')),
+                        ),
+                      ),
+                    ),
+                    Padding(
                       padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
                       child: SettingsActionLine(
                         threshold: 296,
@@ -1041,7 +1630,7 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                             onPressed: () => Navigator.of(context).push<void>(
                               MaterialPageRoute(
                                 builder: (_) =>
-                                    ComputerWorkspacePage(computer: computer),
+                                    ComputerWorkspacePage(computer: computer, autoRetryOnTransient: true),
                               ),
                             ),
                             icon: const AppIcon(Icons.workspaces_outlined,
@@ -1267,11 +1856,33 @@ class _DeviceAddPageState extends State<DeviceAddPage> {
                 icon: const AppIcon(Icons.close),
               ),
           ]),
-          if (expiresAt > 0)
-            Text(
+          if (expiresAt > 0 || _remainingOfferSeconds(offer) != null)
+            Builder(builder: (context) {
+              final left = _remainingOfferSeconds(offer);
+              if (left != null) {
+                final text = left <= 0
+                    ? _t(context, 'Expired · create a new code', '已过期 · 请重新生成配对码')
+                    : _t(
+                        context,
+                        'Remaining ${left ~/ 60}:${(left % 60).toString().padLeft(2, '0')}'
+                        '${expiresAt > 0 ? ' · expires ${_expiry(expiresAt, context)}' : ''}',
+                        '剩余 ${left ~/ 60}:${(left % 60).toString().padLeft(2, '0')}'
+                        '${expiresAt > 0 ? ' · 有效期至 ${_expiry(expiresAt, context)}' : ''}',
+                      );
+                return Text(
+                  text,
+                  key: ValueKey('offer-remaining-${offer['id']}'),
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: left <= 0 ? scheme.error : null,
+                      ),
+                );
+              }
+              return Text(
                 _t(context, 'Expires ${_expiry(expiresAt, context)}',
                     '有效期至 ${_expiry(expiresAt, context)}'),
-                style: Theme.of(context).textTheme.labelSmall),
+                style: Theme.of(context).textTheme.labelSmall,
+              );
+            }),
           if (qr is Uint8List) ...[
             const SizedBox(height: 12),
             Center(

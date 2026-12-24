@@ -650,6 +650,16 @@ object SettingsData {
         return written
     }
 
+    private fun routedJsonPost(context: Context, path: String, body: String, timeoutMs: Int): JSONObject {
+        val result = SettingsApi.call(context, "POST", path, body, timeoutMs)
+        if (!result.ok) throw IOException(result.error?.takeIf { it.isNotBlank() } ?: "HTTP ${result.code}")
+        return try {
+            JSONObject(result.body)
+        } catch (_: Throwable) {
+            throw IOException("Invalid JSON from $path")
+        }
+    }
+
     private fun requireJsonPost(context: Context, path: String, body: String, timeoutMs: Int): JSONObject {
         var bearer: String? = null
         var attempt = 0
@@ -831,7 +841,7 @@ object SettingsData {
 
     /** `POST /api/instances/{id}/auth/start` — begins the provider's own sign-in. */
     fun startProviderAuth(context: Context, instanceId: String): ProviderAuthFlow =
-        parseAuth(requireJsonPost(context, "/api/instances/${Uri.encode(instanceId)}/auth/start", "{}", timeoutMs = 90_000))
+        parseAuth(routedJsonPost(context, "/api/instances/${Uri.encode(instanceId)}/auth/start", "{}", timeoutMs = 90_000))
 
     /** `GET /api/instances/{id}/auth/status?flowId=…` — the flow's current phase. */
     fun providerAuthStatus(context: Context, instanceId: String, flowId: String): ProviderAuthFlow =
@@ -853,15 +863,22 @@ object SettingsData {
         )
 
     /** `POST /api/instances/{id}/auth/complete` — a pasted code for the paste-code sign-in method. */
-    fun completeProviderAuth(context: Context, instanceId: String, flowId: String, code: String): ProviderAuthFlow =
-        parseAuth(
-            requireJsonPost(
-                context,
-                "/api/instances/${Uri.encode(instanceId)}/auth/complete",
-                JSONObject().put("flowId", flowId).put("code", code).toString(),
-                timeoutMs = 90_000,
-            ),
+    fun completeProviderAuth(context: Context, instanceId: String, flowId: String, code: String): ProviderAuthFlow {
+        routedJsonPost(
+            context,
+            "/api/instances/${Uri.encode(instanceId)}/auth/complete",
+            JSONObject().put("flowId", flowId).put("code", code).toString(),
+            timeoutMs = 90_000,
         )
+        return ProviderAuthFlow(
+            phase = "succeeded",
+            flowId = flowId,
+            userCode = null,
+            authorizationUrl = null,
+            expiresAt = 0L,
+            reason = null,
+        )
+    }
 
     /** `POST /api/instances/{id}/auth/sign-out` — forget a signed-in account. */
     fun signOutProvider(context: Context, instanceId: String): SettingsApi.Result =
@@ -886,7 +903,7 @@ object SettingsData {
 
     /** `POST /api/cli-test` — runs `--version` on the binary before it is saved, the web "Set CLI" probe. */
     fun cliTest(context: Context, cli: String, driver: String): CliProbe {
-        val root = requireJsonPost(
+        val root = routedJsonPost(
             context,
             "/api/cli-test",
             JSONObject().put("cli", cli).put("driver", driver).toString(),

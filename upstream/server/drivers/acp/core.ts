@@ -737,7 +737,8 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 if (streamed && !trimmed.startsWith("<SYSTEM_MESSAGE") &&
                     !trimmed.startsWith("The following is a <SYSTEM_MESSAGE") &&
                     !trimmed.startsWith("<SYSTEM_NOTIFICATION")) {
-                  emit({ ...base(threadId, current.turnId), type: "content.delta", streamKind: "assistant_text", delta: streamed });
+                  current.state.textItemId ??= newId();
+                  emit({ ...base(threadId, current.turnId), type: "content.delta", streamKind: "assistant_text", itemId: current.state.textItemId, delivery: "delta", delta: streamed });
                 }
               }
               break;
@@ -980,7 +981,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         ): Promise<any> =>
           timed(clock, method, signIn.refused(session.host) ?? session.acp.request(method, params, timeoutMs, receive, idleMs, idleMessage));
 
-        const state: AcpTurn["state"] = { settled: false, promptSent: false, text: "", textMessageId: null, producedItem: false, repliedText: false, startupActivity: false, stopped: false, toolsSinceShown: false, thoughtSinceTool: false, usagePeak: null, usageLast: null, usageCompacted: false, failedChunk: null, cancelling: false };
+        const state: AcpTurn["state"] = { settled: false, promptSent: false, text: "", textMessageId: null, textItemId: null, producedItem: false, repliedText: false, startupActivity: false, stopped: false, toolsSinceShown: false, thoughtSinceTool: false, usagePeak: null, usageLast: null, usageCompacted: false, failedChunk: null, cancelling: false };
         let acknowledge = () => {};
         let rejectStartup = (_error: TurnNotStartedError) => {};
         const startupAck = turn.startupRecovery ? new Promise<{ turnId: string }>((resolve, reject) => {
@@ -1004,11 +1005,13 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
 
         const flushAssistantText = () => {
           const raw = state.text;
+          const itemId = state.textItemId ?? newId();
           state.text = "";
+          state.textItemId = null;
           const text = stripLeakedSystemHarnessMessages(raw);
           if (!text.trim()) return;
           trackAssistantWords(state);
-          emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", text });
+          emit({ ...base(threadId, turnId), type: "item.completed", itemType: "assistant_text", itemId, text });
         };
         const current: AcpTurn = {
           turnId,

@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_icon.dart';
 import 'moze_anchored_menu.dart';
+import 'moze_delivery_status.dart';
 import 'moze_product_components.dart';
 import 'moze_product_motion.dart';
 import 'moze_skeleton.dart';
@@ -41,6 +42,9 @@ class MozeInboxList extends StatelessWidget {
     this.botState,
     this.botFooter,
     this.footer,
+    this.needsEnabled = false,
+    this.needsLabel,
+    this.needsView,
   });
 
   final MozeInboxText text;
@@ -56,6 +60,13 @@ class MozeInboxList extends StatelessWidget {
   final List<MozeInboxEntry> bots, threads;
   final Widget botHeader;
   final Widget? botState, botFooter, footer;
+
+  /// Optional "Needs me" filter. When [needsEnabled] is false the list is
+  /// unchanged and takes no extra space. The caller owns aggregation, search
+  /// filtering and every mutation inside [needsView].
+  final bool needsEnabled;
+  final String? needsLabel;
+  final Widget? needsView;
   final MozeInboxRowBuilder botBuilder, threadBuilder;
 
   void _clear() {
@@ -67,9 +78,19 @@ class MozeInboxList extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = text;
     final searching = query.trim().isNotEmpty;
-    final showBots = searching ? bots.isNotEmpty : filter != 'recent';
-    final showThreads = searching ? threads.isNotEmpty : filter != 'bots';
-    final noMatch = searching && !showBots && !showThreads;
+    final needsMode = needsEnabled && filter == 'needs';
+    final effectiveFilter = filter == 'needs' && !needsEnabled ? 'all' : filter;
+    final showBots = needsMode
+        ? false
+        : searching
+            ? bots.isNotEmpty
+            : effectiveFilter != 'recent';
+    final showThreads = needsMode
+        ? false
+        : searching
+            ? threads.isNotEmpty
+            : effectiveFilter != 'bots';
+    final noMatch = !needsMode && searching && !showBots && !showThreads;
     final color = Theme.of(context).colorScheme;
     final searchBorder = AppShape.input.copyWith(
       borderSide: BorderSide.none,
@@ -86,7 +107,7 @@ class MozeInboxList extends StatelessWidget {
               ),
             ),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -105,6 +126,7 @@ class MozeInboxList extends StatelessWidget {
 
     final filters = {
       'all': t('All', '全部'),
+      if (needsEnabled) 'needs': needsLabel ?? t('Needs me', '需要我处理'),
       'bots': t('Bots ($botsCount)', '助手 ($botsCount)'),
       'recent': t('Recent', '最近'),
     };
@@ -116,7 +138,7 @@ class MozeInboxList extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
-          section(SizedBox(height: insets.top + 8)),
+          section(SizedBox(height: insets.top + 4)),
           for (final sliver in <Widget>[
             section(Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -166,50 +188,76 @@ class MozeInboxList extends StatelessWidget {
             )),
             if (!searching)
               section(Padding(
-                padding: const EdgeInsets.only(top: 10, bottom: 4),
+                padding: const EdgeInsets.only(top: 8, bottom: 2),
                 child: SegmentedControl<String>(
                   segments: [for (final e in filters.entries) (e.key, e.value)],
-                  value: filter,
+                  value: effectiveFilter,
                   onChanged: onFilter,
                   keyFor: (id) => ValueKey('mobile-filter-$id'),
                 ),
               )),
-            if (noMatch)
-              section(loading && botsCount == 0
-                  ? _ColdRows(label: t('Loading conversations', '加载会话'))
-                  : botState ??
-                      MozeFeedback(
-                        icon: Icons.search,
-                        title: t('No matching bots or conversations.',
-                            '没有匹配的助手或会话。'),
-                        actionLabel: t('Clear filter', '清除筛选'),
-                        onAction: _clear,
-                      )),
-            if (showBots) ...[
-              section(botHeader),
-              if (loading && botsCount == 0)
-                section(_ColdRows(label: t('Loading bots', '加载助手')))
-              else if (bots.isEmpty && botState != null)
-                section(botState!)
+            if (needsMode)
+              if (needsView != null)
+                section(needsView!)
               else
-                rows(bots, botBuilder),
-              if (botFooter != null) section(botFooter!),
-            ],
-            if (showThreads) ...[
-              section(MozeSectionHeader(t('Recent conversations', '最近会话'))),
-              if (threads.isNotEmpty)
-                rows(threads, threadBuilder)
-              else if (!showBots && loading)
-                section(_ColdRows(label: t('Loading conversations', '加载会话')))
-              else if (!showBots && botsCount == 0 && botState != null)
-                section(botState!)
-              else if (!loading && botsCount > 0)
                 section(MozeFeedback(
-                  icon: Icons.chat_bubble_outline,
-                  title: t('No recent conversations', '还没有最近会话'),
-                  actionLabel: t('Choose a bot', '选择助手'),
-                  onAction: () => onFilter('bots'),
-                )),
+                  icon: Icons.notifications_none,
+                  title: t('Nothing needs you right now', '目前没有需要你处理的事项'),
+                ))
+            else ...[
+              if (noMatch)
+                section(loading && botsCount == 0
+                    ? _ColdRows(label: t('Loading conversations', '加载会话'))
+                    : botState ??
+                        MozeFeedback(
+                          icon: Icons.search,
+                          title: t('No matching bots or conversations.',
+                              '没有匹配的助手或会话。'),
+                          actionLabel: t('Clear filter', '清除筛选'),
+                          onAction: _clear,
+                        )),
+              if (showBots) ...[
+                section(botHeader),
+                if (loading && botsCount == 0)
+                  section(_ColdRows(label: t('Loading bots', '加载助手')))
+                else if (bots.isEmpty && botState != null)
+                  section(botState!)
+                else
+                  rows(bots, botBuilder),
+                if (botFooter != null) section(botFooter!),
+              ],
+              if (showThreads) ...[
+                section(MozeSectionHeader(t('Recent conversations', '最近会话'))),
+                if (threads.isNotEmpty)
+                  rows(threads, threadBuilder)
+                else if (!showBots && loading)
+                  section(_ColdRows(label: t('Loading conversations', '加载会话')))
+                else if (!showBots && botsCount == 0 && botState != null)
+                  section(botState!)
+                else if (!loading && botsCount > 0)
+                  section(Material(
+                    color: SurfaceLevel.card.colorOf(color),
+                    shape: AppShape.md,
+                    clipBehavior: Clip.antiAlias,
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 2),
+                      leading:
+                          const AppIcon(Icons.chat_bubble_outline, size: 21),
+                      title: Text(
+                          t('No recent conversations', '还没有最近会话'),
+                          style: Theme.of(context).textTheme.bodyMedium),
+                      subtitle: Text(
+                          t('Choose a bot', '选择助手开始对话'),
+                          style: Theme.of(context)
+                              .textTheme
+                              .bodyMedium
+                              ?.copyWith(color: color.primary)),
+                      trailing: const AppIcon(Icons.chevron_right, size: 18),
+                      onTap: () => onFilter('bots'),
+                    ),
+                  )),
+              ],
             ],
             if (footer != null) section(footer!),
           ])
@@ -281,6 +329,8 @@ class MozeInboxRow extends StatefulWidget {
     this.onAction,
     this.isBot = false,
     this.activeLabel,
+    this.statusLabel,
+    this.statusTone,
     this.selected = false,
     this.scope,
     this.allowArchive = false,
@@ -294,7 +344,8 @@ class MozeInboxRow extends StatefulWidget {
   final Future<void> Function() onOpen;
   final Future<void> Function(MozeInboxAction)? onAction;
   final bool isBot, selected, allowArchive, compact;
-  final String? activeLabel, scope;
+  final String? activeLabel, statusLabel, scope;
+  final MozeTone? statusTone;
 
   String get id => (data[isBot ? 'id' : 'threadId'] ?? '').toString();
   Object get token => (scope, isBot, id, data['groupId'], data['botId']);
@@ -310,7 +361,11 @@ class _MozeInboxRowState extends State<MozeInboxRow>
       reverseDuration: MozeMotion.release);
   bool _engaged = false;
   bool _swiping = false;
-  bool get _busy => widget.activeLabel?.isNotEmpty == true;
+  bool get _busy =>
+      (widget.statusLabel ?? widget.activeLabel)?.isNotEmpty == true;
+  bool get _runningStatus =>
+      _busy &&
+      (widget.statusTone == null || widget.statusTone == MozeTone.active);
   bool get _canAct => widget.onAction != null && widget.id.isNotEmpty;
 
   @override
@@ -487,6 +542,8 @@ class _MozeInboxRowState extends State<MozeInboxRow>
         ? Color.alphaBlend(color.primary.withValues(alpha: .12), surface)
         : surface;
     final hasActions = _canAct;
+    final statusText = widget.statusLabel ?? widget.activeLabel;
+    final rowStatusTone = widget.statusTone ?? MozeTone.active;
     final enableSwipe = hasActions && !isBot && !desktop;
     final row = Semantics(
       selected: widget.selected,
@@ -511,14 +568,14 @@ class _MozeInboxRowState extends State<MozeInboxRow>
                   alignment: Alignment.center,
                   children: [
                     widget.identity,
-                    if (_busy || (isBot && data['online'] == true))
+                    if (_runningStatus || (isBot && data['online'] == true))
                       PositionedDirectional(
                         bottom: 0,
                         end: 0,
                         child: IgnorePointer(
                           child: MozePresenceMark(
-                            key: ValueKey((widget.token, _busy)),
-                            running: _busy,
+                            key: ValueKey((widget.token, _runningStatus)),
+                            running: _runningStatus,
                             label: t('Online', '在线'),
                             compact: widget.compact,
                             background: presenceBackground,
@@ -569,8 +626,8 @@ class _MozeInboxRowState extends State<MozeInboxRow>
                         child: Row(children: [
                           Expanded(
                               child: _busy
-                                  ? MozeStatusLabel(widget.activeLabel!,
-                                      tone: MozeTone.active,
+                                  ? MozeStatusLabel(statusText!,
+                                      tone: rowStatusTone,
                                       detail: widget.subtitle,
                                       maxLines: narrow ? 2 : 1)
                                   : Text(widget.subtitle,
@@ -580,7 +637,7 @@ class _MozeInboxRowState extends State<MozeInboxRow>
                           if (unread)
                             Padding(
                               padding:
-                                  const EdgeInsetsDirectional.only(start: 6),
+                                  const EdgeInsetsDirectional.only(start: 8),
                               child: Semantics(
                                 label: count > 0
                                     ? t('$count unread', '$count 条未读')
@@ -659,4 +716,222 @@ class _MozeInboxRowState extends State<MozeInboxRow>
       ),
     );
   }
+}
+
+/// Only entries that belong to the visible workspace and still need attention.
+/// Delivered receipts stay in the conversation, never in this entry.
+List<MozeDeliveryEntry> mozePendingEntriesFor(
+    String workspace, Iterable<MozeDeliveryEntry> entries) {
+  final rows = entries
+      .where((entry) => entry.workspace == workspace && entry.isPending)
+      .toList();
+  rows.sort((a, b) {
+    final at = a.createdAt?.millisecondsSinceEpoch ?? 0;
+    final bt = b.createdAt?.millisecondsSinceEpoch ?? 0;
+    return bt.compareTo(at);
+  });
+  return List.unmodifiable(rows);
+}
+
+/// Short single-line summary for the list. The durable ledger has no body;
+/// after a restart only a status and conversation label are shown.
+String? mozePendingPreview(MozeDeliveryEntry entry, {int max = 60}) {
+  final raw = entry.text;
+  if (raw == null) return null;
+  final cleaned = raw
+      .replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  if (cleaned.isEmpty) return null;
+  return cleaned.length <= max ? cleaned : '${cleaned.substring(0, max - 1)}…';
+}
+
+String mozePendingSummary(MozeInboxText text, List<MozeDeliveryEntry> entries) {
+  final queued =
+      entries.where((e) => e.status == MozeSendStatus.queuedOnPhone).length;
+  final awaiting = entries
+      .where((e) => e.status == MozeSendStatus.awaitingConfirmation)
+      .length;
+  final failed = entries.where((e) => e.status == MozeSendStatus.failed).length;
+  final parts = <String>[
+    if (queued > 0) text('$queued queued', '$queued 条待发'),
+    if (awaiting > 0) text('$awaiting to confirm', '$awaiting 条待确认'),
+    if (failed > 0) text('$failed failed', '$failed 条未送达'),
+  ];
+  return parts.join(' · ');
+}
+
+/// Lightweight conversation-list entry for queued, unconfirmed and failed
+/// sends in the current workspace. It hides itself when there is nothing to
+/// review, and never reads another workspace's entries.
+class MozePendingDeliveryBanner extends StatelessWidget {
+  const MozePendingDeliveryBanner({
+    super.key,
+    required this.text,
+    required this.workspace,
+    required this.entries,
+    required this.onOpen,
+    this.threadLabelFor,
+  });
+
+  final MozeInboxText text;
+  final String workspace;
+  final List<MozeDeliveryEntry> entries;
+  final Future<void> Function(MozeDeliveryEntry entry) onOpen;
+  final String Function(MozeDeliveryEntry entry)? threadLabelFor;
+
+  Future<void> _openSheet(BuildContext context) async {
+    final selected = await showMozePendingDeliverySheet(
+      context,
+      text: text,
+      workspace: workspace,
+      entries: entries,
+      threadLabelFor: threadLabelFor,
+    );
+    if (selected != null) await onOpen(selected);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = mozePendingEntriesFor(workspace, entries);
+    if (visible.isEmpty) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: SurfaceLevel.card.colorOf(scheme),
+        shape: AppShape.md,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('pending-delivery-entry'),
+          onTap: () => unawaited(_openSheet(context)),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(children: [
+                AppIcon(Icons.schedule_send_outlined,
+                    size: 20, color: scheme.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        text('${visible.length} messages need attention',
+                            '${visible.length} 条消息待处理'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTextStyle.subheadline
+                            .of(context, emphasized: true),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        mozePendingSummary(text, visible),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: MozeStyle.metadata(context),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 6),
+                ExcludeSemantics(
+                  child: AppIcon(Icons.chevron_right,
+                      size: 20, color: scheme.onSurfaceVariant),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<MozeDeliveryEntry?> showMozePendingDeliverySheet(
+  BuildContext context, {
+  required MozeInboxText text,
+  required String workspace,
+  required List<MozeDeliveryEntry> entries,
+  String Function(MozeDeliveryEntry entry)? threadLabelFor,
+}) {
+  final visible = mozePendingEntriesFor(workspace, entries);
+  final mediaHeight = MediaQuery.sizeOf(context).height;
+  final maxHeight = mediaHeight > 120 ? mediaHeight * .8 : 480.0;
+  return showModalBottomSheet<MozeDeliveryEntry>(
+    context: context,
+    showDragHandle: true,
+    useSafeArea: true,
+    constraints: BoxConstraints(maxWidth: 540, maxHeight: maxHeight),
+    builder: (sheetContext) {
+      final scheme = Theme.of(sheetContext).colorScheme;
+      return SafeArea(
+        top: false,
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(0, 0, 0, 12),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(text('Pending messages', '待处理消息'),
+                      style: MozeStyle.title(sheetContext)),
+                  const SizedBox(height: 2),
+                  Text(
+                    text(
+                        'Queued messages can be cancelled and restored as a draft. Submitted or unknown messages can only stop further attempts.',
+                        '待发消息可以撤回并恢复为草稿；已提交或状态未知的消息只能停止后续尝试。'),
+                    style: MozeStyle.metadata(sheetContext),
+                  ),
+                ],
+              ),
+            ),
+            MozeStyle.divider(sheetContext),
+            for (final entry in visible)
+              Builder(builder: (context) {
+                final preview = mozePendingPreview(entry);
+                final label = mozeSendStatusText(entry.status,
+                    chinese: Localizations.localeOf(context)
+                        .languageCode
+                        .toLowerCase()
+                        .startsWith('zh'));
+                final rawThreadLabel = threadLabelFor?.call(entry);
+                final threadLabel = rawThreadLabel?.trim();
+                final title = preview ??
+                    (threadLabel?.isNotEmpty == true
+                        ? threadLabel!
+                        : text('Message', '消息'));
+                return ListTile(
+                  key: ValueKey('pending-delivery-item-${entry.sendId}'),
+                  leading: AppIcon(mozeSendStatusIcon(entry.status),
+                      color: MozeStyle.color(
+                          context, mozeSendStatusTone(entry.status))),
+                  title:
+                      Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    [
+                      label,
+                      if (threadLabel != null &&
+                          threadLabel.isNotEmpty &&
+                          threadLabel != title)
+                        threadLabel,
+                    ].join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: MozeStyle.metadata(context),
+                  ),
+                  trailing: AppIcon(Icons.chevron_right,
+                      size: 18, color: scheme.onSurfaceVariant),
+                  onTap: () => Navigator.pop(sheetContext, entry),
+                );
+              }),
+          ],
+        ),
+      );
+    },
+  );
 }

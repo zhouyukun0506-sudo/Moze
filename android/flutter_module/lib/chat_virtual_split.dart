@@ -158,9 +158,10 @@ class _ChatVirtualSplitState extends State<ChatVirtualSplit>
                     preview: showTool && share < .24,
                     // Use a black page when this is the sole pane in AMOLED.
                     // Blend into the raised surface continuously when split.
-                    canvasColor: scheme.surface == const Color(0xFF000000)
+                    canvasColor: (scheme.surface == const Color(0xFF000000) ||
+                            Theme.of(context).platform == TargetPlatform.macOS)
                         ? Color.lerp(
-                            SurfaceLevel.page.colorOf(scheme),
+                            scheme.surface,
                             SurfaceLevel.card.colorOf(scheme),
                             reveal,
                           )

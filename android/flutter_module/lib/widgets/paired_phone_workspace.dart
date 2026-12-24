@@ -31,6 +31,8 @@ import 'phone_transfer_tools.dart';
 import 'moze_desktop_chat_drop.dart';
 import 'moze_product_components.dart';
 import 'moze_settings_layout.dart';
+import '../moze_selectable_text.dart';
+import '../core/moze_diagnostics_log.dart';
 
 part 'paired_phone_inline.dart';
 part 'paired_phone_inline_chat.dart';

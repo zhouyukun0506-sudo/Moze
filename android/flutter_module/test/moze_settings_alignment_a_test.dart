@@ -308,7 +308,7 @@ void main() {
           'botName': 'Studio assistant'
         }
       ],
-      onOpenChat: (_, __) async {},
+      onOpenChat: (_, __, {messageId, query}) async {},
     ),
   };
   for (final (label, size, os, scale, brightness, black) in [

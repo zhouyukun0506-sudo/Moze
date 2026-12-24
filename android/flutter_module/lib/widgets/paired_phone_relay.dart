@@ -139,9 +139,10 @@ class _RelayPanelState extends State<_RelayPanel> {
       final current = await MozeInlinePhoneController._leaseFor(widget.peer.id,
           scope: _grantedScope!);
       if (current.grant == grant && grant == _grantedId) return _valid(op);
-    } catch (_) {
-      // Failure to revalidate is not a positive receipt.
-    }
+    } catch (e, st) {
+          // Failure to revalidate is not a positive receipt.
+          mozeLog.warn('paired_phone_relay', 'caught exception in paired_phone_relay._valid', e, st);
+        }
     if (_valid(op)) widget.onRevoked(_Unavailable.changed);
     return false;
   }
@@ -777,7 +778,7 @@ class _RelayPanelState extends State<_RelayPanel> {
   Widget _reading(String text, {bool terminal = false}) => SettingsGroup(
         child: Padding(
           padding: const EdgeInsets.all(MozeStyle.inset),
-          child: SelectableText(text.isEmpty ? t('Empty', '空') : text,
+          child: MozeSelectableText(text.isEmpty ? t('Empty', '空') : text,
               style: terminal
                   ? Theme.of(context)
                       .textTheme
@@ -842,7 +843,7 @@ class _RelayPanelState extends State<_RelayPanel> {
                               size: MozeStyle.iconSize)),
                     ]),
                     const SizedBox(height: 4),
-                    SelectableText(m.text),
+                    MozeSelectableText(m.text),
                   ]),
             ),
         ]),

@@ -741,10 +741,48 @@ void main() {
   testWidgets('renders usage, status, kv, progress, and metric blocks and triggers refresh',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
+    const quotaChannel = MethodChannel('com.openmausbot.android/frontend');
     final idle = Completer<Map<String, Object?>>();
     final prompts = <(String, String)>[];
+    Map<String, Object?>? savedPutPayload;
+    var putCalls = 0;
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(quotaChannel, null));
+    messenger.setMockMethodCallHandler(quotaChannel, (call) async {
+      if (call.method == 'getWidgetState') return null;
+      if (call.method == 'saveWidgetState') return null;
+      if (call.method == 'getPlanUsage') {
+        return {
+          'fetchedAt': '2026-12-24T00:00:00Z',
+          'providers': [
+            {
+              'id': 'codex', 'name': 'ChatGPT', 'driver': 'codex', 'ok': true,
+              'error': null, 'plan': 'Plus',
+              'fiveHour': {'available': true, 'usedPercent': 42, 'remainingPercent': 58},
+              'weekly': {'available': true, 'usedPercent': 55, 'remainingPercent': 45},
+              'extra': [], 'models': [],
+            }
+          ]
+        };
+      }
+      return null;
+    });
     messenger.setMockMethodCallHandler(channel, (call) async {
       switch (call.method) {
+        case 'putBlock':
+          putCalls++;
+          savedPutPayload = Map<String, Object?>.from((call.arguments as Map)['payload'] as Map);
+          final content = Map<String, Object?>.from(savedPutPayload!['content'] as Map);
+          return {
+            'block': {
+              'id': 'chatgpt',
+              'type': 'usage',
+              'title': 'ChatGPT',
+              'version': 2,
+              'content': content,
+            },
+            'revision': 2,
+          };
         case 'get':
           return {
             'board': {
@@ -858,9 +896,14 @@ void main() {
     expect(find.text('Step 2/3'), findsOneWidget);
     expect(find.text('-8ms'), findsOneWidget);
 
-    await tester.tap(find.byTooltip('刷新卡片').first);
-    await tester.pump();
-    expect(prompts, [('thread-emoze', '刷新 ChatGPT 额度')]);
+    await tester.tap(find.byTooltip('直接从接口刷新额度').first);
+    await tester.pumpAndSettle();
+    expect(prompts, isEmpty, reason: '额度卡片刷新不得向助手发送提示词');
+    expect(putCalls, 1);
+    final meters = (savedPutPayload!['content'] as Map)['meters'] as List;
+    expect(meters.any((m) => (m as Map)['percent'] == 42), isTrue);
+    expect((savedPutPayload!['content'] as Map).containsKey('refreshPrompt'), isFalse);
+    expect(find.text('已用 42%'), findsWidgets);
 
     await tester.pumpWidget(const SizedBox.shrink());
     idle.complete({'revision': 1, 'changes': []});

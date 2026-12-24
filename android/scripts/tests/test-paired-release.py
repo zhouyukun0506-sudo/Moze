@@ -27,6 +27,12 @@ class PairedRelease(unittest.TestCase):
         self.pubspec = android / "macos_host/pubspec.yaml"
         self.pubspec.write_text("version: 0.3.0+300\n")
 
+    def test_companion_overlay_allowlist_keeps_history(self):
+        required = {"companion-overlay-500.json", "companion-overlay-501.json",
+                    "companion-overlay-503.json", "companion-overlay-504.json",
+                    "companion-overlay-505.json"}
+        self.assertTrue(required <= set(gate["APPROVED_COMPANION_OVERLAYS"]))
+
     def test_mismatched_hosts(self):
         self.assertEqual(gate["pair"](self.root), SPEC)
         for file in [self.gradle, self.pubspec]:
@@ -49,6 +55,29 @@ class PairedRelease(unittest.TestCase):
             (self.root / "android/pubspec.lock").write_text("changed")
             with self.assertRaisesRegex(ValueError, "drift"):
                 gate["check_build"](before, self.root)
+
+    def test_505_pair_requires_community_lock_and_advances_floors(self):
+        spec = {"schema": 1, "version": "0.5.5", "build": 505,
+                "previousLocalPair": {"version": "0.5.4", "build": 504},
+                "previousAndroidHotfix": {"version": "0.4.1", "build": 401, "apkSha256": "a" * 64},
+                "runtimeLock": "community-runtime-lock.json", "companionOverlay": "companion-overlay-505.json"}
+        self.manifest.write_text(json.dumps(spec))
+        self.gradle.write_text('  versionName = "0.5.5"\n  versionCode = 505\n')
+        self.pubspec.write_text("version: 0.5.5+505\n")
+        self.assertEqual(gate["pair"](self.root), spec)
+        self.assertIn("release/companion-overlay-505.json",
+                      gate["declared_inputs"](self.root)["android"])
+    def test_community_pair_must_reference_community_lock_in_runtime_gate(self):
+        guard = runpy.run_path(str(Path(__file__).resolve().parents[1] / "community-runtime.py"))
+        spec = {"schema": 1, "version": "0.5.5", "build": 505,
+                "previousLocalPair": {"version": "0.5.4", "build": 504},
+                "previousAndroidHotfix": {"version": "0.4.1", "build": 401, "apkSha256": "a" * 64},
+                "runtimeLock": "community-runtime-lock.json", "companionOverlay": "companion-overlay-505.json"}
+        self.manifest.write_text(json.dumps({**spec, "runtimeLock": "runtime-lock.json"}))
+        with self.assertRaisesRegex(ValueError, "community-runtime-lock"):
+            guard["check_pair_reference"](self.root)
+        self.manifest.write_text(json.dumps(spec))
+        self.assertEqual(guard["check_pair_reference"](self.root)["build"], 505)
 
     def test_dirty_refusal(self):
         for allowed in [False, True]:

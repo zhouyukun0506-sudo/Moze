@@ -74,6 +74,20 @@ void main() {
           links.add((call.arguments as Map)['url'] as String);
           return null;
         }
+        if (call.method == 'getDiagnosticsPreview') {
+          return <String, Object?>{
+            'appVersion': '0.5.4',
+            'buildNumber': 504,
+            'platform': mac ? 'macos' : 'android',
+            'osVersion': mac ? '27.0' : '16',
+            'sdk': mac ? null : '36',
+            'clientType': 'daily',
+            'sourceCommit': '48977be',
+            'serviceStatus': 'connected',
+            'serverVersion': '0.1.184',
+            'recentErrorCategory': 'network',
+          };
+        }
         if (call.method != 'getAboutInfo') return null;
         return <String, Object?>{
           'appVersion': '0.5.4',
@@ -83,9 +97,12 @@ void main() {
           'serverVersion': '0.1.184',
           'harnessPhase': 'READY',
           'harnessPort': 3000,
+          'manufacturer': 'EvilCorp',
           'model': 'private-device-name',
           'address': 'http://127.0.0.1:3000',
-          'workspace': 'private-workspace',
+          'workspace': '/Users/alice/private-workspace',
+          'secret': 'sk-synthetic-SECRET-1234567890',
+          'message': 'synthetic private message body',
           'sourceUrl': 'https://example.invalid',
           if (!mac) 'fork': {'upstreamBase': 'desktop app'},
         };
@@ -122,7 +139,7 @@ void main() {
       ));
       await t.pumpAndSettle();
       expect(t.takeException(), isNull);
-      expect(find.textContaining('0.5.4 (504)'), findsOneWidget);
+      expect(find.textContaining('0.5.4 (504)'), findsWidgets);
       expect(find.textContaining(zh ? '源码尚未公开' : 'has not been published'),
           findsOneWidget);
       expect(find.textContaining('v0.9.6-pre.4'), findsOneWidget);
@@ -160,20 +177,52 @@ void main() {
       }
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
+      // The redacted preview is visible locally by default without writing the clipboard.
+      expect(clipboard, isEmpty);
+      await t.scrollUntilVisible(
+        find.text(zh ? '脱敏诊断预览' : 'Redacted diagnostics preview'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('diagnostics-preview-card')), findsOneWidget);
+      final previewFinder = find.byKey(const ValueKey('diagnostics-preview'));
+      final previewText = t.widget<SelectableText>(previewFinder).data!;
+      expect(previewText, contains('Moze 0.5.4 (504)'));
+      expect(previewText, contains(zh ? '客户端类型：日用版' : 'Client type: Daily'));
+      expect(previewText, contains('48977be'));
+      expect(previewText, contains('0.1.184'));
+      expect(previewText, contains(zh ? '网络' : 'Network'));
+      for (final secret in [
+        'private-workspace',
+        'private-device-name',
+        'EvilCorp',
+        'sk-synthetic-SECRET',
+        'synthetic private message',
+        '/Users/alice',
+      ]) {
+        expect(previewText, isNot(contains(secret)));
+      }
       await _tap(t, zh ? '复制版本摘要' : 'Copy version summary');
-      expect(clipboard, ['Moze 0.5.4 (504) $os']);
-      await _tap(t, zh ? '本机详情' : 'Local details');
-      expect(find.text('private-workspace'), findsOneWidget);
-      final full = zh ? '复制完整诊断信息' : 'Copy full diagnostics';
-      await _tap(t, full);
-      await _tap(t, zh ? '取消' : 'Cancel');
       expect(clipboard, hasLength(1));
-      await _tap(t, full);
-      await _tap(t, zh ? '复制' : 'Copy');
-      expect(clipboard.last, startsWith('Moze 0.5.4 (504)'));
-      expect(clipboard.last, contains('private-workspace'));
-      expect(clipboard.last, contains('private-device-name'));
-      expect(clipboard.last, contains('http://127.0.0.1:3000'));
+      final summaryLines = clipboard.single.split('\n');
+      expect(summaryLines.first, 'Moze 0.5.4 (504) · $os');
+      expect(summaryLines, contains('channel: unknown'));
+      await _tap(t, zh ? '复制脱敏诊断' : 'Copy redacted diagnostics');
+      expect(clipboard, hasLength(2));
+      expect(clipboard.last, contains('Moze 0.5.4 (504)'));
+      expect(clipboard.last, contains('48977be'));
+      expect(clipboard.last, contains(zh ? '已连接' : 'Connected'));
+      for (final secret in [
+        'private-workspace',
+        'private-device-name',
+        'EvilCorp',
+        'sk-synthetic-SECRET',
+        'synthetic private message',
+        '/Users/alice',
+      ]) {
+        expect(clipboard.last, isNot(contains(secret)));
+      }
       if (!mac) {
         await _tap(t, zh ? '回滚' : 'Rollback');
         expect(clipboard.last, startsWith('scripts/moze-rollback.sh'));

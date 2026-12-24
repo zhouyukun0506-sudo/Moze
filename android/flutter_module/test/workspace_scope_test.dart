@@ -100,4 +100,54 @@ void main() {
         channel, (_) async => throw PlatformException(code: 'revoked'));
     expect(await WorkspaceScope.capture(), isNull);
   });
+
+  test('launch target validates workspace, device, conversation and message ids',
+      () {
+    final mac = MozeLaunchTarget.parse({
+      'eventId': 'evt-1',
+      'workspaceId': 'mac-A',
+      'workspaceMode': 'mac',
+      'deviceId': 'mac-A',
+      'botId': 'bot-1',
+      'threadId': 't-1',
+      'messageId': 'm-1',
+    })!;
+    expect(mac.workspace, 'mac:mac-A');
+    expect(mac.macId, 'mac-A');
+    expect(mac.deviceId, 'mac-A');
+    expect(mac.botId, 'bot-1');
+    expect(mac.threadId, 't-1');
+    expect(mac.messageId, 'm-1');
+    expect(mac.opensConversation, isTrue);
+    expect(mac.hasExplicitRoute, isTrue);
+
+    final local = MozeLaunchTarget.parse(
+        {'workspace': 'local', 'page': 'appearance'})!;
+    expect(local.workspace, 'local');
+    expect(local.macId, isNull);
+    expect(local.hasExplicitRoute, isTrue);
+
+    final deviceOnly =
+        MozeLaunchTarget.parse({'deviceId': 'mac-B', 'botId': 'b'})!;
+    expect(deviceOnly.workspace, 'mac:mac-B');
+
+    final guide = MozeLaunchTarget.parse({'showWelcome': true})!;
+    expect(guide.hasExplicitRoute, isFalse);
+
+    for (final invalid in <Map<String, Object?>>[
+      {'workspaceId': 'mac-A', 'workspaceMode': 'local', 'botId': 'b'},
+      {'workspaceId': 'mac-A', 'deviceId': 'mac-B', 'botId': 'b'},
+      {'workspaceMode': 'mac', 'botId': 'b'},
+      {'workspaceId': '../x', 'botId': 'b'},
+      {'workspace': 'mac:../x', 'botId': 'b'},
+      {'workspaceId': 'mac-A', 'workspace': 'local', 'botId': 'b'},
+      {'botId': 'b', 'groupId': 'g'},
+      {'messageId': 'm-1'},
+      {'botId': 'bad\nid'},
+      {'workspaceId': 'mac-A', 'deviceId': 'not valid!', 'botId': 'b'},
+      {'eventId': 7, 'showWelcome': true},
+    ]) {
+      expect(MozeLaunchTarget.parse(invalid), isNull, reason: '$invalid');
+    }
+  });
 }

@@ -96,7 +96,7 @@ final class MozeDetachedScope {
       case "sendChatMessage", "steerQueuedChatMessage":
         return scoped(args) && args["sendWorkspace"] as? String == "local"
       case "chatThreadAction":
-        return scoped(args) && ["rename", "pin"].contains(args["action"] as? String ?? "")
+        return scoped(args) && ["rename", "pin", "fork"].contains(args["action"] as? String ?? "")
       default:
         return false
       }
@@ -304,7 +304,7 @@ private final class MozeDeskShortcut {
     }
     if index != selected {
       var next: EventHotKeyRef?
-      if index != 0 {
+      if index != 0 && !MozeInstanceScope.isQaIsolated() {
         let (_, key, modifiers) = Self.choices[index]
         let id = EventHotKeyID(signature: Self.signature, id: UInt32(index))
         guard RegisterEventHotKey(key, modifiers, id, GetApplicationEventTarget(), 0, &next) == noErr
@@ -314,7 +314,7 @@ private final class MozeDeskShortcut {
       self.ref = next
       selected = index
     }
-    if persist { UserDefaults.standard.set(index, forKey: Self.storage) }
+    if persist { MozeDefaults.shared.set(index, forKey: Self.storage) }
     conflict = false
     return true
   }
@@ -367,15 +367,15 @@ final class MozeDesktopTools: NSObject, NSWindowDelegate {
       case "windows":
         reply(Array(self.sessions.keys))
       case "readCompareWidth":
-        let value = UserDefaults.standard.double(forKey: Self.compareWidthKey)
+        let value = MozeDefaults.shared.double(forKey: Self.compareWidthKey)
         reply(value.isFinite && (350...740).contains(value) ? value : 0.0)
       case "writeCompareWidth":
         guard let value = args["width"] as? Double, value.isFinite,
               value == 0 || (350...740).contains(value) else { reply(false); return }
         if value == 0 {
-          UserDefaults.standard.removeObject(forKey: Self.compareWidthKey)
+          MozeDefaults.shared.removeObject(forKey: Self.compareWidthKey)
         } else {
-          UserDefaults.standard.set(value, forKey: Self.compareWidthKey)
+          MozeDefaults.shared.set(value, forKey: Self.compareWidthKey)
         }
         reply(true)
       case "status":
@@ -410,7 +410,7 @@ final class MozeDesktopTools: NSObject, NSWindowDelegate {
       }
     }
     shortcut.trigger = activateQuickWindow
-    shortcut.select(UserDefaults.standard.integer(forKey: MozeDeskShortcut.storage), persist: false)
+    shortcut.select(MozeDefaults.shared.integer(forKey: MozeDeskShortcut.storage), persist: false)
   }
 
   func openNewChat() { primary?.invokeMethod("newChat", arguments: nil) }
@@ -455,10 +455,8 @@ final class MozeDesktopTools: NSObject, NSWindowDelegate {
     // The Flutter toolbar sits below the traffic-light hit regions. Keep
     // the Window menu and VoiceOver title; don't repeat it above the strip.
     window.titleVisibility = .hidden
-    window.titlebarAppearsTransparent = true
-    window.titlebarSeparatorStyle = .none
     window.toolbarStyle = .unifiedCompact
-    window.backgroundColor = .windowBackgroundColor
+    window.mozeInstallSolidChrome()
     window.hasShadow = true
     window.isReleasedWhenClosed = false
     window.isRestorable = false

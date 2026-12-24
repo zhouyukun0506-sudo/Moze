@@ -55,6 +55,12 @@ export const localLlmConfigPatchSchema = z.object({
     instanceId: z.string().trim().min(1).max(120),
     model: z.string().trim().min(1).max(160),
   }).strict().optional(),
+  externalConsent: z.object({
+    endpoint: z.string().trim().min(1).max(300),
+    contextTurns: z.number().int().min(0).max(16),
+    autoHumanize: z.boolean(),
+    grantedAt: z.number().int().nonnegative().optional(),
+  }).strict().optional(),
   temperature: z.number().min(0).max(1.5).optional(),
   topP: z.number().min(0.1).max(1).optional(),
   maxTokens: z.number().int().min(64).max(2048).optional(),
@@ -79,6 +85,8 @@ export type LocalLlmConfig = {
   workerInstanceId: string;
   workerModel: string;
   workerConsent?: { instanceId: string; model: string };
+  /** Explicit confirmation before sending text to a service that is not the built-in on-device llama-server. */
+  externalConsent?: LocalLlmExternalConsent;
   temperature: number;
   topP: number;
   maxTokens: number;
@@ -87,11 +95,36 @@ export type LocalLlmConfig = {
   updatedAt: number;
 };
 
+export type LocalLlmExternalConsent = {
+  endpoint: string;
+  /** Largest humanizer context turn count the person agreed to send; expanding beyond it needs fresh confirmation. */
+  contextTurns: number;
+  /** True when automatic rewriting after each bot reply was part of the confirmed scope. */
+  autoHumanize: boolean;
+  /** Time the confirmation was recorded; legacy records without a timestamp are stamped when read. */
+  grantedAt?: number;
+};
+
+export type LocalLlmHealthReason =
+  | "ok"
+  | "unconfigured"
+  | "connect_failed"
+  | "tls_untrusted"
+  | "auth_failed"
+  | "model_missing";
+
 export type LocalLlmHealth = {
   reachable: boolean;
   status: string;
   models: string[];
+  reason: LocalLlmHealthReason;
   error?: string;
+};
+
+export type LocalLlmExternalStatus = {
+  externalService: boolean;
+  externalConsentValid: boolean;
+  externalConsentRequired: boolean;
 };
 
 export type ProtectedText = {
@@ -544,6 +577,88 @@ export function normalizeLocalEndpoint(raw: string, allowRemoteEndpoint = false)
   return `${url.origin}${cleanPath || "/v1"}`;
 }
 
+/** True unless requests stay inside the built-in on-device llama-server at the default endpoint. */
+export function isExternalLocalLlmService(
+  cfg: Pick<LocalLlmConfig, "endpoint">,
+  byoOnly: boolean,
+): boolean {
+  return byoOnly || cfg.endpoint !== DEFAULT_LOCAL_LLM_ENDPOINT;
+}
+
+/** Server-side gate: external humanizing requires consent bound to the endpoint, context scope and auto mode. */
+export function externalConsentSatisfied(
+  cfg: Pick<LocalLlmConfig, "endpoint" | "externalConsent" | "humanizerContextTurns" | "autoHumanize">,
+  byoOnly: boolean,
+): boolean {
+  if (!isExternalLocalLlmService(cfg, byoOnly)) return true;
+  const consent = cfg.externalConsent;
+  if (!consent) return false;
+  if (consent.endpoint !== cfg.endpoint) return false;
+  if (consent.contextTurns < cfg.humanizerContextTurns) return false;
+  if (cfg.autoHumanize && consent.autoHumanize !== true) return false;
+  return true;
+}
+
+const TLS_ERROR_CODE_RE =
+  /^(?:DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?|CERT_(?:HAS_EXPIRED|UNTRUSTED|SIGNATURE_FAILURE|REVOKED|NOT_YET_VALID)|ERR_TLS_CERT_ALTNAME_INVALID|ERR_SSL_[A-Z0-9_]+|ERR_TLS_[A-Z0-9_]+)$/;
+const TLS_ERROR_TEXT_RE =
+  /self[- ]signed certificate|unable to verify (?:the )?(?:first )?certificate|certificate (?:is )?(?:not trusted|expired|has expired|untrusted)|cert_has_expired|depth_zero_self_signed_cert|err_tls_cert_altname_invalid|tls handshake|certificate verify failed/i;
+
+/** Classifies a transport failure without including request headers or body in the diagnosis. */
+export function classifyLocalLlmTransportError(error: unknown): "tls_untrusted" | "connect_failed" {
+  const seen = new Set<unknown>();
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 6 && cursor && typeof cursor === "object" && !seen.has(cursor); depth += 1) {
+    seen.add(cursor);
+    const record = cursor as { code?: unknown; message?: unknown; cause?: unknown };
+    const code = typeof record.code === "string" ? record.code : "";
+    const message = typeof record.message === "string" ? record.message : "";
+    if (TLS_ERROR_CODE_RE.test(code) || TLS_ERROR_TEXT_RE.test(message)) return "tls_untrusted";
+    cursor = record.cause;
+  }
+  return "connect_failed";
+}
+
+function describeTransportError(error: unknown): string {
+  const seen = new Set<unknown>();
+  let cursor: unknown = error;
+  let message = "";
+  for (let depth = 0; depth < 6 && cursor && typeof cursor === "object" && !seen.has(cursor); depth += 1) {
+    seen.add(cursor);
+    const record = cursor as { message?: unknown; cause?: unknown };
+    if (!message && typeof record.message === "string" && record.message.trim()) {
+      message = record.message.trim().slice(0, 240);
+    }
+    cursor = record.cause;
+  }
+  return message || "Local model server unavailable";
+}
+
+function sanitizeStoredConsent(
+  raw: { endpoint: string; contextTurns: number; autoHumanize: boolean; grantedAt?: number } | undefined,
+  endpoint: string,
+  allowRemoteEndpoint: boolean,
+  next: Pick<LocalLlmConfig, "humanizerContextTurns" | "autoHumanize">,
+): LocalLlmExternalConsent | undefined {
+  if (!raw) return undefined;
+  let consentEndpoint: string;
+  try {
+    consentEndpoint = normalizeLocalEndpoint(raw.endpoint, allowRemoteEndpoint);
+  } catch {
+    return undefined;
+  }
+  if (consentEndpoint !== endpoint) return undefined;
+  if (raw.contextTurns < next.humanizerContextTurns) return undefined;
+  if (next.autoHumanize && raw.autoHumanize !== true) return undefined;
+  const grantedAt = Number.isFinite(raw.grantedAt) && (raw.grantedAt ?? 0) > 0 ? raw.grantedAt! : Date.now();
+  return {
+    endpoint: consentEndpoint,
+    contextTurns: raw.contextTurns,
+    autoHumanize: raw.autoHumanize,
+    grantedAt,
+  };
+}
+
 function defaultConfig(): LocalLlmConfig {
   return {
     mode: "both",
@@ -706,6 +821,7 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
         workerInstanceId: parsed.workerInstanceId,
         workerModel: parsed.workerModel,
         workerConsent: parsed.workerConsent,
+        externalConsent: parsed.externalConsent,
         temperature: parsed.temperature,
         topP: parsed.topP,
         maxTokens: parsed.maxTokens,
@@ -740,9 +856,14 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
         endpoint,
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
       };
+      delete merged.externalConsent;
       if (byoOnly && !canUseExternal) {
         merged.mode = "off";
         merged.externalConfigured = false;
+      }
+      if (isExternalLocalLlmService(merged, byoOnly)) {
+        const consent = sanitizeStoredConsent(patch.data.externalConsent, endpoint, allowRemoteEndpoint, merged);
+        if (consent) merged.externalConsent = consent;
       }
       cached = merged;
       return { ...merged };
@@ -769,13 +890,15 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
     }
     const allowRemoteEndpoint = parsed.data.allowRemoteEndpoint ?? current.allowRemoteEndpoint;
     const endpoint = normalizeLocalEndpoint(parsed.data.endpoint ?? current.endpoint, allowRemoteEndpoint);
+    const { externalConsent: requestedConsent, ...patchFields } = parsed.data;
     const next: LocalLlmConfig = {
       ...current,
-      ...stripUndefined(parsed.data),
+      ...stripUndefined(patchFields),
       allowRemoteEndpoint,
       endpoint,
       updatedAt: Date.now(),
     };
+    delete next.externalConsent;
     if (byoOnly && !next.externalConfigured) next.mode = "off";
     const chatEnabled = next.mode === "both" || next.mode === "chat";
     const explicitInstance = (next.workerInstanceId ?? "").trim();
@@ -787,6 +910,33 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
       (!explicitInstance || consent!.instanceId === explicitInstance) &&
       (!explicitModel || consent!.model === explicitModel);
     if (!consentConsistent) delete next.workerConsent;
+    if (isExternalLocalLlmService(next, byoOnly)) {
+      if (requestedConsent) {
+        let consentEndpoint: string;
+        try {
+          consentEndpoint = normalizeLocalEndpoint(requestedConsent.endpoint, allowRemoteEndpoint);
+        } catch {
+          throw new LocalLlmError(400, "External confirmation must use a valid service address.");
+        }
+        if (consentEndpoint !== endpoint ||
+            requestedConsent.contextTurns < next.humanizerContextTurns ||
+            (next.autoHumanize && requestedConsent.autoHumanize !== true)) {
+          throw new LocalLlmError(
+            400,
+            "External confirmation does not match the service address and data scope being saved.",
+          );
+        }
+        next.externalConsent = {
+          endpoint,
+          contextTurns: requestedConsent.contextTurns,
+          autoHumanize: requestedConsent.autoHumanize,
+          grantedAt: Date.now(),
+        };
+      } else {
+        const carried = sanitizeStoredConsent(current.externalConsent, endpoint, allowRemoteEndpoint, next);
+        if (carried) next.externalConsent = carried;
+      }
+    }
     return persistConfig(next);
   }
 
@@ -822,71 +972,115 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
       endpoint,
       updatedAt: typeof updatedAt === "number" ? updatedAt : Date.now(),
     };
+    delete next.externalConsent;
     if (!next.workerConsent) delete next.workerConsent;
+    if (isExternalLocalLlmService(next, byoOnly)) {
+      const consent = sanitizeStoredConsent(parsed.data.externalConsent, endpoint, allowRemoteEndpoint, next);
+      if (consent) next.externalConsent = consent;
+    }
     return persistConfig(next);
   }
 
+  // Self-check only reads service status and the model catalog. It never sends chat content.
   async function health(overrideEndpoint?: string): Promise<LocalLlmHealth> {
     const cfg = readConfig();
     if (byoOnly && !cfg.externalConfigured) {
-      return { reachable: false, status: "needs_configuration", models: [], error: missingEndpoint().message };
+      return {
+        reachable: false,
+        status: "needs_configuration",
+        models: [],
+        reason: "unconfigured",
+        error: missingEndpoint().message,
+      };
     }
     const endpoint = !byoOnly && overrideEndpoint
       ? normalizeLocalEndpoint(overrideEndpoint, cfg.allowRemoteEndpoint)
       : cfg.endpoint;
     const baseOrigin = endpoint.replace(/\/v1$/u, "");
+    let status = "unknown";
     try {
-      let status = "unknown";
-      try {
-        const healthRes = await fetch(`${baseOrigin}/health`, {
-          signal: AbortSignal.timeout(2_000),
-          redirect: "error",
-        });
-        if (healthRes.ok) {
-          const json = (await healthRes.json().catch(() => ({}))) as { status?: string };
-          status = typeof json.status === "string" ? json.status : "ok";
-        } else {
-          status = `http_${healthRes.status}`;
-        }
-      } catch {
-        // Fallback to /models check directly when a server does not expose /health.
+      const healthRes = await fetch(`${baseOrigin}/health`, {
+        signal: AbortSignal.timeout(2_000),
+        redirect: "error",
+      });
+      if (healthRes.ok) {
+        const json = (await healthRes.json().catch(() => ({}))) as { status?: string };
+        status = typeof json.status === "string" ? json.status : "ok";
+      } else {
+        status = `http_${healthRes.status}`;
       }
-      const modelsRes = await fetch(`${endpoint}/models`, {
+    } catch {
+      // Fallback to /models check directly when a server does not expose /health.
+    }
+    let modelsRes: Response;
+    try {
+      modelsRes = await fetch(`${endpoint}/models`, {
         signal: AbortSignal.timeout(2_500),
         redirect: "error",
       });
-      if (!modelsRes.ok) {
-        return {
-          reachable: false,
-          status: status === "unknown" ? `http_${modelsRes.status}` : status,
-          models: [],
-          error: `Local server returned HTTP ${modelsRes.status}`,
-        };
-      }
-      const body = (await modelsRes.json().catch(() => ({}))) as { data?: Array<{ id?: unknown }> };
-      const rawModels = Array.isArray(body.data) ? body.data : [];
-      const models = rawModels
-        .map((row) => (typeof row?.id === "string" ? row.id : ""))
-        .filter(Boolean);
-      const expectedModels = new Set(byoOnly ? [cfg.model] : [cfg.model, DEFAULT_LOCAL_LLM_MODEL]);
-      if ((byoOnly || rawModels.length > 0) && !models.some((id) => expectedModels.has(id))) {
-        return {
-          reachable: false,
-          status: status === "unknown" ? "ok" : status,
-          models,
-          error: byoOnly ? `The configured service is not serving model "${cfg.model}".` :
-            `Endpoint is not serving model "${cfg.model}" (or alias "${DEFAULT_LOCAL_LLM_MODEL}"); found: ${models.length > 0 ? models.join(", ") : "no named models"}`,
-        };
-      }
-      return { reachable: true, status: status === "unknown" ? "ok" : status, models };
     } catch (error) {
+      const reason = classifyLocalLlmTransportError(error);
       return {
         reachable: false,
         status: "offline",
         models: [],
-        error: error instanceof Error ? error.message : "Local model server unavailable",
+        reason,
+        error: reason === "tls_untrusted"
+          ? "The service certificate is not trusted."
+          : `Local model server unavailable: ${describeTransportError(error)}`,
       };
     }
+    if (!modelsRes.ok) {
+      if (modelsRes.status === 401 || modelsRes.status === 403) {
+        return {
+          reachable: false,
+          status: `http_${modelsRes.status}`,
+          models: [],
+          reason: "auth_failed",
+          error: `The service rejected authorization (HTTP ${modelsRes.status}).`,
+        };
+      }
+      return {
+        reachable: false,
+        status: status === "unknown" ? `http_${modelsRes.status}` : status,
+        models: [],
+        reason: "connect_failed",
+        error: `Local server returned HTTP ${modelsRes.status}`,
+      };
+    }
+    let body: { data?: Array<{ id?: unknown }> };
+    try {
+      body = (await modelsRes.json().catch(() => ({}))) as { data?: Array<{ id?: unknown }> };
+    } catch {
+      return {
+        reachable: false,
+        status: status === "unknown" ? "invalid_catalog" : status,
+        models: [],
+        reason: "connect_failed",
+        error: "The service returned an unreadable model catalog.",
+      };
+    }
+    const rawModels = Array.isArray(body.data) ? body.data : [];
+    const models = rawModels
+      .map((row) => (typeof row?.id === "string" ? row.id : ""))
+      .filter(Boolean);
+    const expectedModels = new Set(byoOnly ? [cfg.model] : [cfg.model, DEFAULT_LOCAL_LLM_MODEL]);
+    if ((byoOnly || rawModels.length > 0) && !models.some((id) => expectedModels.has(id))) {
+      return {
+        reachable: false,
+        status: status === "unknown" ? "ok" : status,
+        models,
+        reason: "model_missing",
+        error: byoOnly ? `The configured service is not serving model "${cfg.model}".` :
+          `Endpoint is not serving model "${cfg.model}" (or alias "${DEFAULT_LOCAL_LLM_MODEL}"); found: ${models.length > 0 ? models.join(", ") : "no named models"}`,
+      };
+    }
+    return {
+      reachable: true,
+      status: status === "unknown" ? "ok" : status,
+      models,
+      reason: "ok",
+    };
   }
 
   async function humanizeText(input: {
@@ -900,6 +1094,12 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
   }): Promise<{ text: string; originalText: string; model: string; elapsedMs: number; tokensPerSecond?: number }> {
     const cfg = readConfig();
     if (byoOnly && !cfg.externalConfigured) throw missingEndpoint();
+    if (!externalConsentSatisfied(cfg, byoOnly)) {
+      throw new LocalLlmError(
+        409,
+        "This service is external to the on-device engine. Confirm what will be sent in Local Model settings before humanizing.",
+      );
+    }
     const originalText = input.text.trim();
     if (!originalText) {
       throw new LocalLlmError(400, "Text to humanize cannot be empty.");
@@ -1227,6 +1427,17 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
     }
   }
 
+  function externalStatus(): LocalLlmExternalStatus {
+    const cfg = readConfig();
+    const externalService = isExternalLocalLlmService(cfg, byoOnly);
+    const externalConsentValid = externalConsentSatisfied(cfg, byoOnly);
+    return {
+      externalService,
+      externalConsentValid,
+      externalConsentRequired: externalService && !externalConsentValid,
+    };
+  }
+
   return {
     getConfig: readConfig,
     saveConfig,
@@ -1236,6 +1447,7 @@ export function createMozeLocalLlm(dataDir: string, options: {byoOnly?: boolean}
     streamHumanizeMessage,
     cancelHumanize,
     autoHumanizeMessage,
+    externalStatus,
   };
 }
 

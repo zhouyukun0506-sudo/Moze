@@ -13,10 +13,13 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.webkit.WebViewCompat
 import org.json.JSONArray
+import java.io.ByteArrayInputStream
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -52,6 +55,8 @@ import java.util.concurrent.atomic.AtomicInteger
 object VirtualWebController {
 
     private const val TAG = "OMB-Web"
+    /** Dedicated WebView profile, never the app's default cookie jar. */
+    private const val VIRTUAL_PROFILE = "omb-virtual-web"
 
     /** Phone viewport (CSS px) - matches a modern Android phone. */
     private const val PHONE_WIDTH = 412.0
@@ -196,11 +201,33 @@ object VirtualWebController {
         // back blank. Must be set before the first WebView is instantiated.
         WebView.enableSlowWholeDocumentDraw()
         val web = WebView(context)
+        BrowserProfiles.profile(VIRTUAL_PROFILE)?.let { profile ->
+            try {
+                WebViewCompat.setProfile(web, profile.name)
+            } catch (t: Throwable) {
+                Log.w(TAG, "could not attach the virtual browser profile", t)
+            }
+            try {
+                profile.cookieManager.setAcceptCookie(true)
+                profile.cookieManager.setAcceptThirdPartyCookies(web, false)
+            } catch (t: Throwable) {
+                Log.w(TAG, "could not configure the virtual browser cookies", t)
+            }
+        } ?: run {
+            // No multi-profile provider: still never share the app's backend
+            // session cookies; loopback URLs are refused below.
+            runCatching {
+                CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
+            }
+        }
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = false
             allowFileAccess = false
             allowContentAccess = false
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             mediaPlaybackRequiresUserGesture = true
@@ -212,8 +239,24 @@ object VirtualWebController {
         web.setBackgroundColor(0xFFFFFFFF.toInt())
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // http/https only; everything else (intents, files, data:) is refused.
-                return request.url.scheme !in setOf("http", "https")
+                // http/https only, and never loopback, metadata hosts or our own ports.
+                val url = request.url.toString()
+                return !SandboxUrlPolicy.isHttpUrl(url) ||
+                    SandboxUrlPolicy.virtualWebRefusal(url, BrowserBridge.ownPorts()) != null
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val url = request.url.toString()
+                val refusal = SandboxUrlPolicy.virtualWebRefusal(url, BrowserBridge.ownPorts())
+                if (refusal == null) return null
+                return WebResourceResponse(
+                    "text/plain",
+                    "utf-8",
+                    403,
+                    "Forbidden",
+                    mapOf("cache-control" to "no-store"),
+                    ByteArrayInputStream("Blocked: $refusal".toByteArray(Charsets.UTF_8)),
+                )
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -222,8 +265,6 @@ object VirtualWebController {
             }
         }
         web.webChromeClient = WebChromeClient()
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
         return web
     }
 
@@ -297,9 +338,11 @@ object VirtualWebController {
         val width = args.optDouble("width", if (desktopMode) DESKTOP_WIDTH else PHONE_WIDTH)
         val height = args.optDouble("height", if (desktopMode) DESKTOP_HEIGHT else PHONE_HEIGHT)
         val timeoutMs = args.optLong("timeoutMs", 20_000).coerceIn(2_000, 90_000)
-        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+        if (!SandboxUrlPolicy.isHttpUrl(url)) {
             throw IllegalArgumentException("url must start with http:// or https:// (got ${JSONObject.quote(url)})")
         }
+        val refusal = SandboxUrlPolicy.virtualWebRefusal(url, BrowserBridge.ownPorts())
+        if (refusal != null) throw IllegalArgumentException(refusal)
         // 1. Main thread: stage + viewport + loadUrl (quick, never blocks).
         mainCall("open", 10_000) {
             ensureStageOnMain()

@@ -1,7 +1,9 @@
 // An in-memory mailbox, not a tunnel. A request is inert until the paired
 // phone pulls it and grants an operation there. No paths or methods supplied
 // by a client can turn into a host request, shell command or file access here.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { IncomingMessage } from "node:http";
 import { workspaceId } from "./phone-workspace-snapshot.ts";
 
@@ -523,3 +525,430 @@ export function createPhoneRelay(now = Date.now, clearSnapshot?: (id: string) =>
   };
 }
 export type PhoneRelay = ReturnType<typeof createPhoneRelay>;
+
+export type ContinuationDirection = "phoneToMac" | "macToPhone";
+export type ContinuationStatus = "pending" | "accepted" | "later" | "rejected" | "revoked" | "expired";
+export interface ContinuationAttachmentMeta {
+  id: string;
+  name: string;
+  size: number;
+  sha256?: string;
+}
+export interface ContinuationLocation {
+  kind: "chat" | "doc" | "composer";
+  botId?: string;
+  groupId?: string;
+  threadId?: string;
+  messageId?: string;
+  docId?: string;
+  docVersionId?: string;
+  cursorOffset?: number;
+  title?: string;
+}
+export interface ContinuationDocCopy {
+  docId: string;
+  title: string;
+  markdown: string;
+  versionLabel?: string;
+}
+export interface ContinuationConsent {
+  includeLocation: boolean;
+  includeDraft: boolean;
+  includeDocCopy: boolean;
+  includeAttachments: boolean;
+}
+export interface ContinuationHandoffItem {
+  schemaVersion: 1;
+  handoffId: string;
+  transferId?: string;
+  direction: ContinuationDirection;
+  deviceId: string;
+  deviceLabel: string;
+  workspaceScope: string;
+  hasSharedWorkspaceAccess: boolean;
+  location: ContinuationLocation;
+  contentConsent: ContinuationConsent;
+  draftText?: string;
+  docCopy?: ContinuationDocCopy;
+  attachments?: ContinuationAttachmentMeta[];
+  digestSha256: string;
+  status: ContinuationStatus;
+  writeCount: number;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  confirmedAt?: number;
+}
+
+const HANDOFF_ID_RE = /^[A-Za-z0-9_.:-]{8,96}$/;
+const TRANSFER_ID_RE = /^tx_[0-9a-f]{16,40}$/;
+const SCOPE_RE = /^(local|mac:[A-Za-z0-9_-]{1,80})$/;
+const HANDOFF_TTL_MS = 24 * 60 * 60_000;
+const HANDOFF_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
+export function createContinuationHandoffStore(now = Date.now, storagePath?: string) {
+  const items = new Map<string, ContinuationHandoffItem>();
+  let diskWrites = 0;
+
+  const persist = () => {
+    if (!storagePath) return;
+    const dir = dirname(storagePath);
+    let tmp = "";
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (existsSync(storagePath) && lstatSync(storagePath).isSymbolicLink()) {
+        return;
+      }
+      const payload = JSON.stringify({
+        schemaVersion: 1,
+        items: [...items.values()],
+      });
+      tmp = `${storagePath}.${randomBytes(6).toString("hex")}.tmp`;
+      writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, storagePath);
+      chmodSync(storagePath, 0o600);
+      diskWrites += 1;
+    } catch {
+      if (tmp) {
+        try { unlinkSync(tmp); } catch {}
+      }
+    }
+  };
+
+  const loadPersisted = () => {
+    if (!storagePath) return;
+    try {
+      if (!existsSync(storagePath) || lstatSync(storagePath).isSymbolicLink()) return;
+      const raw = JSON.parse(readFileSync(storagePath, "utf8")) as unknown;
+      if (!object(raw) || raw.schemaVersion !== 1 || !Array.isArray(raw.items)) return;
+      for (const row of raw.items) {
+        if (!object(row)) continue;
+        if (typeof row.handoffId !== "string" || !HANDOFF_ID_RE.test(row.handoffId)) continue;
+        if (typeof row.deviceId !== "string" || !workspaceId(row.deviceId)) continue;
+        if (typeof row.workspaceScope !== "string" || !SCOPE_RE.test(row.workspaceScope)) continue;
+        if (row.direction !== "phoneToMac" && row.direction !== "macToPhone") continue;
+        if (typeof row.digestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(row.digestSha256)) continue;
+        if (typeof row.status !== "string" || !["pending", "accepted", "later", "rejected", "revoked", "expired"].includes(row.status)) continue;
+        // Strip any unexpected fields (never persist credentials/tokens).
+        const item = structuredClone(row) as unknown as ContinuationHandoffItem;
+        items.set(`${item.deviceId}:${item.handoffId}`, item);
+      }
+    } catch {
+      // Corrupted or unreadable state starts empty without blocking Companion startup.
+    }
+  };
+
+  loadPersisted();
+
+  const pruneExpired = (allowPersist = false) => {
+    const t = now();
+    let changed = false;
+    for (const [key, item] of items) {
+      if ((item.status === "pending" || item.status === "later") && item.expiresAt <= t) {
+        item.status = "expired";
+        item.updatedAt = t;
+        changed = true;
+      } else if (
+        (item.status === "expired" || item.status === "revoked" || item.status === "rejected" || item.status === "accepted") &&
+        t - item.updatedAt > HANDOFF_TERMINAL_RETENTION_MS
+      ) {
+        items.delete(key);
+        changed = true;
+      }
+    }
+    if (items.size > 128) {
+      const oldest = [...items.values()].sort((a, b) => a.updatedAt - b.updatedAt);
+      for (const item of oldest.slice(0, items.size - 128)) {
+        items.delete(`${item.deviceId}:${item.handoffId}`);
+        changed = true;
+      }
+    }
+    if (changed && allowPersist) persist();
+    return t;
+  };
+
+  const validStr = (v: unknown, maxBytes: number, allowEmpty = false): v is string =>
+    typeof v === "string" && (allowEmpty || v.length > 0) && Buffer.byteLength(v) <= maxBytes &&
+    !/[\u0000\uD800-\uDFFF]/u.test(v);
+
+  const sanitizeLocation = (raw: unknown): ContinuationLocation | null => {
+    if (!object(raw)) return null;
+    if (raw.kind !== "chat" && raw.kind !== "doc" && raw.kind !== "composer") return null;
+    const out: ContinuationLocation = { kind: raw.kind };
+    for (const k of ["botId", "groupId", "threadId", "messageId", "docId", "docVersionId"] as const) {
+      if (raw[k] !== undefined) {
+        if (!workspaceId(raw[k])) return null;
+        out[k] = raw[k] as string;
+      }
+    }
+    if (raw.cursorOffset !== undefined) {
+      if (typeof raw.cursorOffset !== "number" || !Number.isSafeInteger(raw.cursorOffset) || raw.cursorOffset < 0 || raw.cursorOffset > 1_000_000) return null;
+      out.cursorOffset = raw.cursorOffset;
+    }
+    if (raw.title !== undefined) {
+      if (!validStr(raw.title, 480, true)) return null;
+      out.title = raw.title.slice(0, 120);
+    }
+    return out;
+  };
+
+  return {
+    offer(
+      deviceId: string,
+      deviceLabel: string,
+      direction: ContinuationDirection,
+      raw: unknown,
+    ): { ok: true; handoff: ContinuationHandoffItem; deduplicated: boolean } | { ok: false; status: number; code: string; error: string } {
+      const t = pruneExpired();
+      if (!workspaceId(deviceId) || !object(raw)) {
+        return { ok: false, status: 400, code: "handoff_bad_request", error: "Invalid continuation handoff payload." };
+      }
+      if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
+        return { ok: false, status: 400, code: "handoff_bad_schema", error: "Unsupported handoff schemaVersion." };
+      }
+      if (typeof raw.handoffId !== "string" || !HANDOFF_ID_RE.test(raw.handoffId)) {
+        return { ok: false, status: 400, code: "handoff_bad_id", error: "Invalid handoffId." };
+      }
+      if (raw.transferId !== undefined && (typeof raw.transferId !== "string" || !TRANSFER_ID_RE.test(raw.transferId))) {
+        return { ok: false, status: 400, code: "handoff_bad_transfer_id", error: "Invalid transferId." };
+      }
+      if (typeof raw.workspaceScope !== "string" || !SCOPE_RE.test(raw.workspaceScope)) {
+        return { ok: false, status: 400, code: "handoff_bad_scope", error: "Invalid workspaceScope." };
+      }
+      const location = sanitizeLocation(raw.location);
+      if (!location || !object(raw.contentConsent)) {
+        return { ok: false, status: 400, code: "handoff_bad_location", error: "Invalid location or contentConsent." };
+      }
+      const consent: ContinuationConsent = {
+        includeLocation: raw.contentConsent.includeLocation !== false,
+        includeDraft: raw.contentConsent.includeDraft === true,
+        includeDocCopy: raw.contentConsent.includeDocCopy === true,
+        includeAttachments: raw.contentConsent.includeAttachments === true,
+      };
+      const hasSharedWorkspaceAccess = raw.hasSharedWorkspaceAccess === true;
+      if (!hasSharedWorkspaceAccess && (consent.includeDraft || consent.includeAttachments) && !consent.includeDocCopy) {
+        return {
+          ok: false,
+          status: 403,
+          code: "handoff_workspace_restricted",
+          error: "Peer lacks access to this workspace; only location or an authorized document copy may be handed off.",
+        };
+      }
+      let draftText: string | undefined;
+      if (consent.includeDraft) {
+        if (!validStr(raw.draftText, 32 * 1024, true)) {
+          return { ok: false, status: 400, code: "handoff_bad_draft", error: "Draft text missing or exceeds 32 KiB." };
+        }
+        draftText = raw.draftText;
+      }
+      let docCopy: ContinuationDocCopy | undefined;
+      if (consent.includeDocCopy) {
+        if (!object(raw.docCopy) || !workspaceId(raw.docCopy.docId) || !validStr(raw.docCopy.title, 480) || !validStr(raw.docCopy.markdown, 256 * 1024, true)) {
+          return { ok: false, status: 400, code: "handoff_bad_doc", error: "Authorized document copy is invalid or exceeds 256 KiB." };
+        }
+        docCopy = {
+          docId: raw.docCopy.docId,
+          title: raw.docCopy.title.slice(0, 120),
+          markdown: raw.docCopy.markdown,
+          ...(validStr(raw.docCopy.versionLabel, 120) ? { versionLabel: raw.docCopy.versionLabel } : {}),
+        };
+      }
+      let attachments: ContinuationAttachmentMeta[] | undefined;
+      if (consent.includeAttachments) {
+        if (!Array.isArray(raw.attachments) || raw.attachments.length > 24) {
+          return { ok: false, status: 400, code: "handoff_bad_attachments", error: "Invalid attachment metadata list." };
+        }
+        attachments = [];
+        for (const a of raw.attachments) {
+          if (!object(a) || typeof a.id !== "string" || !workspaceId(a.id) ||
+              typeof a.name !== "string" || !filename(a.name) ||
+              typeof a.size !== "number" || !Number.isSafeInteger(a.size) || a.size < 0 || a.size > 1024 * 1024 * 1024) {
+            return { ok: false, status: 400, code: "handoff_bad_attachment_item", error: "Invalid attachment item." };
+          }
+          if (a.sha256 !== undefined && !digest(a.sha256)) {
+            return { ok: false, status: 400, code: "handoff_bad_attachment_sha", error: "Invalid attachment sha256." };
+          }
+          attachments.push({
+            id: a.id,
+            name: a.name,
+            size: a.size,
+            ...(typeof a.sha256 === "string" ? { sha256: a.sha256 } : {}),
+          });
+        }
+      }
+
+      const canonicalPayload = JSON.stringify({
+        direction,
+        workspaceScope: raw.workspaceScope,
+        hasSharedWorkspaceAccess,
+        location,
+        consent,
+        draftText: draftText ?? null,
+        docCopy: docCopy ?? null,
+        attachments: attachments ?? null,
+      });
+      const digestSha256 = createHash("sha256").update(canonicalPayload).digest("hex");
+      const key = `${deviceId}:${raw.handoffId}`;
+      const existing = items.get(key);
+      if (existing) {
+        if (existing.digestSha256 !== digestSha256 || existing.direction !== direction) {
+          return { ok: false, status: 409, code: "handoff_id_conflict", error: "Handoff ID already exists with different content." };
+        }
+        return { ok: true, handoff: structuredClone(existing), deduplicated: true };
+      }
+
+      const item: ContinuationHandoffItem = {
+        schemaVersion: 1,
+        handoffId: raw.handoffId,
+        ...(typeof raw.transferId === "string" ? { transferId: raw.transferId } : {}),
+        direction,
+        deviceId,
+        deviceLabel: cleanLabel(deviceLabel),
+        workspaceScope: raw.workspaceScope,
+        hasSharedWorkspaceAccess,
+        location,
+        contentConsent: consent,
+        ...(draftText !== undefined ? { draftText } : {}),
+        ...(docCopy !== undefined ? { docCopy } : {}),
+        ...(attachments !== undefined ? { attachments } : {}),
+        digestSha256,
+        status: "pending",
+        writeCount: 0,
+        createdAt: t,
+        updatedAt: t,
+        expiresAt: t + HANDOFF_TTL_MS,
+      };
+      items.set(key, item);
+      persist();
+      return { ok: true, handoff: structuredClone(item), deduplicated: false };
+    },
+
+    list(deviceId?: string): ContinuationHandoffItem[] {
+      pruneExpired();
+      const rows: ContinuationHandoffItem[] = [];
+      for (const item of items.values()) {
+        if (deviceId && item.deviceId !== deviceId) continue;
+        rows.push(structuredClone(item));
+      }
+      rows.sort((a, b) => b.updatedAt - a.updatedAt);
+      return rows;
+    },
+
+    getReadOnly(deviceId: string, handoffId: string): ContinuationHandoffItem | null {
+      pruneExpired();
+      const item = items.get(`${deviceId}:${handoffId}`);
+      return item ? structuredClone(item) : null;
+    },
+
+    findReadOnlyById(handoffId: string): ContinuationHandoffItem | null {
+      pruneExpired();
+      for (const item of items.values()) {
+        if (item.handoffId === handoffId) return structuredClone(item);
+      }
+      return null;
+    },
+
+    respond(
+      deviceId: string | undefined,
+      handoffId: string,
+      decision: unknown,
+      expectedDirection?: ContinuationDirection,
+    ): { ok: true; handoff: ContinuationHandoffItem } | { ok: false; status: number; code: string; error: string } {
+      const t = pruneExpired();
+      if (decision !== "accept" && decision !== "later" && decision !== "reject") {
+        return { ok: false, status: 400, code: "handoff_bad_decision", error: "Decision must be accept, later, or reject." };
+      }
+      let target: ContinuationHandoffItem | undefined;
+      if (deviceId) {
+        target = items.get(`${deviceId}:${handoffId}`);
+      } else {
+        for (const candidate of items.values()) {
+          if (candidate.handoffId === handoffId) { target = candidate; break; }
+        }
+      }
+      if (!target || (expectedDirection && target.direction !== expectedDirection)) {
+        return { ok: false, status: 404, code: "handoff_not_found", error: "Handoff item not found." };
+      }
+      if (target.status === "revoked" || target.status === "expired") {
+        return { ok: false, status: 409, code: `handoff_${target.status}`, error: `Cannot respond to ${target.status} handoff.` };
+      }
+      if (decision === "accept") {
+        if (target.status !== "accepted") {
+          target.writeCount += 1;
+          target.confirmedAt = t;
+        }
+        target.status = "accepted";
+      } else if (decision === "later") {
+        if (target.status === "accepted") {
+          return { ok: false, status: 409, code: "already_accepted", error: "Handoff was already accepted." };
+        }
+        target.status = "later";
+      } else {
+        if (target.status === "accepted") {
+          return { ok: false, status: 409, code: "already_accepted", error: "Handoff was already accepted." };
+        }
+        target.status = "rejected";
+      }
+      target.updatedAt = t;
+      persist();
+      return { ok: true, handoff: structuredClone(target) };
+    },
+
+    revoke(
+      deviceId: string | undefined,
+      handoffId: string,
+      expectedDirection?: ContinuationDirection,
+    ): { ok: true; handoff: ContinuationHandoffItem } | { ok: false; status: number; code: string; error: string; handoff?: ContinuationHandoffItem } {
+      const t = pruneExpired();
+      let target: ContinuationHandoffItem | undefined;
+      if (deviceId) {
+        target = items.get(`${deviceId}:${handoffId}`);
+      } else {
+        for (const candidate of items.values()) {
+          if (candidate.handoffId === handoffId) { target = candidate; break; }
+        }
+      }
+      if (!target || (expectedDirection && target.direction !== expectedDirection)) {
+        return { ok: false, status: 404, code: "handoff_not_found", error: "Handoff item not found." };
+      }
+      if (target.status === "accepted") {
+        return {
+          ok: false,
+          status: 409,
+          code: "already_accepted",
+          error: "The receiving device already accepted this handoff; revoking cannot delete the accepted copy on that device.",
+          handoff: structuredClone(target),
+        };
+      }
+      if (target.status === "pending" || target.status === "later") {
+        target.status = "revoked";
+        target.updatedAt = t;
+        persist();
+      }
+      return { ok: true, handoff: structuredClone(target) };
+    },
+
+    clearDevice(deviceId: string): void {
+      let deleted = false;
+      for (const [key, item] of items) {
+        if (item.deviceId === deviceId) {
+          items.delete(key);
+          deleted = true;
+        }
+      }
+      if (deleted) persist();
+    },
+
+    diskWriteCount(): number {
+      return diskWrites;
+    },
+  };
+}
+export type ContinuationHandoffStore = ReturnType<typeof createContinuationHandoffStore>;
+
+function cleanLabel(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  const s = raw.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 60);
+  return s || "Device";
+}

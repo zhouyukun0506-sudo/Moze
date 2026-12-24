@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart'
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openmausbot_flutter/widgets/moze_chat_inbox.dart';
+import 'package:openmausbot_flutter/widgets/moze_delivery_status.dart';
 
 String _text(String en, String zh) => en;
 
@@ -236,5 +237,109 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Archive conversation'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  group('pending delivery entry', () {
+    MozeDeliveryEntry entry(
+      String id,
+      MozeSendStatus status, {
+      String workspace = 'local',
+      String? text,
+      int minute = 0,
+      String thread = 't',
+    }) =>
+        MozeDeliveryEntry(
+          sendId: id,
+          workspace: workspace,
+          botId: 'b',
+          groupId: '',
+          threadId: thread,
+          status: status,
+          text: text,
+          createdAt: DateTime(2026, 1, 1, 0, minute),
+        );
+
+    test('filters by workspace, hides delivered entries and clips previews', () {
+      final rows = mozePendingEntriesFor('local', [
+        entry('queued1', MozeSendStatus.queuedOnPhone, text: ' short  \n body '),
+        entry('done1', MozeSendStatus.delivered, text: 'done'),
+        entry('other1', MozeSendStatus.queuedOnPhone, workspace: 'mac:other', text: 'OTHER SECRET'),
+        entry('long1', MozeSendStatus.failed, text: 'y' * 100, minute: 2),
+      ]);
+      expect(rows.map((e) => e.sendId), ['long1', 'queued1']);
+      expect(mozePendingPreview(rows[1]), 'short body');
+      expect(mozePendingPreview(rows[0]), '${'y' * 59}…');
+      expect(mozePendingPreview(entry('none', MozeSendStatus.failed)), isNull);
+      expect(
+          mozePendingSummary(_text, rows),
+          '1 queued · 1 failed');
+    });
+
+    testWidgets('delivery rows wrap cleanly at 200% text with reduced motion', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 650);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await tester.pumpWidget(_app(
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            MozeLocalDeliveryRow(
+              entry: entry('q2', MozeSendStatus.queuedOnPhone,
+                  text: 'A long queued message that needs wrapping at large text',
+                  thread: 't'),
+              onCancel: () {},
+            ),
+            const MozeMessageDeliveryStatus(
+              status: MozeSendStatus.awaitingConfirmation,
+            ),
+          ],
+        ),
+        scale: 2,
+        reduced: true,
+      ));
+      expect(find.text('Saved on this phone'), findsOneWidget);
+      expect(find.text('Cancel'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('hides when empty and never leaks another workspace or full body', (tester) async {
+      await tester.pumpWidget(_app(MozePendingDeliveryBanner(
+        text: _text,
+        workspace: 'local',
+        entries: [
+          entry('other', MozeSendStatus.queuedOnPhone, workspace: 'mac:other', text: 'OTHER WORKSPACE'),
+          entry('done', MozeSendStatus.delivered, text: 'delivered body'),
+        ],
+        onOpen: (_) async {},
+      )));
+      expect(find.byKey(const ValueKey('pending-delivery-entry')), findsNothing);
+      expect(find.textContaining('OTHER WORKSPACE'), findsNothing);
+
+      MozeDeliveryEntry? opened;
+      await tester.pumpWidget(_app(MozePendingDeliveryBanner(
+        text: _text,
+        workspace: 'local',
+        entries: [
+          entry('q', MozeSendStatus.queuedOnPhone, text: 'queued body', thread: 'ta', minute: 1),
+          entry('a', MozeSendStatus.awaitingConfirmation, thread: 'tb', minute: 2),
+          entry('f', MozeSendStatus.failed, text: 'z' * 90, thread: 'tc', minute: 3),
+          entry('other', MozeSendStatus.queuedOnPhone, workspace: 'mac:other', text: 'OTHER WORKSPACE', thread: 'td'),
+        ],
+        threadLabelFor: (e) => 'Thread ${e.threadId}',
+        onOpen: (e) async => opened = e,
+      ), scale: 2));
+      expect(find.text('3 messages need attention'), findsOneWidget);
+      expect(find.textContaining('OTHER WORKSPACE'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('pending-delivery-entry')));
+      await tester.pumpAndSettle();
+      expect(find.text('Pending messages'), findsOneWidget);
+      expect(find.textContaining('OTHER WORKSPACE'), findsNothing);
+      expect(find.textContaining('z' * 90), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('pending-delivery-item-a')));
+      await tester.pumpAndSettle();
+      expect(opened?.sendId, 'a');
+      expect(tester.takeException(), isNull);
+    });
   });
 }

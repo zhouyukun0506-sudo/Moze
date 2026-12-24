@@ -164,7 +164,7 @@ class _UsageTracesPageState extends State<UsageTracesPage> {
     if (id.isEmpty) return;
     final at = (root['startedAt'] as num?)?.toInt() ?? 0;
     await showModalBottomSheet<void>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       isScrollControlled: true,
       showDragHandle: true,

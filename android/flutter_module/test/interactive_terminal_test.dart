@@ -39,6 +39,10 @@ void main() {
           'engines': [pi]
         };
       }
+      if (call.method == 'engineSetup') {
+        calls.add(call);
+        return {'ok': true, 'message': 'pi 1.10.0'};
+      }
       return null;
     });
     messenger.setMockMethodCallHandler(cli, (call) async {
@@ -52,8 +56,6 @@ void main() {
           final data = call.arguments['data'];
           if (data != null) sent.add(utf8.decode(data as Uint8List));
           return null;
-        case 'engineSetup':
-          return {'ok': true, 'message': 'pi 1.10.0'};
         case 'getTerminalState':
           return {'workDirs': []};
         case 'getBundledClis':

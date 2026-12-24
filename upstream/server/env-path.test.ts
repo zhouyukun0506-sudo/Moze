@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -973,6 +973,55 @@ describe("registerFallbackPathDir", () => {
       rmSync(join(homedir(), ".opencode"), { recursive: true, force: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Android JS entry spawn resolution", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    resetPathCacheForTests();
+  });
+
+  posixIt("runs npm symlinked node scripts through libnode.so rather than a missing /usr/bin/env shebang", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-android-script-"));
+    try {
+      const nativeDir = join(scratch, "native");
+      const pkgDir = join(scratch, "prefix", "lib", "node_modules", "fake");
+      const binDir = join(scratch, "prefix", "bin");
+      mkdirSync(nativeDir, { recursive: true });
+      mkdirSync(pkgDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      const libnode = join(nativeDir, "libnode.so");
+      writeFileSync(libnode, "elf");
+      const entry = join(pkgDir, "main.mjs");
+      writeFileSync(entry, "#!/usr/bin/env node\nconsole.log('ok')\n");
+      const link = join(binDir, "fake");
+      symlinkSync(realpathSync(entry), link);
+      vi.stubEnv("OMB_ANDROID", "1");
+      vi.stubEnv("OMB_NATIVE_LIB_DIR", nativeDir);
+      vi.stubEnv("PATH", `${binDir}:${process.env.PATH ?? ""}`);
+      resetPathCacheForTests();
+      expect(resolveCli(link, ["--version"])).toEqual({ command: libnode, args: [realpathSync(entry), "--version"] });
+      expect(resolveCli("fake", ["acp"])).toEqual({ command: libnode, args: [realpathSync(entry), "acp"] });
+      const nativeBin = join(nativeDir, "libfake-native.so");
+      writeFileSync(nativeBin, "\x7fELF\x00");
+      expect(resolveCli(nativeBin, ["x"])).toEqual({ command: nativeBin, args: ["x"] });
+    } finally {
+      await removeTempDir(scratch);
+    }
+  });
+
+  posixIt("leaves scripts untouched off Android", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-posix-script-"));
+    try {
+      const entry = join(scratch, "entry.mjs");
+      writeFileSync(entry, "#!/usr/bin/env node\n", { mode: 0o755 });
+      vi.stubEnv("OMB_ANDROID", "0");
+      vi.stubEnv("OMB_ANDROID_APP", "0");
+      expect(resolveCli(entry, ["--version"])).toEqual({ command: entry, args: ["--version"] });
+    } finally {
+      await removeTempDir(scratch);
     }
   });
 });

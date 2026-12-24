@@ -161,6 +161,7 @@ class PredictiveBackRouter extends NavigatorObserver
     _grab = 0;
     _progress.reset();
     final nav = route.navigator;
+    _previews[route]?.tracking = false;
     if (restore) {
       _previews[route]?.reset();
       if (route.isCurrent) {
@@ -224,6 +225,7 @@ class PredictiveBackRouter extends NavigatorObserver
     if (preview != null) {
       if (!regrab) preview.edge = backEvent.swipeEdge;
       preview.dragging = true;
+      preview.tracking = true;
       preview.release = null;
     }
     final position = _position(backEvent);
@@ -271,6 +273,8 @@ class PredictiveBackRouter extends NavigatorObserver
 
   @override
   void handleCancelBackGesture() {
+    final previewRoute = _route ?? _top;
+    if (previewRoute != null) _previews[previewRoute]?.tracking = false;
     final step = _step;
     _step = null;
     step?.cancelGesture();
@@ -481,6 +485,8 @@ class PredictiveBackStepState extends State<PredictiveBackStep>
     return ((_drag.value - release) / (1 - release)).clamp(0.0, 1.0);
   }
 
+  bool get isTrackingGesture => _tracking;
+
   // The system can keep delivering the original gesture after an attachment
   // sheet goes away or a split closes/reopens. Invalidate that preview only;
   // a stale completion must never dismiss the next panel.
@@ -618,10 +624,12 @@ final _previews = Expando<_Preview>();
 class _Preview {
   SwipeEdge edge = SwipeEdge.left;
   bool dragging = false;
+  bool tracking = false;
   double? release;
 
   void reset() {
     dragging = false;
+    tracking = false;
     release = null;
   }
 }
@@ -696,7 +704,7 @@ class MozePredictiveBackPageTransitionsBuilder extends PageTransitionsBuilder {
                     ? _BackVeil(surface, veil, cover)
                     : null,
                 child: IgnorePointer(
-                    ignoring: preview.dragging && value < 1, child: child),
+                    ignoring: preview.tracking && value < 1, child: child),
               ),
             ),
           ),

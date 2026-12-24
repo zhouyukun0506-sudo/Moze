@@ -5,7 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openmausbot_flutter/core/moze_bridge.dart';
-import 'package:openmausbot_flutter/main.dart' show HomeShell;
+import 'package:openmausbot_flutter/main.dart' show FlutterChatPage, HomeShell;
+import 'package:openmausbot_flutter/widgets/moze_startup.dart' show MozeWelcome;
 import 'package:openmausbot_flutter/workspace_scope.dart';
 
 const _homeIntent = <String, Object?>{
@@ -91,6 +92,16 @@ class _Bridge {
                   active == null ? 'Local assistant' : 'Assistant on $active'
             }
           ],
+        };
+      case 'getChatSnapshot':
+        final args = call.arguments as Map;
+        return {
+          'botId': args['botId'],
+          'groupId': '',
+          'threadId': args['threadId'] ?? 'thread',
+          'threads': [],
+          'messages': [],
+          'busy': false
         };
       default:
         return null;
@@ -178,6 +189,35 @@ void main() {
     expect(find.text('Assistant on mac-A'), findsOneWidget);
     expect(find.text('Local assistant'), findsNothing);
     expect(bridge.writes, isEmpty);
+    await bridge.done(tester);
+  });
+
+  testWidgets(
+      'a conversation notification routes without preferred-core restore or guide',
+      (tester) async {
+    final bridge = _Bridge()
+      ..preference = _saved
+      ..launch = {
+        ..._homeIntent,
+        'showWelcome': true,
+        'eventId': 'evt-notice',
+        'botId': 'bot-1',
+        'threadId': 't-1',
+        'messageId': 'm-1',
+      };
+    await bridge.pump(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(bridge.switches, isEmpty);
+    expect(bridge.writes, isEmpty);
+    expect(bridge.trace, isNot(contains('getPrimaryCore')));
+    expect(find.byType(MozeWelcome), findsNothing);
+    expect(find.byType(FlutterChatPage), findsOneWidget);
+    final page = tester.widget<FlutterChatPage>(find.byType(FlutterChatPage));
+    expect(page.botId, 'bot-1');
+    expect(page.threadId, 't-1');
+    expect(page.initialMessageId, 'm-1');
     await bridge.done(tester);
   });
 
@@ -272,8 +312,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(bridge.writes, [_saved]);
     expect(bridge.switches, ['mac-A']);
-    expect(bridge.trace.lastIndexOf('getComputerConnections'),
-        lessThan(bridge.trace.indexOf('setActiveWorkspace')));
+    final saveIndex = bridge.trace.indexOf('setPrimaryCore');
+    final switchIndex = bridge.trace.indexOf('setActiveWorkspace');
+    expect(saveIndex, greaterThanOrEqualTo(0));
+    expect(switchIndex, greaterThan(saveIndex));
+    expect(bridge.trace.sublist(saveIndex, switchIndex),
+        contains('getComputerConnections'));
     expect(find.text('Assistant on mac-A'), findsOneWidget);
     await bridge.done(tester);
   });

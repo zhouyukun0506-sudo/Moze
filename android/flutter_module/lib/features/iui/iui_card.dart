@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:fl_clash/ui/color.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,682 +13,68 @@ import '../../iui_math_plot.dart';
 import '../../moze_selectable_text.dart';
 import '../../widgets/chat_markdown.dart';
 import '../../widgets/moze_primitives.dart';
+import '../actions/email_draft_controller.dart';
+import 'iui_assistant_cards.dart';
+import 'iui_batch_action.dart';
+import 'iui_chart.dart';
+import 'iui_charts_pro.dart';
+import 'iui_choice.dart';
+import 'iui_dev_ops.dart';
+import 'iui_editorial.dart';
+import 'iui_facts.dart';
+import 'iui_flow.dart';
+import 'iui_learning.dart';
+import 'iui_life.dart';
+import 'iui_office.dart';
+import 'iui_protocol.dart';
+import 'iui_science.dart';
+import 'iui_spec.dart';
+import 'iui_tokens.dart';
+import 'iui_tools.dart';
+import 'iui_visual.dart';
+import '../../core/moze_diagnostics_log.dart';
 
-/// True while a streaming message has opened an `intelligence-ui` fence but
-/// has not closed it yet: the renderer must wait instead of failing early.
-bool hasUnclosedIuiFence(String text) {
-  final iuiOpen =
-      RegExp(r'(?:```|~~~)\s*intelligence-ui').allMatches(text).length;
-  final iuiClosed = RegExp(
-          r'```intelligence-ui\s*[\s\S]*?```|~~~intelligence-ui\s*[\s\S]*?~~~')
-      .allMatches(text)
-      .length;
-  if (iuiOpen > iuiClosed) return true;
-  final htmlOpen = RegExp(r'(?:```|~~~)\s*html?\b', caseSensitive: false)
-      .allMatches(text)
-      .length;
-  final htmlClosed = RegExp(r'```html?\b[\s\S]*?```|~~~html?\b[\s\S]*?~~~',
-          caseSensitive: false)
-      .allMatches(text)
-      .length;
-  return htmlOpen > htmlClosed;
-}
-
-/// Tolerant normalizer for bot-authored Intelligence-UI specs.
-///
-/// Bots emit many aliases (`graph`/`chart`, `question`/`q`, `expression`/
-/// `formula`, list-of-strings or list-of-maps). The renderer should never drop
-/// a payload because a producer used a different but obvious name.
-Map<String, Object?> normalizeIuiSpec(Map<String, Object?> raw) {
-  final spec = Map<String, Object?>.from(raw);
-  final type = '${spec['type'] ?? ''}'.trim();
-  const widgetTypes = {
-    'Card',
-    'Col',
-    'Box',
-    'Row',
-    'Form',
-    'ListView',
-    'Text',
-    'Title',
-    'Caption',
-    'Markdown',
-    'Label',
-    'Button',
-    'Input',
-    'Textarea',
-    'Select',
-    'Checkbox',
-    'RadioGroup',
-    'DatePicker',
-    'TimePicker',
-    'DayPicker',
-    'Chart',
-    'Divider',
-    'Spacer',
-    'Badge',
-    'Progress',
-  };
-  if (widgetTypes.contains(type) && spec['kind'] == null) return spec;
-
-  const aliases = <String, String>{
-    'action': 'actions',
-    'buttons': 'actions',
-    'button-group': 'actions',
-    'choices': 'actions',
-    'inputs': 'form',
-    'survey': 'form',
-    'fields': 'form',
-    'trivia': 'quiz',
-    'q&a': 'quiz',
-    'questions': 'quiz',
-    'calc': 'calculator',
-    'simulator': 'calculator',
-    'equation': 'formula',
-    'math': 'formula',
-    'math_explorer': 'math-explorer',
-    'math-explorer': 'math-explorer',
-    'function-plot': 'function',
-    'function_plot': 'function',
-    'func': 'function',
-    'curve': 'function',
-    'curves': 'function',
-    'math-plot': 'function',
-    'parabola': 'function',
-    'card-grid': 'cards',
-    'cards-grid': 'cards',
-    'list': 'cards',
-    'items': 'cards',
-    'compare': 'comparison',
-    'metrics': 'dashboard',
-    'kpi': 'dashboard',
-    'key-value': 'kv',
-    'key_value': 'kv',
-    'info': 'kv',
-    'facts': 'kv',
-    'steps': 'progress',
-    'timeline': 'progress',
-    'health': 'status',
-    'note': 'text',
-    'flashcard': 'flashcards',
-    'study': 'flashcards',
-    'graph': 'chart',
-    'plot': 'chart',
-    'grid': 'table',
-    'spreadsheet': 'table',
-    'checklist': 'tasks',
-    'todo': 'tasks',
-    'todos': 'tasks',
-    'faq': 'accordion',
-    'flowchart': 'diagram',
-    'flow': 'diagram',
-    'tree': 'diagram',
-    'snippet': 'code',
-    'source': 'code',
-    'images': 'gallery',
-    'photos': 'gallery',
-    'places': 'map',
-    'location': 'map',
-    'locations': 'map',
-    'document': 'writing',
-    'essay': 'writing',
-    'html-widget': 'html',
-    'iframe': 'html',
-    'web': 'html',
-    'markdown': 'text',
-  };
-  final rawKind = '${spec['kind'] ?? type}'.trim().toLowerCase();
-  final kind = aliases[rawKind] ?? rawKind;
-  spec['kind'] = kind;
-  spec['title'] ??= spec['heading'] ?? spec['name'];
-  spec['caption'] ??=
-      spec['subtitle'] ?? spec['description'] ?? spec['summary'];
-  spec['fallback_text'] ??=
-      spec['fallbackText'] ?? spec['text'] ?? spec['body'];
-
-  switch (kind) {
-    case 'actions':
-      final actions = _iuiMapList(
-          spec['actions'] ??
-              spec['buttons'] ??
-              spec['choices'] ??
-              spec['options'],
-          stringKey: 'label');
-      spec['actions'] = [
-        for (var i = 0; i < actions.length; i++)
-          {
-            'label':
-                '${actions[i]['label'] ?? actions[i]['title'] ?? actions[i]['text'] ?? 'Continue'}',
-            'prompt':
-                '${actions[i]['prompt'] ?? actions[i]['message'] ?? actions[i]['action'] ?? actions[i]['value'] ?? actions[i]['label'] ?? actions[i]['title'] ?? 'Continue'}',
-            'id': '${actions[i]['id'] ?? 'a$i'}',
-          }
-      ];
-      break;
-    case 'form':
-      final fields = _iuiMapList(
-          spec['fields'] ??
-              spec['inputs'] ??
-              spec['questions'] ??
-              spec['items'],
-          stringKey: 'label');
-      spec['fields'] = [
-        for (var i = 0; i < fields.length; i++)
-          {
-            ...fields[i],
-            'id':
-                '${fields[i]['id'] ?? fields[i]['name'] ?? fields[i]['key'] ?? 'f$i'}',
-            'label':
-                '${fields[i]['label'] ?? fields[i]['title'] ?? fields[i]['name'] ?? 'Field ${i + 1}'}',
-            'type': '${fields[i]['type'] ?? fields[i]['inputType'] ?? 'text'}',
-            if (fields[i]['options'] is List)
-              'options': [
-                for (final option in fields[i]['options'] as List)
-                  option is Map
-                      ? {
-                          'label':
-                              '${option['label'] ?? option['text'] ?? option['value'] ?? ''}',
-                          'value':
-                              '${option['value'] ?? option['label'] ?? option['text'] ?? ''}',
-                        }
-                      : {'label': '$option', 'value': '$option'}
-              ],
-          }
-      ];
-      spec['useLabel'] ??=
-          spec['submitLabel'] ?? spec['outputLabel'] ?? spec['buttonLabel'];
-      break;
-    case 'quiz':
-      final questions = _iuiMapList(
-          spec['questions'] ?? spec['cards'] ?? spec['items'] ?? spec['quiz'],
-          stringKey: 'q');
-      spec['questions'] = [
-        for (var i = 0; i < questions.length; i++)
-          {
-            ...questions[i],
-            'q':
-                '${questions[i]['q'] ?? questions[i]['question'] ?? questions[i]['prompt'] ?? questions[i]['front'] ?? questions[i]['title'] ?? 'Question ${i + 1}'}',
-            'a':
-                '${questions[i]['a'] ?? questions[i]['answer'] ?? questions[i]['back'] ?? ''}',
-            'options': [
-              for (var j = 0;
-                  j <
-                      (questions[i]['options'] is List
-                          ? (questions[i]['options'] as List).length
-                          : (questions[i]['choices'] is List
-                              ? (questions[i]['choices'] as List).length
-                              : 0));
-                  j++)
-                () {
-                  final source = questions[i]['options'] is List
-                      ? (questions[i]['options'] as List)[j]
-                      : (questions[i]['choices'] as List)[j];
-                  if (source is Map) {
-                    return {
-                      'text':
-                          '${source['text'] ?? source['label'] ?? source['value'] ?? ''}',
-                      'label':
-                          '${source['label'] ?? source['text'] ?? source['value'] ?? ''}',
-                    };
-                  }
-                  return {'text': '$source', 'label': '$source'};
-                }()
-            ],
-            'correctIndex': questions[i]['correctIndex'] ??
-                questions[i]['answerIndex'] ??
-                questions[i]['correct'] ??
-                questions[i]['answer'],
-            'explanation':
-                '${questions[i]['explanation'] ?? questions[i]['why'] ?? questions[i]['a'] ?? questions[i]['answer'] ?? ''}',
-          }
-      ];
-      break;
-    case 'calculator':
-      final sliders = _iuiMapList(
-          spec['sliders'] ??
-              spec['inputs'] ??
-              spec['variables'] ??
-              spec['params'],
-          stringKey: 'label');
-      spec['sliders'] = [
-        for (var i = 0; i < sliders.length; i++)
-          {
-            ...sliders[i],
-            'id':
-                '${sliders[i]['id'] ?? sliders[i]['name'] ?? sliders[i]['key'] ?? 'v$i'}',
-            'label':
-                '${sliders[i]['label'] ?? sliders[i]['name'] ?? sliders[i]['title'] ?? 'Value ${i + 1}'}',
-            if (sliders[i]['value'] == null && sliders[i]['default'] != null)
-              'value': sliders[i]['default'],
-          }
-      ];
-      spec['readouts'] = _iuiMapList(
-          spec['readouts'] ??
-              spec['outputs'] ??
-              spec['results'] ??
-              spec['metrics'],
-          stringKey: 'label');
-      spec['breakdown'] = _iuiMapList(
-          spec['breakdown'] ?? spec['details'] ?? spec['steps'],
-          stringKey: 'label');
-      for (final group in [spec['readouts'], spec['breakdown']]) {
-        if (group is! List) continue;
-        for (var i = 0; i < group.length; i++) {
-          if (group[i] is! Map) continue;
-          final item = Map<String, Object?>.from(group[i] as Map);
-          item['id'] ??= item['name'] ?? item['key'];
-          item['expr'] ??=
-              item['expression'] ?? item['formula'] ?? item['value'];
-          group[i] = item;
-        }
-      }
-      break;
-    case 'formula':
-    case 'math-explorer':
-      spec['formula'] ??=
-          spec['expression'] ?? spec['latex'] ?? spec['equation'];
-      spec['steps'] = _iuiMapList(spec['steps'], stringKey: 'text');
-      break;
-    case 'cards':
-    case 'comparison':
-      final cards = _iuiMapList(
-          spec['cards'] ?? spec['items'] ?? spec['entries'] ?? spec['options'],
-          stringKey: 'title');
-      spec['cards'] = [
-        for (final card in cards)
-          {
-            ...card,
-            'title': '${card['title'] ?? card['label'] ?? card['name'] ?? ''}',
-            'subtitle':
-                '${card['subtitle'] ?? card['description'] ?? card['text'] ?? ''}',
-            'fields': _iuiFields(card),
-          }
-      ];
-      break;
-    case 'dashboard':
-      final metrics = _iuiMapList(
-          spec['metrics'] ?? spec['stats'] ?? spec['kpis'] ?? spec['items'],
-          stringKey: 'label');
-      spec['metrics'] = [
-        for (final metric in metrics)
-          {
-            ...metric,
-            'label':
-                '${metric['label'] ?? metric['title'] ?? metric['name'] ?? ''}',
-            'value':
-                metric['value'] ?? metric['amount'] ?? metric['metric'] ?? '',
-          }
-      ];
-      break;
-    case 'chart':
-      if (spec['series'] == null &&
-          spec['data'] == null &&
-          hasPlottableFunctionSpec(spec)) {
-        spec['kind'] = 'function';
-      } else {
-        spec.addAll(_normalizeChart(spec));
-      }
-      break;
-    case 'function':
-      spec['expr'] ??=
-          spec['expression'] ?? spec['formula'] ?? spec['equation'];
-      break;
-    case 'table':
-      spec.addAll(_normalizeTable(spec));
-      break;
-    case 'tasks':
-      final tasks = _iuiMapList(
-          spec['items'] ?? spec['tasks'] ?? spec['checklist'],
-          stringKey: 'label');
-      spec['items'] = [
-        for (var i = 0; i < tasks.length; i++)
-          {
-            ...tasks[i],
-            'label':
-                '${tasks[i]['label'] ?? tasks[i]['title'] ?? tasks[i]['text'] ?? 'Task ${i + 1}'}',
-            'done': tasks[i]['done'] == true ||
-                tasks[i]['completed'] == true ||
-                tasks[i]['checked'] == true,
-          }
-      ];
-      break;
-    case 'accordion':
-      final sections = _iuiMapList(
-          spec['sections'] ?? spec['items'] ?? spec['faq'],
-          stringKey: 'title');
-      spec['sections'] = [
-        for (final section in sections)
-          {
-            ...section,
-            'title':
-                '${section['title'] ?? section['question'] ?? section['label'] ?? ''}',
-            'body':
-                '${section['body'] ?? section['answer'] ?? section['content'] ?? section['text'] ?? ''}',
-          }
-      ];
-      break;
-    case 'diagram':
-      final nodes = _iuiMapList(spec['nodes'] ?? spec['steps'] ?? spec['items'],
-          stringKey: 'label');
-      spec['nodes'] = [
-        for (var i = 0; i < nodes.length; i++)
-          {
-            ...nodes[i],
-            'label':
-                '${nodes[i]['label'] ?? nodes[i]['title'] ?? nodes[i]['name'] ?? nodes[i]['text'] ?? 'Step ${i + 1}'}',
-            'detail':
-                '${nodes[i]['detail'] ?? nodes[i]['description'] ?? nodes[i]['subtitle'] ?? ''}',
-          }
-      ];
-      break;
-    case 'code':
-      spec['code'] ??= spec['source'] ?? spec['content'] ?? spec['snippet'];
-      spec['lang'] ??= spec['language'];
-      break;
-    case 'gallery':
-      final items = _iuiMapList(
-          spec['items'] ?? spec['images'] ?? spec['photos'],
-          stringKey: 'title');
-      spec['items'] = [
-        for (final item in items)
-          {
-            ...item,
-            'title': '${item['title'] ?? item['label'] ?? item['alt'] ?? ''}',
-            'subtitle':
-                '${item['subtitle'] ?? item['description'] ?? item['caption'] ?? ''}',
-            'url': item['url'] ?? item['src'] ?? item['image'],
-          }
-      ];
-      break;
-    case 'map':
-      final markers = _iuiMapList(
-          spec['markers'] ?? spec['places'] ?? spec['points'] ?? spec['items'],
-          stringKey: 'label');
-      spec['markers'] = [
-        for (final marker in markers)
-          {
-            ...marker,
-            'label':
-                '${marker['label'] ?? marker['title'] ?? marker['name'] ?? ''}',
-            'detail':
-                '${marker['detail'] ?? marker['subtitle'] ?? marker['description'] ?? ''}',
-          }
-      ];
-      break;
-    case 'status':
-      final rows = _iuiMapList(
-          spec['items'] ?? spec['rows'] ?? spec['entries'] ?? spec['checks'],
-          stringKey: 'label');
-      spec['items'] = [
-        for (final row in rows)
-          {
-            ...row,
-            'label': '${row['label'] ?? row['title'] ?? row['name'] ?? ''}',
-            'state': '${row['state'] ?? row['status'] ?? 'info'}'.toLowerCase(),
-            'value': '${row['value'] ?? row['text'] ?? ''}',
-            'detail': '${row['detail'] ?? row['subtitle'] ?? ''}',
-          }
-      ];
-      break;
-    case 'kv':
-      final rows = _iuiMapList(
-          spec['items'] ?? spec['fields'] ?? spec['pairs'] ?? spec['entries'],
-          stringKey: 'label');
-      spec['items'] = [
-        for (final row in rows)
-          {
-            ...row,
-            'label': '${row['label'] ?? row['key'] ?? row['title'] ?? ''}',
-            'value': '${row['value'] ?? row['text'] ?? ''}',
-          }
-      ];
-      break;
-    case 'progress':
-      final steps = _iuiMapList(
-          spec['steps'] ?? spec['items'] ?? spec['stages'],
-          stringKey: 'label');
-      spec['steps'] = [
-        for (final step in steps)
-          {
-            ...step,
-            'label': '${step['label'] ?? step['title'] ?? step['name'] ?? ''}',
-            'state': '${step['state'] ?? step['status'] ?? (step['done'] == true ? 'done' : 'pending')}'.toLowerCase(),
-            'detail': '${step['detail'] ?? step['subtitle'] ?? ''}',
-          }
-      ];
-      break;
-    case 'metric':
-      if (spec['value'] == null &&
-          (spec['metrics'] != null || spec['items'] != null)) {
-        spec['kind'] = 'dashboard';
-        spec['metrics'] = _iuiMapList(spec['metrics'] ?? spec['items'],
-            stringKey: 'label');
-      }
-      break;
-    case 'usage':
-      spec['service'] ??= spec['title'] ?? '';
-      spec['meters'] = _iuiMapList(
-          spec['meters'] ?? spec['items'] ?? spec['quotas'],
-          stringKey: 'label');
-      break;
-    case 'link':
-      spec['url'] ??= spec['href'] ?? spec['target'] ?? '';
-      spec['label'] ??= spec['title'] ?? spec['url'] ?? '';
-      break;
-    case 'flashcards':
-      final cards = _iuiMapList(
-          spec['cards'] ?? spec['items'] ?? spec['questions'],
-          stringKey: 'q');
-      spec['cards'] = [
-        for (var i = 0; i < cards.length; i++)
-          {
-            ...cards[i],
-            'q':
-                '${cards[i]['q'] ?? cards[i]['front'] ?? cards[i]['question'] ?? cards[i]['title'] ?? 'Card ${i + 1}'}',
-            'a':
-                '${cards[i]['a'] ?? cards[i]['back'] ?? cards[i]['answer'] ?? cards[i]['explanation'] ?? ''}',
-          }
-      ];
-      break;
-    case 'writing':
-      spec['body'] ??= spec['text'] ?? spec['content'] ?? spec['markdown'];
-      break;
-    case 'html':
-      spec['html'] ??= spec['content'] ?? spec['source'] ?? spec['markup'];
-      break;
-    case 'text':
-      spec['text'] ??= spec['body'] ?? spec['markdown'];
-      break;
-  }
-  spec['fallback_text'] ??=
-      spec['fallbackText'] ?? spec['text'] ?? spec['body'];
-  return spec;
-}
-
-List<Map<String, Object?>> _iuiMapList(Object? value,
-    {required String stringKey}) {
-  if (value is Map) {
-    return [
-      for (final entry in value.entries)
-        entry.value is Map
-            ? {
-                ...Map<String, Object?>.from(entry.value as Map),
-                stringKey:
-                    '${Map<String, Object?>.from(entry.value as Map)[stringKey] ?? entry.key}'
-              }
-            : {stringKey: '${entry.key}', 'value': entry.value}
-    ];
-  }
-  if (value is! List) return const [];
-  final out = <Map<String, Object?>>[];
-  for (final item in value) {
-    if (item is Map) {
-      out.add(Map<String, Object?>.from(item));
-    } else if (item != null) {
-      out.add({stringKey: '$item'});
-    }
-  }
-  return out;
-}
-
-List<Map<String, Object?>> _iuiFields(Map<String, Object?> card) {
-  final source =
-      card['fields'] ?? card['facts'] ?? card['attributes'] ?? card['data'];
-  if (source is Map) {
-    return [
-      for (final entry in source.entries)
-        {'label': '${entry.key}', 'value': entry.value}
-    ];
-  }
-  if (source is List) {
-    return [
-      for (final item in source)
-        if (item is Map)
-          {
-            'label': '${item['label'] ?? item['name'] ?? item['key'] ?? ''}',
-            'value': item['value'] ?? item['text'] ?? item['amount'] ?? '',
-          }
-        else if (item != null)
-          {'label': '$item', 'value': ''}
-    ];
-  }
-  return const [];
-}
-
-Map<String, Object?> _normalizeChart(Map<String, Object?> spec) {
-  var labels = spec['labels'] ??
-      spec['categories'] ??
-      spec['xLabels'] ??
-      spec['x'] ??
-      const [];
-  if (labels is! List) labels = const [];
-  var series = spec['series'] ?? spec['datasets'] ?? spec['values'];
-  if (series is Map) series = [series];
-  final data = spec['data'];
-  if (series == null && data is Map) {
-    final keys = data.keys.map((key) => '$key').toList();
-    if (data.values.every((value) => value is List)) {
-      series = [
-        for (final entry in data.entries)
-          {'name': '${entry.key}', 'data': entry.value}
-      ];
-      if (labels.isEmpty) labels = keys;
-    } else if (data.values.every((value) => value is num)) {
-      if (labels.isEmpty) labels = keys;
-      series = [
-        {'name': '${spec['title'] ?? 'Series 1'}', 'data': data.values.toList()}
-      ];
-    }
-  }
-  if (series == null && data is List) {
-    final list = data;
-    if (list.isNotEmpty &&
-        list.every((item) => item is Map && item['data'] is List)) {
-      series = list;
-    } else {
-      series = [
-        {'name': '${spec['title'] ?? 'Series 1'}', 'data': list}
-      ];
-    }
-  }
-  final normalized = <Map<String, Object?>>[];
-  if (series is List) {
-    for (var i = 0; i < series.length; i++) {
-      final item = series[i];
-      final map =
-          item is Map ? Map<String, Object?>.from(item) : <String, Object?>{};
-      var values =
-          map['data'] ?? map['values'] ?? map['points'] ?? map['y'] ?? const [];
-      if (values is Map) {
-        if ((labels as List).isEmpty)
-          labels = values.keys.map((key) => '$key').toList();
-        values = values.values.toList();
-      } else if (values is List) {
-        values = [
-          for (final point in values)
-            point is num
-                ? point
-                : point is Map
-                    ? point['y'] ?? point['value'] ?? point['v'] ?? 0
-                    : 0
-        ];
-      } else {
-        values = const [];
-      }
-      normalized.add({
-        'name':
-            '${map['name'] ?? map['label'] ?? map['title'] ?? 'Series ${i + 1}'}',
-        'type': '${map['type'] ?? spec['type'] ?? spec['chartType'] ?? 'bar'}',
-        'data': values,
-      });
-    }
-  }
-  return {
-    'series': normalized,
-    'labels': labels is List ? labels : const [],
-    'type': '${spec['type'] ?? spec['chartType'] ?? 'bar'}',
-  };
-}
-
-Map<String, Object?> _normalizeTable(Map<String, Object?> spec) {
-  var columns =
-      spec['columns'] ?? spec['headers'] ?? spec['fields'] ?? const [];
-  final keys = <String>[];
-  if (columns is List) {
-    final labels = <String>[];
-    for (final column in columns) {
-      if (column is Map) {
-        final map = Map<String, Object?>.from(column);
-        labels.add(
-            '${map['label'] ?? map['title'] ?? map['name'] ?? map['key'] ?? ''}');
-        keys.add('${map['key'] ?? map['id'] ?? map['name'] ?? ''}');
-      } else {
-        labels.add('$column');
-        keys.add('$column');
-      }
-    }
-    columns = labels;
-  } else if (columns is Map) {
-    columns = columns.keys.map((key) => '$key').toList();
-  } else {
-    columns = const [];
-  }
-  final rows = spec['rows'] ?? spec['data'] ?? spec['items'] ?? const [];
-  final normalizedRows = <Object?>[];
-  if (rows is List) {
-    for (final row in rows) {
-      if (row is Map) {
-        normalizedRows.add([
-          for (var i = 0; i < columns.length; i++)
-            row[keys.isNotEmpty && i < keys.length
-                    ? keys[i]
-                    : '${columns[i]}'] ??
-                ''
-        ]);
-      } else {
-        normalizedRows.add(row);
-      }
-    }
-  }
-  return {
-    'columns': columns,
-    'rows': normalizedRows,
-  };
-}
+export 'iui_assistant_cards.dart';
+export 'iui_chart.dart';
+export 'iui_charts_pro.dart';
+export 'iui_compiler.dart';
+export 'iui_dev_ops.dart';
+export 'iui_editorial.dart';
+export 'iui_examples.dart';
+export 'iui_facts.dart';
+export 'iui_learning.dart';
+export 'iui_life.dart';
+export 'iui_office.dart';
+export 'iui_protocol.dart';
+export 'iui_runtime.dart';
+export 'iui_science.dart';
+export 'iui_spec.dart';
+export 'iui_study_card.dart';
+export 'iui_tokens.dart';
+export 'iui_tools.dart';
+export 'iui_visual.dart';
 
 class FlutterIuiCard extends StatefulWidget {
-  const FlutterIuiCard(
-      {required this.messageId,
-      required this.root,
-      required this.rev,
-      required this.onPress,
-      required this.onPrompt,
-      this.settledText,
-      this.onOpenHtml,
-      this.inlineHtmlPreview,
-      this.pairedPhone = false,
-      this.previewOnly = false,
-      super.key});
+  const FlutterIuiCard({
+    required this.messageId,
+    required this.root,
+    required this.rev,
+    required this.onPress,
+    required this.onPrompt,
+    this.settledText,
+    this.onOpenHtml,
+    this.inlineHtmlPreview,
+    this.pairedPhone = false,
+    this.previewOnly = false,
+    this.cardIndex = 0,
+    this.stateScope,
+    this.persistState = true,
+    this.allowFileActions = false,
+    this.batchHost,
+    this.emailAdapter,
+    super.key,
+  });
+
   static bool defaultInlineHtmlPreview = true;
   final String messageId;
   final Map<String, Object?> root;
@@ -706,6 +93,26 @@ class FlutterIuiCard extends StatefulWidget {
   /// Non-editable comparison pane. Keep labels, omit draft/submit affordances.
   final bool previewOnly;
 
+  /// Zero-based card ordinal inside a message, preventing state collision
+  /// when multiple interactive cards share one message.
+  final int cardIndex;
+
+  /// Conversation / workspace identifier used to isolate saved widget state.
+  final String? stateScope;
+
+  /// Disabled for synthetic example previews so nothing touches WidgetStore.
+  final bool persistState;
+
+  /// Granted only by a live local chat message surface; never for gallery,
+  /// preview, board, paired-phone or read-only snapshots.
+  final bool allowFileActions;
+
+  /// Optional test host for the file batch executor.
+  final IuiBatchHost? batchHost;
+
+  /// Isolated loopback mail adapter (tests/QA only); never defaults to real SMTP.
+  final MailTransportAdapter? emailAdapter;
+
   @override
   State<FlutterIuiCard> createState() => _FlutterIuiCardState();
 }
@@ -714,14 +121,51 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
   final Map<String, Object?> _values = {};
   final Map<String, TextEditingController> _controllers = {};
   final Map<String, int> _quizAnswers = {};
-  final Set<int> _hiddenChartSeries = {};
+  final Set<String> _dirtyStateKeys = {};
+  final Set<int> _revealedQuizHints = {};
+
   bool _inlineHtmlExpanded = true;
+  bool _tableExpanded = false;
+  bool _tasksExpanded = false;
+  bool _codeExpanded = false;
+  bool _codeWrap = false;
+  bool _comparisonDiffOnly = false;
   Map<String, Object?>? _resolvedRoot;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
     super.initState();
     unawaited(_resolvePayload());
+  }
+
+  @override
+  void didUpdateWidget(FlutterIuiCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final identityChanged = oldWidget.messageId != widget.messageId ||
+        oldWidget.cardIndex != widget.cardIndex ||
+        oldWidget.stateScope != widget.stateScope;
+    if (identityChanged) {
+      _loadGeneration++;
+      _values.clear();
+      _quizAnswers.clear();
+      _dirtyStateKeys.clear();
+      _revealedQuizHints.clear();
+      _resolvedRoot = null;
+      _tableExpanded = false;
+      _tasksExpanded = false;
+      _codeExpanded = false;
+      _comparisonDiffOnly = false;
+      for (final c in _controllers.values) {
+        c.dispose();
+      }
+      _controllers.clear();
+      unawaited(_resolvePayload());
+    } else if (oldWidget.root['widgetId'] != widget.root['widgetId']) {
+      _loadGeneration++;
+      _resolvedRoot = null;
+      unawaited(_resolvePayload());
+    }
   }
 
   Map<String, Object?> get _root =>
@@ -730,65 +174,127 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
   Widget _markdown({required String data}) =>
       ChatMarkdown(data: data, allowExternalResources: !widget.pairedPhone);
 
+  static const _persistedKinds = {
+    'answer',
+    'quiz',
+    'flashcards',
+    'tasks',
+    'study-steps',
+    'follow-up',
+  };
+
   Future<void> _resolvePayload() async {
-    if (widget.pairedPhone) return;
-    final id = widget.root['widgetId'];
-    if (id is String && id.isNotEmpty) {
-      try {
-        final stored = await mozeFrontendChannel
-            .invokeMapMethod<String, Object?>('getWidgetPayload', {'id': id});
-        final payload = stored?['widget'] ?? stored?['payload'] ?? stored;
-        final root = payload is Map ? (payload['root'] ?? payload) : null;
-        if (mounted && root is Map)
-          setState(() => _resolvedRoot = Map<String, Object?>.from(root));
-      } catch (_) {}
+    final gen = _loadGeneration;
+    if (!widget.pairedPhone) {
+      final id = widget.root['widgetId'];
+      if (id is String && id.isNotEmpty) {
+        try {
+          final stored = await mozeFrontendChannel
+              .invokeMapMethod<String, Object?>('getWidgetPayload', {'id': id});
+          if (!mounted || gen != _loadGeneration) return;
+          final payload = stored?['widget'] ?? stored?['payload'] ?? stored;
+          final root = payload is Map ? (payload['root'] ?? payload) : null;
+          if (root is Map) {
+            setState(() => _resolvedRoot = Map<String, Object?>.from(root));
+          }
+        } catch (e, st) {
+          mozeLog.warn('iui_card', 'caught exception in iui_card.from', e, st);
+        }
+      }
     }
-    if (mounted) unawaited(_restoreState());
+    if (mounted && gen == _loadGeneration) {
+      unawaited(_restoreState(gen));
+    }
   }
 
-  String get _stateKey {
-    final kind = '${_root['kind'] ?? ''}'.toLowerCase();
-    return '${kind == 'quiz' ? 'quiz' : 'tasks'}-${widget.messageId}';
-  }
+  String get _stateKey => iuiScopeStateKey(
+        kind: '${_root['kind'] ?? ''}',
+        messageId: widget.messageId,
+        cardIndex: widget.cardIndex,
+        stateScope: widget.stateScope,
+      );
 
-  Future<void> _restoreState() async {
+  Future<void> _restoreState(int gen) async {
+    if (widget.pairedPhone || !widget.persistState) return;
     final kind = '${_root['kind'] ?? ''}'.toLowerCase();
-    if (kind != 'quiz' && kind != 'tasks') return;
+    if (!_persistedKinds.contains(kind)) return;
     try {
-      final saved = await mozeFrontendChannel.invokeMapMethod<String, Object?>(
+      var saved = await mozeFrontendChannel.invokeMapMethod<String, Object?>(
           'getWidgetState', {'key': _stateKey});
-      if (!mounted) return;
-      if (saved != null) {
-        if (kind == 'quiz') {
+      if (!mounted || gen != _loadGeneration) return;
+      if ((saved == null || saved.isEmpty) && widget.cardIndex == 0) {
+        final legacyKey = iuiLegacyStateKey(kind, widget.messageId);
+        if (legacyKey != null && legacyKey != _stateKey) {
+          saved = await mozeFrontendChannel
+              .invokeMapMethod<String, Object?>('getWidgetState', {'key': legacyKey});
+          if (!mounted || gen != _loadGeneration) return;
+        }
+      }
+      if (saved != null && saved.isNotEmpty) {
+        var applied = false;
+        if (kind == 'quiz' || kind == 'flashcards') {
           for (final entry in saved.entries) {
+            if (_dirtyStateKeys.contains(entry.key)) continue;
             final q = int.tryParse(entry.key.replaceFirst('q', ''));
-            if (q != null && entry.value is num)
+            if (q != null &&
+                entry.value is num &&
+                !_quizAnswers.containsKey('q$q')) {
               _quizAnswers['q$q'] = (entry.value as num).toInt();
+              applied = true;
+            } else if (entry.value is bool &&
+                !_values.containsKey(entry.key)) {
+              _values[entry.key] = entry.value;
+              applied = true;
+            }
           }
         } else {
           for (final entry in saved.entries) {
-            if (entry.value is bool) _values[entry.key] = entry.value;
+            if (_dirtyStateKeys.contains(entry.key)) continue;
+            if (entry.value is bool ||
+                entry.value is num ||
+                (entry.key == 'study_mode' && entry.value is String)) {
+              _values[entry.key] = entry.value;
+              applied = true;
+            }
           }
         }
+        if (applied && mounted && gen == _loadGeneration) {
+          setState(() {});
+        }
       }
-      setState(() {});
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('iui_card', 'caught exception in iui_card.setState', e, st);
+        }
   }
 
   Future<void> _saveState() async {
-    if (widget.pairedPhone) return;
+    if (widget.pairedPhone || widget.previewOnly || !widget.persistState) {
+      return;
+    }
     final kind = '${_root['kind'] ?? ''}'.toLowerCase();
-    final value = kind == 'quiz'
-        ? Map<String, Object?>.from(_quizAnswers)
+    if (!_persistedKinds.contains(kind)) return;
+    final value = (kind == 'quiz' || kind == 'flashcards')
+        ? <String, Object?>{
+            ..._values,
+            ..._quizAnswers,
+          }
         : Map<String, Object?>.from(_values);
     try {
       await mozeFrontendChannel.invokeMethod<void>(
           'saveWidgetState', {'key': _stateKey, 'state': value});
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('iui_card', 'caught exception in iui_card.from', e, st);
+        }
+  }
+
+  void _recordInteractiveValue(String key, Object? value) {
+    _dirtyStateKeys.add(key);
+    _values[key] = value;
   }
 
   @override
   void dispose() {
+    _loadGeneration++;
     for (final c in _controllers.values) {
       c.dispose();
     }
@@ -805,294 +311,880 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
   @override
   Widget build(BuildContext context) {
     final root = _root;
+    final scheme = Theme.of(context).colorScheme;
     final kind = '${root['kind'] ?? ''}'.toLowerCase();
-    final title = '${root['title'] ?? ''}'.trim();
-    final caption = '${root['caption'] ?? root['subtitle'] ?? ''}'.trim();
+    final title = iuiString(root['title']);
+    final caption = iuiString(root['caption'] ?? root['subtitle']);
+    final titleStyle = Theme.of(context).textTheme.titleLarge?.copyWith(
+          fontSize: 22, height: 1.28, fontWeight: FontWeight.w700,
+          letterSpacing: -0.25, color: scheme.onSurface,
+        );
     final settled = widget.settledText;
-    final passive = const {
-      'text',
-      'formula',
-      'function',
-      'math-explorer',
-      'cards',
-      'comparison',
-      'dashboard',
-      'chart',
-      'table',
-      'accordion',
-      'diagram',
-      'code',
-      'weather',
-      'finance',
-      'sports',
-      'shopping',
-      'restaurant'
-    }.contains(kind);
-    final content =
-        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (title.isNotEmpty && !(widget.pairedPhone && _isWidgetTree(root) &&
-              const {'Card', 'Col', 'Box', 'Form', 'ListView'}.contains(root['type'])))
-        Text(title, style: Theme.of(context).textTheme.titleSmall),
-      if (caption.isNotEmpty && !(widget.pairedPhone && _isWidgetTree(root) &&
-              const {'Card', 'Col', 'Box', 'Form'}.contains(root['type']) && root['caption'] != null))
-        Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 8),
-            child: Text(caption,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant))),
-      if (kind == 'actions')
-        ..._actionRows(_items(root['actions']))
-      else if (kind == 'form')
-        ..._formFields(_items(root['fields']), root)
-      else if (kind == 'quiz')
-        ..._quiz(_items(root['questions']))
-      else if (kind == 'calculator')
-        _calculator(root)
-      else if (kind == 'formula' || kind == 'math-explorer')
-        _formula(root)
-      else if (kind == 'function')
-        _function(root)
-      else if (kind == 'cards' || kind == 'comparison')
-        ..._cards(_items(root['cards']).isNotEmpty
-            ? _items(root['cards'])
-            : _items(root['items']))
-      else if (kind == 'dashboard')
-        _dashboard(root)
-      else if (kind == 'chart')
-        _previewable(mozeT(context, 'Chart', '图表'), _chart(root))
-      else if (kind == 'table')
-        _previewable(mozeT(context, 'Table', '表格'), _table(root))
-      else if (kind == 'tasks')
-        ..._taskRows(_items(root['items']))
-      else if (kind == 'accordion')
-        ..._accordion(_items(root['sections']))
-      else if (kind == 'diagram')
-        _previewable(mozeT(context, 'Diagram', '示意图'), _diagram(root))
-      else if (kind == 'code')
-        _code(root)
-      else if (const {'weather', 'finance', 'sports', 'shopping', 'restaurant'}
-          .contains(kind))
-        _facts(root, kind)
-      else if (kind == 'html')
-        _htmlNotice(root)
-      else if (kind == 'gallery')
-        ..._gallery(root)
-      else if (kind == 'map')
-        _map(root)
-      else if (kind == 'status')
-        _statusCard(root)
-      else if (kind == 'kv')
-        _kvCard(root)
-      else if (kind == 'progress')
-        _progressCard(root)
-      else if (kind == 'metric')
-        _metricCard(root)
-      else if (kind == 'usage')
-        _usageCard(root)
-      else if (kind == 'link')
-        _linkCard(root)
-      else if (kind == 'flashcards')
-        ..._flashcards(_items(root['cards']))
-      else if (kind == 'writing')
-        ..._writing(root)
-      else if (kind == 'text')
-        _markdown(data: '${root['text'] ?? root['body'] ?? ''}')
-      else if (_isWidgetTree(root))
-        _node(root, settled: settled)
-      else
-        _unknownKind(root),
-      if (settled != null)
-        Padding(
+
+
+    final hidePairedTitle = widget.pairedPhone &&
+        _isWidgetTree(root) &&
+        const {'Card', 'Col', 'Box', 'Form', 'ListView'}
+            .contains(root['type']);
+    final hidePairedCaption = widget.pairedPhone &&
+        _isWidgetTree(root) &&
+        const {'Card', 'Col', 'Box', 'Form'}.contains(root['type']) &&
+        root['caption'] != null;
+
+    final canInlineEnlarge = !widget.pairedPhone &&
+        title.isNotEmpty &&
+        !hidePairedTitle &&
+        (kind == 'chart' || kind == 'table' || kind == 'diagram');
+    final body = _buildKindBody(
+      context,
+      kind,
+      root,
+      settled,
+      skipPreviewWrapper: canInlineEnlarge,
+    );
+
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (title.isNotEmpty && !hidePairedTitle)
+          Semantics(
+            header: true,
+            child: canInlineEnlarge
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: Text(title, style: titleStyle)),
+                    _enlargeButton(title, () => kind == 'chart'
+                          ? _chart(root)
+                          : kind == 'table'
+                              ? _table(root)
+                              : _diagram(root)),
+                  ],
+                )
+              : Text(title, style: titleStyle),
+          ),
+        if (caption.isNotEmpty && !hidePairedCaption)
+          Padding(
+            padding: const EdgeInsets.only(top: 6, bottom: 14),
+            child: Text(
+              caption,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodyMedium
+                  ?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          )
+        else if (title.isNotEmpty && !hidePairedTitle)
+          SizedBox(height: kind == 'study-steps' ? 14 : 10),
+        body,
+        if (settled != null)
+          Padding(
             padding: const EdgeInsets.only(top: 8),
-            child: Text('✓ $settled',
-                style:
-                    TextStyle(color: Theme.of(context).colorScheme.primary))),
-    ]);
-    if (passive) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 5),
+            child: Text('✓ $settled', style: TextStyle(color: scheme.primary)),
+          ),
+      ],
+    );
+
+    // Transparent Material gives ListTile/CheckboxListTile ink splashes a valid
+    // ancestor even inside chat bubble DecoratedBox backgrounds (zero visual box).
+    return Material(
+      type: MaterialType.transparency,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
         child: content,
-      );
-    }
-    return Card(
-      margin: EdgeInsets.zero,
-      color: Theme.of(context).colorScheme.surfaceContainerLow,
-      shape: const RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.all(Radius.circular(24))),
-      child: Padding(padding: const EdgeInsets.all(16), child: content),
+      ),
     );
   }
 
-  List<Widget> _actionRows(List<Map<String, Object?>> actions) => [
-        for (final action in actions)
-          if (widget.previewOnly)
-            Text('${action['label'] ?? action['prompt'] ?? ''}')
-          else
+  Widget _buildKindBody(BuildContext context, String kind,
+      Map<String, Object?> root, String? settled,
+      {bool skipPreviewWrapper = false}) {
+    if (kind == 'answer') {
+      return IuiFlow(
+        spec: root,
+        values: _values,
+        readOnly: widget.previewOnly || settled != null,
+        change: (key, value, save) {
+          setState(() => _recordInteractiveValue(key, value));
+          if (save) unawaited(_saveState());
+        },
+        native: (block) => _buildKindBody(
+          context, block['kind'] as String, normalizeIuiSpec(block), null,
+        ),
+      );
+    }
+    if (kind == 'actions') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _actionRows(_items(root['actions'])),
+      );
+    }
+    if (kind == 'form') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _formFields(_items(root['fields']), root),
+      );
+    }
+    if (kind == 'quiz') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _quiz(_items(root['questions'])),
+      );
+    }
+    if (kind == 'flashcards') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _quiz(_items(root['cards']), isFlashcards: true),
+      );
+    }
+    if (kind == 'calculator') return _calculator(root);
+    if (kind == 'formula' || kind == 'math-explorer') return _formula(root);
+    if (kind == 'function') return _function(root);
+    if (kind == 'visual') {
+      final hasOuterCaption =
+          '${root['caption'] ?? root['subtitle'] ?? ''}'.trim().isNotEmpty;
+      return IuiStudyVisual(
+        spec: root,
+        showCaption: !hasOuterCaption && iuiString(root['title']).isEmpty,
+        previewOnly: widget.previewOnly,
+        pairedPhone: widget.pairedPhone,
+      );
+    }
+    if (kind == 'cards' || kind == 'comparison') {
+      return _cardsView(
+        _items(root['cards']).isNotEmpty
+            ? _items(root['cards'])
+            : _items(root['items']),
+        isComparison: kind == 'comparison',
+      );
+    }
+    if (kind == 'dashboard') return _dashboard(root);
+    if (kind == 'chart') {
+      final c = _chart(root);
+      return skipPreviewWrapper
+          ? c
+          : _previewable(mozeT(context, 'Chart', '图表'), c);
+    }
+    if (kind == 'table') {
+      final t = _table(root);
+      return skipPreviewWrapper
+          ? t
+          : _previewable(mozeT(context, 'Table', '表格'), t);
+    }
+    if (kind == 'tasks') return _taskView(_items(root['items']));
+    if (kind == 'accordion') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _accordion(_items(root['sections'])),
+      );
+    }
+    if (kind == 'diagram') {
+      final d = _diagram(root);
+      return skipPreviewWrapper
+          ? d
+          : _previewable(mozeT(context, 'Diagram', '示意图'), d);
+    }
+    if (kind == 'code') return _code(root);
+    if (const {'weather', 'finance', 'sports', 'shopping', 'restaurant'}
+        .contains(kind)) {
+      return IuiFactsView(
+        kind: kind,
+        root: root,
+        previewOnly: widget.previewOnly,
+        onPrompt: widget.onPrompt,
+      );
+    }
+    if (const {
+      'agenda',
+      'itinerary',
+      'decision',
+      'budget',
+      'study-steps',
+      'file-diff',
+      'follow-up',
+      'sources',
+    }.contains(kind)) {
+      return IuiAssistantCardView(
+        kind: kind,
+        root: root,
+        previewOnly: widget.previewOnly,
+        pairedPhone: widget.pairedPhone,
+        onPrompt: widget.onPrompt,
+        markdownBuilder: (data) => _markdown(data: data),
+        stateValues: _values,
+        onStateChanged: (key, value) {
+          setState(() => _recordInteractiveValue(key, value));
+          unawaited(_saveState());
+        },
+      );
+    }
+    if (kind == 'html') return _htmlNotice(root);
+    if (kind == 'gallery') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _gallery(root),
+      );
+    }
+    if (kind == 'map') return _map(root);
+    if (kind == 'status') return _statusCard(root);
+    if (kind == 'kv') return _kvCard(root);
+    if (kind == 'progress') return _progressCard(root);
+    if (kind == 'metric') return _metricCard(root);
+    if (kind == 'usage') return _usageCard(root);
+    if (kind == 'link') return _linkCard(root);
+    if (kind == 'writing') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: _writing(root),
+      );
+    }
+    if (kind == 'text') {
+      final text = '${root['text'] ?? root['body'] ?? ''}'.trim();
+      return text.isEmpty ? _fallbackText(root) : _markdown(data: text);
+    }
+    final v2Widget = _buildV2KindBody(context, kind, root);
+    if (v2Widget != null) return v2Widget;
+    if (_isWidgetTree(root)) {
+      if (!widget.pairedPhone && const {'Card','Col','Box','Form','ListView'}.contains(root['type'])) {
+        return _node({...root}..remove('title')..remove('caption'),settled:settled);
+      }
+      return _node(root, settled:settled);
+    }
+    return _unknownKind(root);
+  }
+
+  Widget? _buildV2KindBody(
+    BuildContext context,
+    String kind,
+    Map<String, Object?> root,
+  ) {
+    final readOnly = widget.previewOnly || widget.settledText != null;
+    final canonical = IuiRegistry.resolveKind(kind);
+    return switch (canonical) {
+      'inline-var' => IuiInlineVarView(
+          spec: root,
+          value: iuiAsFiniteDouble(root['value']) ??
+              iuiAsFiniteDouble(root['min']) ??
+              0,
+          readOnly: readOnly,
+          onChanged: (next) {
+            final cb = root['_onStep'];
+            if (cb is void Function(double)) cb(next);
+          },
+        ),
+      'glossary' => IuiGlossaryView(spec: root, pairedPhone: widget.pairedPhone),
+      'callout' => IuiCalloutView(spec: root, pairedPhone: widget.pairedPhone),
+      'toc' => IuiTocView(
+          spec: root,
+          onSelectPrompt: widget.previewOnly ? null : widget.onPrompt,
+        ),
+      'bilingual' => IuiBilingualView(spec: root),
+      'editable-snippet' => IuiEditableSnippetView(
+          spec: root,
+          readOnly: readOnly,
+          onAsk: widget.previewOnly ? null : widget.onPrompt,
+        ),
+      'ask-followup' => IuiAskFollowUpView(
+          spec: root,
+          readOnly: readOnly,
+          onPrompt: widget.onPrompt,
+        ),
+      'radar' => IuiRadarChart(spec: root),
+      'heatmap' => IuiHeatmapChart(spec: root),
+      'box-plot' => IuiBoxPlotChart(spec: root),
+      'waterfall' => IuiWaterfallChart(spec: root),
+      'treemap' => IuiTreemapChart(spec: root),
+      'sankey' => IuiSankeyChart(spec: root),
+      'gantt' => IuiGanttChart(spec: root),
+      'calendar-heatmap' => IuiCalendarHeatmap(spec: root),
+      'parametric' => IuiParametricPlot(
+          spec: root,
+          allowScenarioSave: !readOnly &&
+              widget.persistState &&
+              !widget.pairedPhone &&
+              widget.allowFileActions,
+          scenarioStorageKey: batchJournalStorageKey(
+              'iuiScenario080|${widget.stateScope ?? ''}|${widget.messageId}|${widget.cardIndex}'),
+          scenarioHost: widget.batchHost,
+          sourceMessageId: widget.messageId,
+          workspaceScope: (widget.stateScope ?? 'local').split('|').first.isEmpty
+              ? 'local'
+              : (widget.stateScope ?? 'local').split('|').first,
+        ),
+      'surface-3d' => IuiSurface3dPlot(spec: root),
+      'schematic' => IuiSchematicView(spec: root),
+      'canvas' => IuiDeclarativeCanvas(spec: root),
+      'animator' => IuiAnimatorView(spec: root),
+      'week-plan' => IuiWeekPlanView(spec: root),
+      'habit-tracker' => IuiHabitTrackerView(spec: root, readOnly: readOnly),
+      'weather-compare' => IuiWeatherCompareView(spec: root),
+      'booking' => IuiBookingCompareView(spec: root),
+      'recipe' => IuiRecipeView(spec: root, readOnly: readOnly),
+      'goal-review' => IuiGoalReviewView(spec: root),
+      'email-draft' => IuiEmailDraftView(
+          spec: root,
+          readOnly: readOnly,
+          emailHost: (readOnly || widget.pairedPhone || !widget.persistState)
+              ? null
+              : (widget.batchHost ?? const ChannelIuiBatchHost()),
+          emailAdapter: widget.emailAdapter,
+          storageKey: batchJournalStorageKey(
+              'email|${widget.stateScope ?? ''}|${widget.messageId}|${widget.cardIndex}'),
+          onRequestAssistant: widget.previewOnly || readOnly
+              ? null
+              : (prompt) => widget.onPrompt(prompt),
+        ),
+      'file-preview' => IuiFilePreviewView(spec: root),
+      'doc-review' => IuiDocReviewView(
+          spec: root,
+          readOnly: readOnly,
+          allowWorkspaceActions: widget.allowFileActions &&
+              !widget.previewOnly &&
+              widget.settledText == null &&
+              widget.persistState &&
+              !widget.pairedPhone,
+          reviewHost: widget.batchHost,
+          contextKey:
+              '${widget.stateScope ?? ''}|${widget.messageId}|${widget.cardIndex}',
+        ),
+      'spreadsheet' => IuiSpreadsheetView(
+          spec: root,
+          readOnly: readOnly,
+          spreadsheetHost: widget.batchHost,
+          allowWorkspaceExport: widget.allowFileActions &&
+              !widget.previewOnly &&
+              widget.settledText == null &&
+              widget.persistState &&
+              !widget.pairedPhone,
+          contextKey:
+              '${widget.stateScope ?? ''}|${widget.messageId}|${widget.cardIndex}',
+        ),
+      'meeting-notes' => IuiMeetingNotesView(spec: root, readOnly: readOnly),
+      'source-matrix' => IuiSourceMatrixView(spec: root),
+      'report' => IuiReportView(spec: root),
+      'batch-preview' => IuiBatchPreviewView(
+          spec: root,
+          readOnly: readOnly,
+          allowFileExecution: widget.allowFileActions &&
+              !readOnly &&
+              widget.settledText == null &&
+              widget.persistState &&
+              !widget.pairedPhone,
+          batchHost: widget.batchHost,
+          batchContextKey:
+              '${widget.stateScope ?? ''}|${widget.messageId}|${widget.cardIndex}',
+        ),
+      'mind-map' => IuiMindMapView(spec: root),
+      'language-study' => IuiLanguageStudyView(spec: root),
+      'history-timeline' => IuiHistoryTimelineView(spec: root),
+      'code-tabs' => IuiCodeTabsView(spec: root),
+      'file-tree' => IuiFileTreeView(spec: root),
+      'task-log' => IuiTaskLogView(spec: root),
+      'error-card' => IuiErrorCardView(
+          spec: root,
+          onAction: widget.previewOnly ? null : widget.onPrompt,
+        ),
+      'device-status' => IuiDeviceStatusView(spec: root),
+      'handoff' => IuiHandoffView(spec: root),
+      'permission-confirm' => IuiPermissionConfirmView(
+          spec: root,
+          readOnly: readOnly,
+          onDecision: widget.previewOnly
+              ? null
+              : (allowed) => widget.onPress(
+                    allowed ? 'permission_allow' : 'permission_deny',
+                    {'allowed': allowed},
+                  ),
+        ),
+      'unit-converter' => IuiUnitConverterView(spec: root),
+      'date-calc' => IuiDateCalcView(spec: root),
+      'timezone' => IuiTimezoneView(spec: root),
+      'dynamic-form' => IuiDynamicFormView(
+          spec: root,
+          readOnly: readOnly,
+          onSubmit: widget.previewOnly
+              ? null
+              : (vals) => widget.onPress('dynamic_form_submit', vals),
+        ),
+      'wizard' => IuiWizardView(spec: root, readOnly: readOnly),
+      'timer' => IuiTimerView(spec: root),
+      _ => null,
+    };
+  }
+
+  List<Widget> _actionRows(List<Map<String, Object?>> actions) {
+    if (actions.isEmpty) return [_fallbackText(_root)];
+    return [
+      for (final action in actions)
+        if (widget.previewOnly)
           Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: ElasticPress(
-                  child: FilledButton.tonal(
-                      onPressed: () => widget.onPrompt(
-                          '${action['prompt'] ?? action['label'] ?? ''}'),
-                      child: Text(
-                          '${action['label'] ?? action['prompt'] ?? 'Continue'}'))))
-      ];
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text('${action['label'] ?? action['prompt'] ?? ''}'),
+          )
+        else
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: ElasticPress(
+              child: FilledButton.tonal(
+                onPressed: () => widget.onPrompt(
+                    '${action['prompt'] ?? action['label'] ?? ''}'),
+                child:
+                    Text('${action['label'] ?? action['prompt'] ?? 'Continue'}'),
+              ),
+            ),
+          ),
+    ];
+  }
 
   List<Widget> _formFields(
-          List<Map<String, Object?>> fields, Map<String, Object?> root) =>
-      [
-        for (var i = 0; i < fields.length; i++) _field(fields[i], i),
-        if (!widget.previewOnly) const SizedBox(height: 8),
-        if (!widget.previewOnly) ElasticPress(
-            child: ElasticPress(
-                child: FilledButton(
-                    onPressed: () => widget.onPrompt(jsonEncode(_values)),
-                    child: Text(
-                        '${root['useLabel'] ?? root['outputLabel'] ?? 'Send'}')))),
-      ];
+      List<Map<String, Object?>> fields, Map<String, Object?> root) {
+    if (fields.isEmpty) return [_fallbackText(root)];
+    return [
+      for (var i = 0; i < fields.length; i++) _field(fields[i], i),
+      if (!widget.previewOnly) const SizedBox(height: 10),
+      if (!widget.previewOnly)
+        ElasticPress(
+          child: FilledButton(
+            onPressed: () => widget.onPrompt(jsonEncode(_values)),
+            child: Text(
+                '${root['useLabel'] ?? root['outputLabel'] ?? mozeT(context, 'Send', '发送')}'),
+          ),
+        ),
+    ];
+  }
 
   Widget _field(Map<String, Object?> field, int index) {
     final id = '${field['id'] ?? 'f$index'}';
     final label = '${field['label'] ?? id}';
-    final type = '${field['type'] ?? 'text'}';
+    final type = '${field['type'] ?? 'text'}'.toLowerCase();
+    final disabled = widget.previewOnly;
+
     if (type == 'select') {
       final options = field['options'] is List
           ? (field['options'] as List)
               .map((e) => e is Map ? '${e['label'] ?? e['value']}' : '$e')
               .toList()
           : <String>[];
-      final selected =
+      final initial =
           '${_values[id] ?? field['value'] ?? (options.isEmpty ? '' : options.first)}';
-      _values[id] = selected;
-      if (widget.pairedPhone) {
-        // No popup route can outlive a grant and retain phone field values.
-        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(label, style: Theme.of(context).textTheme.labelMedium),
-          Wrap(spacing: 6, children: [
-            for (final option in options.toSet())
-              ChoiceChip(
-                  label: Text(option),
-                  selected: selected == option,
-                  onSelected: (_) => setState(() => _values[id] = option)),
-          ]),
-        ]);
+      if (!_values.containsKey(id) && initial.isNotEmpty) {
+        _values[id] = initial;
+      }
+      if (widget.pairedPhone || options.length <= 4) {
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: Theme.of(context).textTheme.labelMedium),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  for (final option in options.toSet())
+                    IuiChoice(
+                      label: Text(option),
+                      selected: initial == option,
+                      onSelected: disabled
+                          ? null
+                          : (_) => setState(() => _values[id] = option),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
       }
       return Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: DropdownButtonFormField<String>(
-            initialValue: options.contains(selected) ? selected : null,
-            decoration: InputDecoration(labelText: label),
-            items: [
-              for (final option in options)
-                DropdownMenuItem(value: option, child: Text(option)),
-            ],
-            onChanged: (value) {
-              if (value != null) setState(() => _values[id] = value);
-            },
-          ));
+        padding: const EdgeInsets.only(top: 8),
+        child: DropdownButtonFormField<String>(
+          isExpanded: true,
+          initialValue: options.contains(initial) ? initial : null,
+          decoration: InputDecoration(labelText: label),
+          items: [
+            for (final option in options)
+              DropdownMenuItem(
+                value: option,
+                child: Text(option, overflow: TextOverflow.ellipsis),
+              ),
+          ],
+          onChanged: disabled
+              ? null
+              : (value) {
+                  if (value != null) setState(() => _values[id] = value);
+                },
+        ),
+      );
+    }
+
+    if (type == 'date' && !widget.pairedPhone && !disabled) {
+      final current = '${_values[id] ?? field['value'] ?? ''}'.trim();
+      if (!_values.containsKey(id) && current.isNotEmpty) {
+        _values[id] = current;
+      }
+      return ListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        title: Text(label),
+        subtitle: Text(current.isEmpty
+            ? mozeT(context, 'Tap to pick date', '点击选择日期')
+            : current),
+        trailing: const AppIcon(Icons.calendar_today_outlined, size: 18),
+        onTap: () async {
+          final picked = await showDatePicker(
+            context: context,
+            firstDate: DateTime(1900),
+            lastDate: DateTime(2200),
+            initialDate: DateTime.tryParse(current) ?? DateTime.now(),
+          );
+          if (picked != null && mounted) {
+            setState(
+                () => _values[id] = picked.toIso8601String().split('T').first);
+          }
+        },
+      );
+    }
+
+    final initialStr = '${field['value'] ?? ''}';
+    if (!_values.containsKey(id) && initialStr.isNotEmpty) {
+      _values[id] = initialStr;
     }
     final controller = _controllers.putIfAbsent(
-        id, () => TextEditingController(text: '${field['value'] ?? ''}'));
+        id, () => TextEditingController(text: initialStr));
     return Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: TextField(
-          controller: controller,
-          minLines: type == 'textarea' ? 3 : 1,
-          maxLines: type == 'textarea' ? 6 : 1,
-          decoration: InputDecoration(
-              labelText: label, hintText: '${field['placeholder'] ?? ''}'),
-          onChanged: (value) => _values[id] = value,
-        ));
+      padding: const EdgeInsets.only(top: 8),
+      child: TextField(
+        controller: controller,
+        enabled: !disabled,
+        readOnly: disabled,
+        keyboardType: type == 'number'
+            ? const TextInputType.numberWithOptions(decimal: true, signed: true)
+            : (type == 'textarea' ? TextInputType.multiline : null),
+        minLines: type == 'textarea' ? 3 : 1,
+        maxLines: type == 'textarea' ? 6 : 1,
+        decoration: InputDecoration(
+            labelText: label, hintText: '${field['placeholder'] ?? ''}'),
+        onChanged: disabled ? null : (value) => _values[id] = value,
+      ),
+    );
   }
 
-  List<Widget> _quiz(List<Map<String, Object?>> questions) => [
-        for (var i = 0; i < questions.length; i++) ...[
-          Padding(
-              padding: const EdgeInsets.only(top: 8, bottom: 4),
-              child: Text('${questions[i]['q'] ?? ''}',
-                  style: Theme.of(context).textTheme.titleSmall)),
-          if (_items(questions[i]['options']).isEmpty &&
-              '${questions[i]['a'] ?? questions[i]['explanation'] ?? ''}'
-                  .trim()
-                  .isNotEmpty) ...[
-            () {
-              final revealed = _values['reveal_$i'] == true;
-              final answer =
-                  '${questions[i]['a'] ?? questions[i]['explanation'] ?? ''}'
-                      .trim();
-              return Container(
-                margin: const EdgeInsets.only(top: 4),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (revealed)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: MozeSelectableText(answer,
-                            style: Theme.of(context).textTheme.bodyMedium),
+  List<Widget> _quiz(List<Map<String, Object?>> questions,
+      {bool isFlashcards = false}) {
+    if (questions.isEmpty) return [_fallbackText(_root)];
+    final scheme = Theme.of(context).colorScheme;
+    final total = questions.length;
+    var answeredCount = 0;
+    var correctCount = 0;
+    var hasGradedOptions = false;
+
+    for (var i = 0; i < total; i++) {
+      final opts = _items(questions[i]['options']);
+      final correctIdx = _resolveQuizCorrectIndex(questions[i], opts);
+      if (correctIdx != null) hasGradedOptions = true;
+      if (opts.isEmpty) {
+        if (_values['reveal_$i'] == true) answeredCount++;
+      } else if (_quizAnswers.containsKey('q$i')) {
+        answeredCount++;
+        if (correctIdx != null && _quizAnswers['q$i'] == correctIdx) {
+          correctCount++;
+        }
+      }
+    }
+
+    return [
+      if (total > 1 || answeredCount > 0)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Text(
+            hasGradedOptions
+                ? mozeT(
+                    context,
+                    'Answered $answeredCount/$total · Correct $correctCount',
+                    '已作答 $answeredCount/$total · 正确 $correctCount',
+                  )
+                : isFlashcards
+                    ? mozeT(
+                        context,
+                        'Reviewed $answeredCount/$total cards',
+                        '已看 $answeredCount/$total 张',
+                      )
+                    : mozeT(
+                        context,
+                        'Answered $answeredCount/$total',
+                        '已查看 $answeredCount/$total',
                       ),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: () {
-                          setState(() => _values['reveal_$i'] = !revealed);
-                          unawaited(_saveState());
-                        },
-                        icon: AppIcon(
-                          revealed
-                              ? Icons.visibility_off_outlined
-                              : Icons.visibility_outlined,
-                          size: 16,
+            style: Theme.of(context)
+                .textTheme
+                .labelSmall
+                ?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ),
+      for (var i = 0; i < total; i++) ...[
+        if (i > 0)
+          Divider(
+              height: 16,
+              color: scheme.outlineVariant.withValues(alpha: 0.28)),
+        _quizQuestionItem(context, questions[i], i),
+      ],
+    ];
+  }
+
+  int? _resolveQuizCorrectIndex(
+      Map<String, Object?> question, List<Map<String, Object?>> opts) {
+    final rawIdx = question['correctIndex'];
+    if (rawIdx is num) {
+      final idx = rawIdx.toInt();
+      if (idx >= 0 && idx < opts.length) return idx;
+    }
+    for (var j = 0; j < opts.length; j++) {
+      if (opts[j]['correct'] == true) return j;
+    }
+    return null;
+  }
+
+  Widget _quizQuestionItem(
+      BuildContext context, Map<String, Object?> q, int i) {
+    final scheme = Theme.of(context).colorScheme;
+    final opts = _items(q['options']);
+    final hint = '${q['hint'] ?? ''}'.trim();
+    final explanation = '${q['explanation'] ?? ''}'.trim();
+    final openAnswer = '${q['a'] ?? explanation}'.trim();
+    final promptText = '${q['q'] ?? ''}'.trim();
+    final hintVisible = _revealedQuizHints.contains(i);
+
+    if (opts.isEmpty && openAnswer.isNotEmpty) {
+      final revealed = _values['reveal_$i'] == true;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 6),
+            child: Text(promptText,
+                style: Theme.of(context).textTheme.titleSmall),
+          ),
+          if (hint.isNotEmpty) ...[
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: () => setState(() {
+                if (!_revealedQuizHints.remove(i)) _revealedQuizHints.add(i);
+              }),
+              icon: const AppIcon(Icons.lightbulb_outline, size: 15),
+              label: Text(hintVisible
+                  ? mozeT(context, 'Hide hint', '收起提示')
+                  : mozeT(context, 'Hint', '提示')),
+            ),
+            if (hintVisible)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(hint,
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant)),
+              ),
+          ],
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+            decoration: BoxDecoration(
+              color: IuiTokens.softSurface(scheme),
+              borderRadius: BorderRadius.circular(IuiTokens.surfaceRadius),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (revealed)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: MozeSelectableText(openAnswer,
+                        style: IuiTokens.bodyStyle(context)),
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Text(
+                      mozeT(context, 'Tap below to reveal definition',
+                          '轻点下方查看释义'),
+                      style: IuiTokens.metaStyle(context),
+                    ),
+                  ),
+                const IuiDivider(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    IuiQuietChip(
+                      dense: true,
+                      leading: AppIcon(
+                        revealed
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        size: 15,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      label: revealed
+                          ? mozeT(context, 'Hide answer', '收起答案')
+                          : mozeT(context, 'Reveal answer', '查看答案'),
+                      selected: revealed,
+                      onTap: () {
+                        setState(() =>
+                            _recordInteractiveValue('reveal_$i', !revealed));
+                        unawaited(_saveState());
+                      },
+                    ),
+                    if (!widget.previewOnly && promptText.isNotEmpty)
+                      IuiQuietChip(
+                        dense: true,
+                        label: mozeT(context, 'Ask bot to explain', '让助手讲解'),
+                        selected: false,
+                        onTap: () => widget.onPrompt(
+                          mozeT(context, 'Explain: $promptText',
+                              '请详细解释这道题：$promptText'),
                         ),
-                        label: Text(revealed
-                            ? mozeT(context, 'Hide answer', '收起答案')
-                            : mozeT(context, 'Reveal answer', '查看答案')),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    final picked = _quizAnswers['q$i'];
+    final answered = picked != null;
+    final correctIdx = _resolveQuizCorrectIndex(q, opts);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 4, bottom: 4),
+          child: Text(promptText,
+              style: Theme.of(context).textTheme.titleSmall),
+        ),
+        if (hint.isNotEmpty && !answered) ...[
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                visualDensity: VisualDensity.compact,
+              ),
+              onPressed: () => setState(() {
+                if (!_revealedQuizHints.remove(i)) _revealedQuizHints.add(i);
+              }),
+              icon: const AppIcon(Icons.lightbulb_outline, size: 15),
+              label: Text(hintVisible
+                  ? mozeT(context, 'Hide hint', '收起提示')
+                  : mozeT(context, 'Hint', '提示')),
+            ),
+          ),
+          if (hintVisible)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(hint,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant)),
+            ),
+        ],
+        for (var j = 0; j < opts.length; j++)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: () {
+              final optText =
+                  '${opts[j]['text'] ?? opts[j]['label'] ?? ''}'.trim();
+              final isPicked = picked == j;
+              final isCorrect = correctIdx == j;
+              Color? borderColor;
+              Color? bgColor;
+              IconData? trailingIcon;
+              Color? iconColor;
+              if (answered) {
+                if (correctIdx != null && isCorrect) {
+                  borderColor = scheme.success;
+                  bgColor = scheme.success.withValues(alpha: 0.12);
+                  trailingIcon = Icons.check_circle_outline;
+                  iconColor = scheme.success;
+                } else if (isPicked && correctIdx != null && !isCorrect) {
+                  borderColor = scheme.error;
+                  bgColor = scheme.error.withValues(alpha: 0.10);
+                  trailingIcon = Icons.cancel_outlined;
+                  iconColor = scheme.error;
+                } else if (isPicked) {
+                  borderColor = scheme.primary;
+                  bgColor = scheme.primary.withValues(alpha: 0.08);
+                }
+              }
+              return OutlinedButton(
+                onPressed: (answered || widget.previewOnly)
+                    ? null
+                    : () {
+                        setState(() {
+                          _dirtyStateKeys.add('q$i');
+                          _quizAnswers['q$i'] = j;
+                        });
+                        unawaited(_saveState());
+                      },
+                style: OutlinedButton.styleFrom(
+                  alignment: Alignment.centerLeft,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  backgroundColor: bgColor,
+                  side: borderColor != null
+                      ? BorderSide(color: borderColor, width: 1.6)
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        optText,
+                        style: Theme.of(context)
+                            .textTheme
+                            .bodyMedium
+                            ?.copyWith(color: scheme.onSurface),
                       ),
                     ),
+                    if (trailingIcon != null) ...[
+                      const SizedBox(width: 8),
+                      AppIcon(trailingIcon, size: 18, color: iconColor),
+                    ],
                   ],
                 ),
               );
             }(),
-          ] else ...[
-            for (var j = 0; j < _items(questions[i]['options']).length; j++)
-              Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: ElasticPress(
-                      child: ElasticPress(
-                          child: OutlinedButton(
-                    onPressed: _quizAnswers.containsKey('q$i')
-                        ? null
-                        : () {
-                            setState(() => _quizAnswers['q$i'] = j);
-                            unawaited(_saveState());
-                          },
-                    style: _quizAnswers['q$i'] == j
-                        ? OutlinedButton.styleFrom(
-                            side: BorderSide(
-                                color: Theme.of(context).colorScheme.primary,
-                                width: 2))
-                        : null,
-                    child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                            '${_items(questions[i]['options'])[j]['text'] ?? _items(questions[i]['options'])[j]['label'] ?? ''}')),
-                  )))),
-            if (_quizAnswers.containsKey('q$i') &&
-                '${questions[i]['explanation'] ?? ''}'.isNotEmpty)
-              Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text('${questions[i]['explanation']}')),
-          ],
-        ]
-      ];
-
-  List<Widget> _flashcards(List<Map<String, Object?>> cards) =>
-      _quiz(cards);
+          ),
+        if (answered && explanation.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              explanation,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ),
+        if (answered && !widget.previewOnly && promptText.isNotEmpty)
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () => widget.onPrompt(
+                mozeT(context, 'Explain: $promptText', '请详细讲解这题：$promptText'),
+              ),
+              child: Text(mozeT(context, 'Ask bot to explain', '让助手讲解')),
+            ),
+          ),
+      ],
+    );
+  }
 
   Color _statusToneColor(BuildContext context, String state) {
     final scheme = Theme.of(context).colorScheme;
@@ -1101,12 +1193,12 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
       case 'done':
       case 'ready':
       case 'success':
-        return const Color(0xFF1F9D55);
+        return scheme.success;
       case 'warn':
       case 'warning':
       case 'running':
       case 'pending':
-        return const Color(0xFFD97706);
+        return scheme.warning;
       case 'error':
       case 'failed':
       case 'down':
@@ -1141,6 +1233,7 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     final scheme = Theme.of(context).colorScheme;
     final summary = '${root['summary'] ?? ''}'.trim();
     final items = _items(root['items']);
+    if (summary.isEmpty && items.isEmpty) return _fallbackText(root);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (summary.isNotEmpty)
         Padding(
@@ -1166,38 +1259,42 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(children: [
-                      Expanded(
-                        child: Text(
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
                           '${item['label'] ?? ''}',
-                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
-                              ),
+                          style:
+                              Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                  ),
                         ),
-                      ),
-                      if ('${item['value'] ?? ''}'.trim().isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: _statusToneColor(
-                                    context, '${item['state'] ?? 'info'}')
-                                .withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(999),
+                        if ('${item['value'] ?? ''}'.trim().isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: _statusToneColor(
+                                      context, '${item['state'] ?? 'info'}')
+                                  .withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '${item['value']}',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .labelSmall
+                                  ?.copyWith(
+                                    color: _statusToneColor(context,
+                                        '${item['state'] ?? 'info'}'),
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
                           ),
-                          child: Text(
-                            '${item['value']}',
-                            style: Theme.of(context)
-                                .textTheme
-                                .labelSmall
-                                ?.copyWith(
-                                  color: _statusToneColor(
-                                      context, '${item['state'] ?? 'info'}'),
-                                  fontWeight: FontWeight.w700,
-                                ),
-                          ),
-                        ),
-                    ]),
+                      ],
+                    ),
                     if ('${item['detail'] ?? ''}'.trim().isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
@@ -1222,68 +1319,125 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     final scheme = Theme.of(context).colorScheme;
     final items = _items(root['items']);
     final note = '${root['note'] ?? ''}'.trim();
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      for (final item in items)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Expanded(
-                flex: 4,
-                child: Text(
-                  '${item['label'] ?? ''}',
-                  style: Theme.of(context)
-                      .textTheme
-                      .bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 6,
-                child: MozeSelectableText(
-                  '${item['value'] ?? '—'}',
-                  textAlign: TextAlign.end,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
+    if (items.isEmpty && note.isEmpty) return _fallbackText(root);
+
+    return LayoutBuilder(builder: (context, constraints) {
+      final scale = MediaQuery.textScalerOf(context).scale(14) / 14.0;
+      // On phone-width cards the measured value needs the full line. Keep
+      // label over value below 420dp instead of squeezing the right column.
+      final narrow = constraints.maxWidth < 420 || scale > 1.35;
+
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (var i = 0; i < items.length; i++) ...[
+          if (i > 0)
+            Divider(
+                height: 10,
+                color: scheme.outlineVariant.withValues(alpha: 0.24)),
+          () {
+            final item = items[i];
+            final label = '${item['label'] ?? ''}'.trim();
+            final val = '${item['value'] ?? '—'}'.trim();
+            final displayVal = val.isEmpty ? '—' : val;
+            final copyBtn = (item['copyable'] == true && val.isNotEmpty)
+                ? IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: mozeT(context, 'Copy', '复制'),
+                    icon: const AppIcon(Icons.copy, size: 15),
+                    onPressed: () {
+                      unawaited(Clipboard.setData(ClipboardData(text: val)));
+                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+                          content: Text(mozeT(context, 'Copied', '已复制')),
+                          duration: const Duration(seconds: 2)));
+                    },
+                  )
+                : null;
+            if (narrow || label.length > 18 || displayVal.length > 26) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            label,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                          const SizedBox(height: 2),
+                          MozeSelectableText(
+                            displayVal,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                        ],
                       ),
+                    ),
+                    if (copyBtn != null) copyBtn,
+                  ],
                 ),
+              );
+            }
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    flex: 4,
+                    child: Text(
+                      label,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    flex: 6,
+                    child: MozeSelectableText(
+                      displayVal,
+                      textAlign: TextAlign.end,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodyMedium
+                          ?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  if (copyBtn != null) copyBtn,
+                ],
               ),
-              if (item['copyable'] == true &&
-                  '${item['value'] ?? ''}'.trim().isNotEmpty)
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: mozeT(context, 'Copy', '复制'),
-                  icon: const AppIcon(Icons.copy, size: 15),
-                  onPressed: () {
-                    unawaited(Clipboard.setData(
-                        ClipboardData(text: '${item['value']}')));
-                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-                        content: Text(mozeT(context, 'Copied', '已复制')),
-                        duration: const Duration(seconds: 2)));
-                  },
-                ),
-            ],
+            );
+          }(),
+        ],
+        if (note.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(note,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: scheme.onSurfaceVariant)),
           ),
-        ),
-      if (note.isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Text(note,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodySmall
-                  ?.copyWith(color: scheme.onSurfaceVariant)),
-        ),
-    ]);
+      ]);
+    });
   }
 
   Widget _progressCard(Map<String, Object?> root) {
     final scheme = Theme.of(context).colorScheme;
-    final pctNum = (root['percent'] as num?)?.toDouble();
+    final pctNum = iuiAsFiniteDouble(root['percent']);
     final summary = '${root['summary'] ?? ''}'.trim();
     final steps = _items(root['steps']);
+    if (pctNum == null && summary.isEmpty && steps.isEmpty) {
+      return _fallbackText(root);
+    }
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (pctNum != null) ...[
         Row(children: [
@@ -1342,57 +1496,52 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
 
   Widget _metricCard(Map<String, Object?> root) {
     final scheme = Theme.of(context).colorScheme;
-    final value = '${root['value'] ?? ''}'.trim();
+    final value = iuiDisplayValue(root['value'], emptyFallback: '—');
     final unit = '${root['unit'] ?? ''}'.trim();
     final delta = '${root['delta'] ?? ''}'.trim();
     final trend = '${root['trend'] ?? ''}'.toLowerCase();
     final detail = '${root['detail'] ?? ''}'.trim();
+    final deltaColor = trend == 'down'
+        ? scheme.error
+        : trend == 'up'
+            ? scheme.success
+            : scheme.primary;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(crossAxisAlignment: CrossAxisAlignment.baseline, textBaseline: TextBaseline.alphabetic, children: [
-        Flexible(
-          child: Text(
-            value.isEmpty ? '—' : value,
+      Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            value,
             style: Theme.of(context)
                 .textTheme
                 .headlineSmall
                 ?.copyWith(fontWeight: FontWeight.w700),
           ),
-        ),
-        if (unit.isNotEmpty) ...[
-          const SizedBox(width: 6),
-          Text(unit,
-              style: Theme.of(context)
-                  .textTheme
-                  .bodyMedium
-                  ?.copyWith(color: scheme.onSurfaceVariant)),
-        ],
-        if (delta.isNotEmpty) ...[
-          const SizedBox(width: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            decoration: BoxDecoration(
-              color: (trend == 'down'
-                      ? scheme.error
-                      : trend == 'up'
-                          ? const Color(0xFF1F9D55)
-                          : scheme.primary)
-                  .withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(999),
+          if (unit.isNotEmpty)
+            Text(unit,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodyMedium
+                    ?.copyWith(color: scheme.onSurfaceVariant)),
+          if (delta.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: deltaColor.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                delta,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: deltaColor,
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
             ),
-            child: Text(
-              delta,
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: trend == 'down'
-                        ? scheme.error
-                        : trend == 'up'
-                            ? const Color(0xFF1F9D55)
-                            : scheme.primary,
-                    fontWeight: FontWeight.w700,
-                  ),
-            ),
-          ),
         ],
-      ]),
+      ),
       if (detail.isNotEmpty)
         Padding(
           padding: const EdgeInsets.only(top: 6),
@@ -1411,34 +1560,40 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     final badge = '${root['badge'] ?? root['status'] ?? ''}'.trim();
     final meters = _items(root['meters']);
     final note = '${root['note'] ?? ''}'.trim();
+    if (service.isEmpty && badge.isEmpty && meters.isEmpty) {
+      return _fallbackText(root);
+    }
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (service.isNotEmpty || badge.isNotEmpty)
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
-          child: Row(children: [
-            if (service.isNotEmpty)
-              Expanded(
-                child: Text(service,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (service.isNotEmpty)
+                Text(service,
                     style: Theme.of(context)
                         .textTheme
                         .titleSmall
                         ?.copyWith(fontWeight: FontWeight.w700)),
-              ),
-            if (badge.isNotEmpty)
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: scheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(999),
+              if (badge.isNotEmpty)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(badge,
+                      style: Theme.of(context)
+                          .textTheme
+                          .labelSmall
+                          ?.copyWith(color: scheme.onPrimaryContainer)),
                 ),
-                child: Text(badge,
-                    style: Theme.of(context)
-                        .textTheme
-                        .labelSmall
-                        ?.copyWith(color: scheme.onPrimaryContainer)),
-              ),
-          ]),
+            ],
+          ),
         ),
       for (final meter in meters) ...[
         Padding(
@@ -1448,21 +1603,23 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
               child: Text('${meter['label'] ?? ''}',
                   style: Theme.of(context).textTheme.bodyMedium),
             ),
-            if ('${meter['usedText'] ?? ''}'.trim().isNotEmpty)
+            if ('${meter['usedText'] ?? ''}'.trim().isNotEmpty) ...[
+              const SizedBox(width: 8),
               Text('${meter['usedText']}',
                   style: Theme.of(context)
                       .textTheme
                       .labelMedium
                       ?.copyWith(color: scheme.onSurfaceVariant)),
+            ],
           ]),
         ),
-        if (meter['percent'] is num)
+        if (iuiAsFiniteDouble(meter['percent']) != null)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
             child: ClipRRect(
               borderRadius: BorderRadius.circular(999),
               child: LinearProgressIndicator(
-                value: ((meter['percent'] as num).toDouble() / 100.0)
+                value: (iuiAsFiniteDouble(meter['percent'])! / 100.0)
                     .clamp(0.0, 1.0),
                 minHeight: 6,
                 color: _statusToneColor(context, '${meter['tone'] ?? 'info'}'),
@@ -1493,19 +1650,41 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
   Widget _linkCard(Map<String, Object?> root) {
     final url = '${root['url'] ?? ''}'.trim();
     final label = '${root['label'] ?? url}'.trim();
-    if (widget.pairedPhone) return Text(label.isEmpty ? url : label);
+    if (widget.pairedPhone || widget.previewOnly) {
+      final host = Uri.tryParse(url)?.host ?? '';
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AppIcon(Icons.link_outlined,
+              size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              [label.isEmpty ? url : label, if (host.isNotEmpty) host]
+                  .join(' · '),
+              style: IuiTokens.bodyStyle(context, muted: true)
+                  .copyWith(fontSize: 14.5),
+            ),
+          ),
+        ],
+      );
+    }
+    final safeUrl = normalizeExternalUrl(url);
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (url.isNotEmpty)
         Wrap(spacing: 8, runSpacing: 6, children: [
-          FilledButton.tonalIcon(
-            onPressed: () {
-              unawaited(mozeFrontendChannel
-                  .invokeMethod('openExternalUrl', {'url': url})
-                  .catchError((_) => null));
-            },
-            icon: const AppIcon(Icons.open_in_new, size: 16),
-            label: Text(label.isEmpty ? url : label),
-          ),
+          if (safeUrl != null)
+            FilledButton.tonalIcon(
+              onPressed: () {
+                unawaited(mozeFrontendChannel
+                    .invokeMethod('openExternalUrl', {'url': safeUrl})
+                    .catchError((_) => null));
+              },
+              icon: const AppIcon(Icons.open_in_new, size: 16),
+              label: Text(label.isEmpty ? url : label),
+            )
+          else
+            Text(label.isEmpty ? url : label),
           IconButton(
             tooltip: mozeT(context, 'Copy link', '复制链接'),
             onPressed: () {
@@ -1520,36 +1699,85 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     ]);
   }
 
-  List<Widget> _taskRows(List<Map<String, Object?>> items) => [
-        for (var i = 0; i < items.length; i++)
-          ElasticPress(
-              child: ElasticPress(
-                  child: CheckboxListTile(
+  Widget _taskView(List<Map<String, Object?>> items) {
+    if (items.isEmpty) return _fallbackText(_root);
+    final scheme = Theme.of(context).colorScheme;
+    var doneCount = 0;
+    for (var i = 0; i < items.length; i++) {
+      final done = _values['d$i'] as bool? ?? items[i]['done'] == true;
+      if (done) doneCount++;
+    }
+    final visibleCount = _tasksExpanded || items.length <= 8 ? items.length : 8;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: items.isEmpty ? 0 : doneCount / items.length,
+                  minHeight: 5,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              '$doneCount/${items.length}',
+              style: Theme.of(context)
+                  .textTheme
+                  .labelSmall
+                  ?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        for (var i = 0; i < visibleCount; i++)
+          CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,
             value: _values['d$i'] as bool? ?? items[i]['done'] == true,
             title: Text('${items[i]['label'] ?? ''}'),
-            onChanged: (value) {
-              setState(() => _values['d$i'] = value ?? false);
-              unawaited(_saveState());
-            },
-          )))
-      ];
+            onChanged: widget.previewOnly
+                ? null
+                : (value) {
+                    setState(() =>
+                        _recordInteractiveValue('d$i', value ?? false));
+                    unawaited(_saveState());
+                  },
+          ),
+        if (items.length > 8)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: () => setState(() => _tasksExpanded = !_tasksExpanded),
+              child: Text(_tasksExpanded
+                  ? mozeT(context, 'Show fewer tasks', '收起更多任务')
+                  : mozeT(context, 'Show all ${items.length} tasks',
+                      '展开全部 ${items.length} 项')),
+            ),
+          ),
+      ],
+    );
+  }
 
   Widget _calculator(Map<String, Object?> root) {
+    final scheme = Theme.of(context).colorScheme;
     final sliders = _items(root['sliders']);
     final readouts = _items(root['readouts']);
     final breakdown = _items(root['breakdown']);
     final values = <String, double>{};
+    var hasDirtySlider = false;
+
     for (var i = 0; i < sliders.length; i++) {
       final slider = sliders[i];
       final id = '${slider['id'] ?? 'v$i'}';
-      final min = (slider['min'] as num?)?.toDouble() ?? 0;
-      final max = (slider['max'] as num?)?.toDouble() ?? 1;
-      final rawVal = (_values[id] as num?)?.toDouble() ??
-          (slider['value'] as num?)?.toDouble() ??
-          min;
-      final step = (slider['step'] as num?)?.toDouble();
+      final min = iuiAsFiniteDouble(slider['min']) ?? 0;
+      final max = iuiAsFiniteDouble(slider['max']) ?? 1;
+      final defaultVal = iuiAsFiniteDouble(slider['value']) ?? min;
+      final rawVal = iuiAsFiniteDouble(_values[id]) ?? defaultVal;
+      final step = iuiAsFiniteDouble(slider['step']);
       final effectiveStep = (step != null && step > 0)
           ? step
           : (max > min &&
@@ -1559,12 +1787,20 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
                   rawVal == rawVal.roundToDouble())
               ? 1.0
               : null;
-      values[id] = _snapSliderValue(rawVal, min, max, effectiveStep);
+      final snapped = _snapSliderValue(rawVal, min, max, effectiveStep);
+      values[id] = snapped;
+      if (_values.containsKey(id) &&
+          (snapped - _snapSliderValue(defaultVal, min, max, effectiveStep))
+                  .abs() >
+              1e-6) {
+        hasDirtySlider = true;
+      }
     }
+
     final scope = Map<String, double>.from(values);
     final readoutValues = <double?>[];
     for (final readout in readouts) {
-      final result = _evaluate(
+      final result = evaluateMathExpression(
           '${readout['expr'] ?? readout['expression'] ?? readout['formula'] ?? ''}',
           scope);
       readoutValues.add(result);
@@ -1573,30 +1809,48 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     }
     final breakdownValues = <double?>[];
     for (final row in breakdown) {
-      final result = _evaluate(
-          '${row['expr'] ?? row['expression'] ?? row['formula'] ?? ''}', scope);
+      final result = evaluateMathExpression(
+          '${row['expr'] ?? row['expression'] ?? row['formula'] ?? ''}',
+          scope);
       breakdownValues.add(result);
       final key = _calculatorKey(row);
       if (key != null && result != null) scope[key] = result;
     }
+
+    String formatReadout(Map<String, Object?> row, double? value) {
+      if (value == null || !value.isFinite) return '—';
+      final unit = '${row['unit'] ?? ''}'.trim();
+      final fmt = row['format'];
+      String formatted = value.toStringAsFixed(value % 1 == 0 ? 0 : 2);
+      if (fmt is String && fmt.contains('%')) {
+        final match = RegExp(r'%(\.\d+)?f').firstMatch(fmt);
+        if (match != null) {
+          final dec = match.group(1) != null
+              ? int.tryParse(match.group(1)!.substring(1)) ?? 2
+              : 2;
+          formatted = fmt.replaceFirst(match.group(0)!, value.toStringAsFixed(dec));
+        }
+      }
+      return unit.isEmpty ? formatted : '$formatted $unit';
+    }
+
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       for (var i = 0; i < sliders.length; i++)
         Builder(builder: (context) {
           final slider = sliders[i];
           final id = '${slider['id'] ?? 'v$i'}';
-          final min = (slider['min'] as num?)?.toDouble() ?? 0;
-          final max = (slider['max'] as num?)?.toDouble() ?? 1;
+          final min = iuiAsFiniteDouble(slider['min']) ?? 0;
+          final max = iuiAsFiniteDouble(slider['max']) ?? 1;
           final effectiveMax = max > min ? max : min + 1;
-          final step = (slider['step'] as num?)?.toDouble();
+          final step = iuiAsFiniteDouble(slider['step']);
+          final initVal = iuiAsFiniteDouble(slider['value']) ?? min;
           final effectiveStep = (step != null && step > 0)
               ? step
               : (max > min &&
                       (max - min) <= 500 &&
                       min == min.roundToDouble() &&
                       max == max.roundToDouble() &&
-                      ((slider['value'] as num?)?.toDouble() ?? min) ==
-                          (((slider['value'] as num?)?.toDouble() ?? min))
-                              .roundToDouble())
+                      initVal == initVal.roundToDouble())
                   ? 1.0
                   : null;
           final divisions = effectiveStep != null &&
@@ -1608,31 +1862,46 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
           final decimals = value == value.roundToDouble()
               ? 0
               : (effectiveStep != null && effectiveStep < 1 ? 2 : 1);
-          return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  Expanded(child: Text('${slider['label'] ?? id}')),
-                  Text(value.toStringAsFixed(decimals))
-                ]),
-                ElasticPress(
-                    child: Slider(
-                        min: min,
-                        max: effectiveMax,
-                        divisions: divisions,
-                        value: value,
-                        onChanged: (next) => setState(() => _values[id] =
-                            _snapSliderValue(
-                                next, min, effectiveMax, effectiveStep)))),
-              ]);
+          final unit = '${slider['unit'] ?? ''}'.trim();
+          return IuiQuietSlider(
+            label: '${slider['label'] ?? id}',
+            value: value,
+            valueText: IuiFormat.unit(value, unit, maxDecimals: decimals),
+            min: min,
+            max: effectiveMax,
+            divisions: divisions,
+            onChanged: (next) => setState(() => _values[id] =
+                _snapSliderValue(next, min, effectiveMax, effectiveStep)),
+          );
         }),
+      if (hasDirtySlider)
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              visualDensity: VisualDensity.compact,
+            ),
+            onPressed: () => setState(() {
+              for (var i = 0; i < sliders.length; i++) {
+                _values.remove('${sliders[i]['id'] ?? 'v$i'}');
+              }
+            }),
+            child: Text(mozeT(context, 'Reset values', '重置参数')),
+          ),
+        ),
       for (var i = 0; i < readouts.length; i++)
-        _fact('${readouts[i]['label'] ?? readouts[i]['id'] ?? ''}',
-            readoutValues[i], '${readouts[i]['unit'] ?? ''}'),
-      if (breakdown.isNotEmpty) const Divider(height: 20),
+        _factRow(
+          '${readouts[i]['label'] ?? readouts[i]['id'] ?? ''}',
+          formatReadout(readouts[i], readoutValues[i]),
+        ),
+      if (breakdown.isNotEmpty)
+        Divider(height: 18, color: scheme.outlineVariant.withValues(alpha: 0.35)),
       for (var i = 0; i < breakdown.length; i++)
-        _fact('${breakdown[i]['label'] ?? breakdown[i]['id'] ?? ''}',
-            breakdownValues[i], '${breakdown[i]['unit'] ?? ''}'),
+        _factRow(
+          '${breakdown[i]['label'] ?? breakdown[i]['id'] ?? ''}',
+          formatReadout(breakdown[i], breakdownValues[i]),
+        ),
     ]);
   }
 
@@ -1643,53 +1912,223 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     return RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(label) ? label : null;
   }
 
-  Widget _fact(String label, double? value, String unit) => Padding(
+  Widget _factRow(String label, String value) {
+    final scheme = Theme.of(context).colorScheme;
+    return LayoutBuilder(builder: (context, constraints) {
+      final narrow = constraints.maxWidth < 420 ||
+          MediaQuery.textScalerOf(context).scale(14) / 14.0 > 1.35;
+      if (narrow) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant)),
+              const SizedBox(height: 2),
+              Text(value, style: Theme.of(context).textTheme.titleSmall),
+            ],
+          ),
+        );
+      }
+      return Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
-        child: Row(children: [
-          Expanded(child: Text(label)),
-          Text(
-              value == null
-                  ? '—'
-                  : '${value.toStringAsFixed(value % 1 == 0 ? 0 : 2)}${unit.isEmpty ? '' : ' $unit'}',
-              style: Theme.of(context).textTheme.titleSmall)
-        ]),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(flex: 4, child: Text(label)),
+            const SizedBox(width: 16),
+            Expanded(
+              flex: 6,
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Text(
+                  value,
+                  textAlign: TextAlign.end,
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+            ),
+          ],
+        ),
       );
+    });
+  }
 
-  List<Widget> _cards(List<Map<String, Object?>> cards) => [
-        for (final item in cards)
+  Widget _cardsView(List<Map<String, Object?>> cards,
+      {required bool isComparison}) {
+    if (cards.isEmpty) return _fallbackText(_root);
+    final scheme = Theme.of(context).colorScheme;
+
+    Set<String> differingLabels = {};
+    if (isComparison && cards.length >= 2) {
+      final byLabel = <String, Set<String>>{};
+      for (final card in cards) {
+        for (final f in _items(card['fields'])) {
+          final lbl = '${f['label'] ?? ''}'.trim();
+          if (lbl.isEmpty) continue;
+          byLabel.putIfAbsent(lbl, () => <String>{}).add(
+              iuiDisplayValue(f['value'], emptyFallback: '—').toLowerCase());
+        }
+      }
+      differingLabels = {
+        for (final e in byLabel.entries)
+          if (e.value.length > 1) e.key,
+      };
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (isComparison && cards.length >= 2)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  Expanded(
-                      child: Text('${item['title'] ?? ''}',
-                          style: Theme.of(context).textTheme.titleSmall)),
-                  if (item['badge'] != null)
-                    Chip(label: Text('${item['badge']}'))
-                ]),
-                if (item['subtitle'] != null) Text('${item['subtitle']}'),
-                for (final field in _items(item['fields']))
-                  _fieldFact('${field['label'] ?? ''}', field['value']),
-                if (!widget.previewOnly && item['actionPrompt'] != null)
-                  Align(
-                      alignment: Alignment.centerRight,
-                      child: ElasticPress(
-                          child: FilledButton.tonal(
-                              onPressed: () =>
-                                  widget.onPrompt('${item['actionPrompt']}'),
-                              child: Text(mozeT(context, 'Choose', '选择'))))),
-              ],
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: IuiChoice(
+                toggle: true,
+                label: Text(mozeT(context, 'Differences only', '只看差异')),
+                selected: _comparisonDiffOnly,
+                onSelected: (v) => setState(() => _comparisonDiffOnly = v),
+              ),
             ),
           ),
-      ];
+        for (var i = 0; i < cards.length; i++) ...[
+          if (i > 0)
+            Divider(
+                height: 16,
+                color: scheme.outlineVariant.withValues(alpha: 0.28)),
+          _singleCardBlock(
+            context,
+            cards[i],
+            differingLabels:
+                _comparisonDiffOnly ? differingLabels : null,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _singleCardBlock(
+    BuildContext context,
+    Map<String, Object?> item, {
+    Set<String>? differingLabels,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final title = '${item['title'] ?? ''}'.trim();
+    final badge = item['badge']?.toString().trim() ?? '';
+    final subtitle = '${item['subtitle'] ?? ''}'.trim();
+    final fields = [
+      for (final f in _items(item['fields']))
+        if (differingLabels == null ||
+            differingLabels.contains('${f['label'] ?? ''}'.trim()))
+          f,
+    ];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (title.isNotEmpty)
+                Text(title,
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleSmall
+                        ?.copyWith(fontWeight: FontWeight.w600)),
+              if (badge.isNotEmpty)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    badge,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: scheme.onPrimaryContainer,
+                          fontWeight: FontWeight.w600,
+                        ),
+                  ),
+                ),
+            ],
+          ),
+          if (subtitle.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(subtitle,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: scheme.onSurfaceVariant)),
+            ),
+          if (fields.isNotEmpty) const SizedBox(height: 4),
+          for (final field in fields)
+            _fieldFact('${field['label'] ?? ''}', field['value']),
+          if (!widget.previewOnly &&
+              '${item['actionPrompt'] ?? ''}'.trim().isNotEmpty)
+            Builder(builder: (context) {
+              final actionPrompt = '${item['actionPrompt']}'.trim();
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .surfaceContainerHighest
+                        .withValues(alpha: .45),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          mozeT(context, 'Sends this request',
+                              '点击后将发送此请求'),
+                          style: Theme.of(context)
+                              .textTheme
+                              .labelSmall
+                              ?.copyWith(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(actionPrompt,
+                            style: Theme.of(context).textTheme.bodyMedium),
+                        const SizedBox(height: 6),
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: FilledButton.tonalIcon(
+                            onPressed: () => widget.onPrompt(actionPrompt),
+                            icon: const AppIcon(Icons.send_rounded, size: 16),
+                            label: Text(
+                                mozeT(context, 'Send request', '发送请求')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
 
   Widget _fieldFact(String label, Object? raw) {
-    if (raw is num) return _fact(label, raw.toDouble(), '');
-    final text = '${raw ?? ''}'.trim();
-    final parsed = text.isEmpty ? null : double.tryParse(text);
-    if (parsed != null) return _fact(label, parsed, '');
+    final text = iuiDisplayValue(raw, emptyFallback: '—');
     if (text.contains('\n') || text.length > 48) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 5),
@@ -1698,138 +2137,74 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
           children: [
             Text(label, style: Theme.of(context).textTheme.labelMedium),
             const SizedBox(height: 3),
-            MozeSelectableText(text.isEmpty ? '—' : text,
+            MozeSelectableText(text,
                 style: Theme.of(context).textTheme.bodyMedium),
           ],
         ),
       );
     }
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(children: [
-        Expanded(child: Text(label)),
-        Flexible(
-          child: Text(text.isEmpty ? '—' : text,
-              textAlign: TextAlign.end,
-              style: Theme.of(context).textTheme.titleSmall),
+    return _factRow(label, text);
+  }
+
+  List<Widget> _accordion(List<Map<String, Object?>> sections) {
+    if (sections.isEmpty) return [_fallbackText(_root)];
+    return [
+      for (final section in sections)
+        ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          title: Text('${section['title'] ?? ''}'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _markdown(data: '${section['body'] ?? ''}'),
+            ),
+          ],
         ),
-      ]),
+    ];
+  }
+
+  Widget _chart(Map<String, Object?> root) {
+    return IuiChartView(
+      root: root,
+      sliderValues: _sliderScope(root),
+      onSliderChanged: (id, value) => setState(() => _values[id] = value),
     );
   }
 
-  double? _evaluate(String source, Map<String, double> values) =>
-      evaluateMathExpression(source, values);
-
-  List<Widget> _accordion(List<Map<String, Object?>> sections) => [
-        for (final section in sections)
-          ElasticPress(
-              child: ElasticPress(
-                  child: ExpansionTile(
-            title: Text('${section['title'] ?? ''}'),
-            children: [
-              Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: _markdown(data: '${section['body'] ?? ''}'))
-            ],
-          )))
-      ];
-
-  Widget _chart(Map<String, Object?> root) {
-    var series = _items(root['series']);
-    if (series.isEmpty && root['data'] is List) {
-      series = [
-        {'name': mozeT(context, 'Series 1', '系列 1'), 'data': root['data']}
-      ];
-    }
-    final labels =
-        (root['labels'] as List?)?.map((value) => '$value').toList() ??
-            const <String>[];
-    if (series.isEmpty) {
-      return Text(mozeT(context, 'No chart data', '没有图表数据'));
-    }
-    final palette = [
-      Theme.of(context).colorScheme.primary,
-      Theme.of(context).colorScheme.tertiary,
-      Theme.of(context).colorScheme.secondary,
-      Theme.of(context).colorScheme.error,
-    ];
-    final visible = [
-      for (var i = 0; i < series.length; i++)
-        if (!_hiddenChartSeries.contains(i))
-          (
-            name:
-                '${series[i]['name'] ?? mozeT(context, 'Series ${i + 1}', '系列 ${i + 1}')}',
-            type: '${series[i]['type'] ?? root['type'] ?? 'bar'}',
-            values: (series[i]['data'] as List? ?? const []).map((value) {
-              if (value is List && value.length > 1)
-                return (value[1] as num?)?.toDouble() ?? 0.0;
-              return (value as num?)?.toDouble() ?? 0.0;
-            }).toList(),
-            color: palette[i % palette.length]
-          ),
-    ];
-    final pointCount = visible.fold<int>(
-        0, (count, item) => math.max(count, item.values.length));
-    return LayoutBuilder(builder: (context, constraints) {
-      final slots = math.max(labels.length, pointCount);
-      final width = math.max(constraints.maxWidth, slots * 56.0);
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SizedBox(
-            height: 174,
-            width: width,
-            child: CustomPaint(
-              painter: _IuiChartPainter(
-                series: visible,
-                axisColor: Theme.of(context).colorScheme.outlineVariant,
-              ),
-            ),
-          ),
-        ),
-        if (labels.isNotEmpty)
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SizedBox(
-              width: width,
-              child: Row(children: [
-                for (final label in labels)
-                  SizedBox(
-                    width: width / labels.length,
-                    child: Text(label,
-                        textAlign: TextAlign.center,
-                        maxLines: 2,
-                        softWrap: true,
-                        style: Theme.of(context).textTheme.labelSmall),
+  Widget _enlargeButton(String title, Widget Function() buildChild) =>
+      IconButton(
+        tooltip: mozeT(context, 'Enlarge $title', '放大$title'),
+        visualDensity: VisualDensity.compact,
+        onPressed: () => showDialog<void>(
+          context: context,
+          builder: (dialogContext) => Dialog.fullscreen(
+            child: SafeArea(
+              child: Column(children: [
+                Row(children: [
+                  const SizedBox(width: 12),
+                  Expanded(
+                      child: Text(title,
+                          style: Theme.of(dialogContext).textTheme.titleLarge)),
+                  IconButton(
+                    tooltip: mozeT(dialogContext, 'Close', '关闭'),
+                    onPressed: () => Navigator.pop(dialogContext),
+                    icon: const AppIcon(Icons.close),
                   ),
+                ]),
+                Expanded(
+                  child: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: buildChild(),
+                    ),
+                  ),
+                ),
               ]),
             ),
           ),
-        if (series.length > 1)
-          Wrap(
-            spacing: 6,
-            runSpacing: 2,
-            children: [
-              for (var i = 0; i < series.length; i++)
-                FilterChip(
-                  label: Text(
-                      '${series[i]['name'] ?? mozeT(context, 'Series ${i + 1}', '系列 ${i + 1}')}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis),
-                  selected: !_hiddenChartSeries.contains(i),
-                  onSelected: (selected) => setState(() {
-                    if (selected) {
-                      _hiddenChartSeries.remove(i);
-                    } else {
-                      _hiddenChartSeries.add(i);
-                    }
-                  }),
-                ),
-            ],
-          ),
-      ]);
-    });
-  }
+        ),
+        icon: const AppIcon(Icons.open_in_full, size: 18),
+      );
 
   Widget _previewable(String title, Widget child) =>
       widget.pairedPhone ? child : Column(
@@ -1837,39 +2212,7 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         children: [
           Align(
             alignment: Alignment.centerRight,
-            child: IconButton(
-              tooltip: mozeT(context, 'Enlarge $title', '放大$title'),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => showDialog<void>(
-                context: context,
-                builder: (dialogContext) => Dialog.fullscreen(
-                  child: SafeArea(
-                    child: Column(children: [
-                      Row(children: [
-                        const SizedBox(width: 12),
-                        Expanded(
-                            child: Text(title,
-                                style: Theme.of(dialogContext)
-                                    .textTheme
-                                    .titleLarge)),
-                        IconButton(
-                          tooltip: mozeT(dialogContext, 'Close', '关闭'),
-                          onPressed: () => Navigator.pop(dialogContext),
-                          icon: const AppIcon(Icons.close),
-                        ),
-                      ]),
-                      Expanded(
-                          child: SingleChildScrollView(
-                              child: Padding(
-                        padding: const EdgeInsets.all(20),
-                        child: child,
-                      ))),
-                    ]),
-                  ),
-                ),
-              ),
-              icon: const AppIcon(Icons.open_in_full),
-            ),
+            child: _enlargeButton(title, () => child),
           ),
           child,
         ],
@@ -1879,55 +2222,150 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     final columns = (root['columns'] as List?)?.map((e) => '$e').toList() ??
         const <String>[];
     final rows = root['rows'] as List? ?? const [];
-    if (columns.isEmpty) return const SizedBox.shrink();
-    return SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: DataTable(
-          horizontalMargin: 8,
-          columnSpacing: 16,
-          columns: [for (final name in columns) DataColumn(label: Text(name))],
-          rows: [
-            for (final row in rows)
-              DataRow(cells: [
-                for (var i = 0; i < columns.length; i++)
-                  DataCell(
-                      Text(row is List && i < row.length ? '${row[i]}' : ''))
-              ])
-          ],
-        ));
+    if (columns.isEmpty) return _fallbackText(root);
+    if (rows.isEmpty) {
+      return Text(mozeT(context, 'No table rows', '暂无表格数据'));
+    }
+
+    const previewLimit = 5;
+    final hasMore = rows.length > previewLimit;
+    final visibleRows =
+        (_tableExpanded || !hasMore) ? rows : rows.take(previewLimit).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: DataTable(
+            horizontalMargin: 8,
+            columnSpacing: 16,
+            dataRowMinHeight: 40,
+            dataRowMaxHeight: double.infinity,
+            columns: [
+              for (final name in columns)
+                DataColumn(
+                  label: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 200),
+                    child: Text(
+                      name,
+                      softWrap: true,
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ),
+                ),
+            ],
+            rows: [
+              for (final row in visibleRows)
+                DataRow(cells: [
+                  for (var i = 0; i < columns.length; i++)
+                    DataCell(
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 220),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: MozeSelectableText(
+                            row is List && i < row.length
+                                ? iuiDisplayValue(row[i], emptyFallback: '—')
+                                : '—',
+                          ),
+                        ),
+                      ),
+                    ),
+                ]),
+            ],
+          ),
+        ),
+        if (hasMore)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              key: const ValueKey('iui-table-expand'),
+              onPressed: () => setState(() => _tableExpanded = !_tableExpanded),
+              child: Text(_tableExpanded
+                  ? mozeT(context, 'Show compact preview', '收起为紧凑预览')
+                  : mozeT(
+                      context,
+                      'Show all ${rows.length} rows',
+                      '展开全部 ${rows.length} 行',
+                    )),
+            ),
+          ),
+      ],
+    );
   }
 
   Widget _dashboard(Map<String, Object?> root) {
+    final scheme = Theme.of(context).colorScheme;
     final metrics = _items(root['metrics']);
-    final note = '${root['note'] ?? ''}';
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Wrap(spacing: 8, runSpacing: 8, children: [
-        for (final item in metrics)
-          SizedBox(
-            width: 145,
-            child: Padding(
+    final note = '${root['note'] ?? ''}'.trim();
+    if (metrics.isEmpty && note.isEmpty) return _fallbackText(root);
+
+    return LayoutBuilder(builder: (context, constraints) {
+      final w = constraints.maxWidth.isFinite && constraints.maxWidth > 0
+          ? constraints.maxWidth
+          : 320.0;
+      final scale = MediaQuery.textScalerOf(context).scale(14) / 14.0;
+      final cols = (w < 250 || (w < 320 && scale > 1.35))
+          ? 1
+          : (w >= 520 ? 3 : 2);
+      const spacing = 12.0;
+      final tileW = (w - spacing * (cols - 1)) / cols;
+
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Wrap(spacing: spacing, runSpacing: 10, children: [
+          for (final item in metrics)
+            SizedBox(
+              width: tileW,
+              child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('${item['label'] ?? ''}',
-                          style: Theme.of(context).textTheme.labelMedium),
-                      Text('${item['value'] ?? ''}',
-                          style: Theme.of(context).textTheme.titleLarge),
-                      if (item['delta'] != null)
-                        Text('${item['delta']}',
-                            style: TextStyle(
-                                color: item['tone'] == 'up'
-                                    ? Colors.green
-                                    : item['tone'] == 'down'
-                                        ? Theme.of(context).colorScheme.error
-                                        : null)),
-                    ])),
-          )
-      ]),
-      if (note.isNotEmpty)
-        Padding(padding: const EdgeInsets.only(top: 8), child: Text(note)),
-    ]);
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('${item['label'] ?? ''}',
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelMedium
+                            ?.copyWith(color: scheme.onSurfaceVariant)),
+                    const SizedBox(height: 2),
+                    Text(
+                      iuiDisplayValue(item['value'], emptyFallback: '—'),
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleLarge
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    if (item['delta'] != null &&
+                        '${item['delta']}'.trim().isNotEmpty)
+                      Text(
+                        '${item['delta']}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: item['tone'] == 'up'
+                                  ? scheme.success
+                                  : item['tone'] == 'down'
+                                      ? scheme.error
+                                      : scheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ]),
+        if (note.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(note,
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: scheme.onSurfaceVariant)),
+          ),
+      ]);
+    });
   }
 
   Map<String, double> _sliderScope(Map<String, Object?> root) {
@@ -1936,9 +2374,9 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     for (var i = 0; i < sliders.length; i++) {
       final s = sliders[i];
       final id = '${s['id'] ?? 'v$i'}';
-      final min = (s['min'] as num?)?.toDouble() ?? 0;
-      scope[id] = (_values[id] as num?)?.toDouble() ??
-          (s['value'] as num?)?.toDouble() ??
+      final min = iuiAsFiniteDouble(s['min']) ?? 0;
+      scope[id] = iuiAsFiniteDouble(_values[id]) ??
+          iuiAsFiniteDouble(s['value']) ??
           min;
     }
     return scope;
@@ -1999,21 +2437,22 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         ),
       for (final step in steps)
         Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child:
-                _markdown(data: '${step['text'] ?? step['label'] ?? ''}')),
+          padding: const EdgeInsets.only(top: 6),
+          child: _markdown(data: '${step['text'] ?? step['label'] ?? ''}'),
+        ),
     ]);
   }
 
   Widget _complexPlot(Map<String, Object?> root, Map<String, Object?> plot) {
+    final scheme = Theme.of(context).colorScheme;
     final sliders = _items(root['sliders']);
     double valueOf(String key, double fallback) {
       final item = sliders.firstWhere(
         (entry) => '${entry['id'] ?? ''}' == key,
         orElse: () => const {},
       );
-      return (_values[key] as num?)?.toDouble() ??
-          (item['value'] as num?)?.toDouble() ??
+      return iuiAsFiniteDouble(_values[key]) ??
+          iuiAsFiniteDouble(item['value']) ??
           fallback;
     }
 
@@ -2029,8 +2468,17 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     }
     final power = valueOf('${plot['n'] ?? 'n'}', 1);
     final endAngle = theta * power;
-    final resultRadius = math.pow(radius.abs(), power).toDouble();
-    final maxRadius = math.max(1.0, resultRadius);
+    final rawPowR = math.pow(radius.abs(), power).toDouble();
+    final resultRadius = rawPowR.isFinite ? rawPowR.clamp(0.0, 1e6) : 1.0;
+    final maxRadius = math.max(1.0, math.max(radius.abs(), resultRadius));
+    final zx = radius * math.cos(theta);
+    final zy = radius * math.sin(theta);
+    final wx = resultRadius * math.cos(endAngle);
+    final wy = resultRadius * math.sin(endAngle);
+
+    String fmtComplex(double re, double im) =>
+        '${iuiFormatNumber(re)} ${im < 0 ? '−' : '+'} ${iuiFormatNumber(im.abs())}i';
+
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       const SizedBox(height: 8),
       SizedBox(
@@ -2038,21 +2486,23 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         width: double.infinity,
         child: CustomPaint(
           painter: _ComplexPlotPainter(
-            start: Offset(radius * math.cos(theta), radius * math.sin(theta)),
-            end: Offset(resultRadius * math.cos(endAngle),
-                resultRadius * math.sin(endAngle)),
+            start: Offset(zx, zy),
+            end: Offset(wx, wy),
             maxRadius: maxRadius,
-            startColor: Theme.of(context).colorScheme.onSurfaceVariant,
-            endColor: Theme.of(context).colorScheme.primary,
-            axisColor: Theme.of(context).colorScheme.outlineVariant,
+            startColor: scheme.onSurfaceVariant,
+            endColor: scheme.primary,
+            axisColor: scheme.outlineVariant,
           ),
         ),
       ),
-      Wrap(spacing: 16, children: [
-        _plotLegend(context, mozeT(context, 'z', 'z'),
-            Theme.of(context).colorScheme.onSurfaceVariant),
-        _plotLegend(context, mozeT(context, 'z to the power of n', 'z 的 n 次方'),
-            Theme.of(context).colorScheme.primary),
+      const SizedBox(height: 6),
+      Wrap(spacing: 14, runSpacing: 4, children: [
+        _plotLegend(
+            context, 'z = ${fmtComplex(zx, zy)}', scheme.onSurfaceVariant),
+        _plotLegend(
+            context,
+            '${mozeT(context, 'z^n', 'z 的 n 次方')} = ${fmtComplex(wx, wy)}',
+            scheme.primary),
       ]),
     ]);
   }
@@ -2066,101 +2516,170 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         ],
       );
 
-  Widget _facts(Map<String, Object?> root, String kind) {
-    final rows = <Widget>[];
-    for (final key in [
-      'location',
-      'temp',
-      'condition',
-      'total',
-      'totalLabel',
-      'change',
-      'currency'
-    ]) {
-      final value = '${root[key] ?? ''}';
-      if (value.isNotEmpty)
-        rows.add(_fact(key[0].toUpperCase() + key.substring(1),
-            double.tryParse(value), ''));
-    }
-    for (final key in ['items', 'matches', 'products', 'restaurants']) {
-      for (final item in _items(root[key])) {
-        final title = '${item['label'] ?? item['name'] ?? item['home'] ?? ''}';
-        final value =
-            '${item['value'] ?? item['price'] ?? item['rating'] ?? ''}';
-        rows.add(ElasticPress(
-            child: ElasticPress(
-                child: ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(title),
-                    subtitle: Text(
-                        '${item['sub'] ?? item['cuisine'] ?? item['status'] ?? ''}'),
-                    trailing: Text(value)))));
-      }
-    }
-    return Column(children: rows.isEmpty ? [Text(kind)] : rows);
-  }
+  Widget _code(Map<String, Object?> root) {
+    final scheme = Theme.of(context).colorScheme;
+    final lang = '${root['lang'] ?? ''}'.trim();
+    final code = '${root['code'] ?? ''}';
+    if (code.trim().isEmpty) return _fallbackText(root);
 
-  Widget _code(Map<String, Object?> root) =>
-      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if ('${root['lang'] ?? ''}'.isNotEmpty)
-          Text('${root['lang']}',
-              style: Theme.of(context).textTheme.labelSmall),
-        MozeSelectableText('${root['code'] ?? ''}',
-            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                fontFamily: 'monospace',
-                backgroundColor:
-                    Theme.of(context).colorScheme.surfaceContainerHighest)),
-      ]);
+    final lines = code.split('\n');
+    final longCode = lines.length > 14;
+    final displayed = (!longCode || _codeExpanded)
+        ? code
+        : lines.take(14).join('\n');
+
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  lang.isEmpty
+                      ? '${lines.length} ${mozeT(context, 'lines', '行')}'
+                      : '$lang · ${lines.length} ${mozeT(context, 'lines', '行')}',
+                  style: Theme.of(context)
+                      .textTheme
+                      .labelSmall
+                      ?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () => setState(() => _codeWrap = !_codeWrap),
+                child: Text(_codeWrap
+                    ? mozeT(context, 'Scroll', '横向滚动')
+                    : mozeT(context, 'Wrap', '自动换行')),
+              ),
+              IconButton(
+                tooltip: mozeT(context, 'Copy code', '复制代码'),
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                onPressed: () {
+                  unawaited(Clipboard.setData(ClipboardData(text: code)));
+                  ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+                    content: Text(mozeT(context, 'Copied code', '已复制代码')),
+                    duration: const Duration(seconds: 2),
+                  ));
+                },
+                icon: const AppIcon(Icons.copy, size: 16),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          if (_codeWrap)
+            MozeSelectableText(
+              displayed,
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(fontFamily: 'monospace', height: 1.45),
+            )
+          else
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: MozeSelectableText(
+                displayed,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: const [
+                      'Roboto Mono',
+                      'Menlo',
+                      'GoogleSans',
+                      'NotoSansSC',
+                      'sans-serif'
+                    ],
+                    height: 1.45),
+              ),
+            ),
+          if (longCode)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => setState(() => _codeExpanded = !_codeExpanded),
+                child: Text(_codeExpanded
+                    ? mozeT(context, 'Collapse code', '收起代码')
+                    : mozeT(context, 'Show all ${lines.length} lines',
+                        '展开全部 ${lines.length} 行')),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   Widget _diagram(Map<String, Object?> root) {
     final nodes = _items(root['nodes']);
     final scheme = Theme.of(context).colorScheme;
+    final accent = IuiTokens.dataPalette(scheme).first;
     if (nodes.isEmpty) return _fallbackText(root);
-    return SingleChildScrollView(
-      scrollDirection: Axis.vertical,
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        for (var i = 0; i < nodes.length; i++)
-          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            if (i > 0)
-              Center(
-                  child: AppIcon(Icons.south, size: 20, color: scheme.primary)),
-            Container(
-              margin: const EdgeInsets.symmetric(vertical: 3),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHigh,
-                  borderRadius: const BorderRadius.all(Radius.circular(14))),
-              child:
-                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: AppIcon(Icons.circle_outlined,
-                        size: 18, color: scheme.primary)),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                            '${nodes[i]['label'] ?? nodes[i]['title'] ?? nodes[i]['name'] ?? ''}',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        if ('${nodes[i]['detail'] ?? nodes[i]['description'] ?? ''}'
-                            .trim()
-                            .isNotEmpty)
-                          Padding(
-                              padding: const EdgeInsets.only(top: 2),
-                              child: Text(
-                                  '${nodes[i]['detail'] ?? nodes[i]['description']}',
-                                  style:
-                                      Theme.of(context).textTheme.bodySmall)),
-                      ]),
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      for (var i = 0; i < nodes.length; i++)
+        IntrinsicHeight(
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SizedBox(
+              width: 24,
+              child: Column(children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  margin: const EdgeInsets.only(top: 6),
+                  decoration: BoxDecoration(
+                    color: i == nodes.length - 1
+                        ? accent
+                        : scheme.onSurface.withValues(alpha: 0.72),
+                    shape: BoxShape.circle,
+                  ),
                 ),
+                if (i < nodes.length - 1)
+                  Expanded(
+                    child: Container(
+                      width: 1.4,
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      color: IuiTokens.hairline(scheme),
+                    ),
+                  ),
               ]),
             ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Padding(
+                padding: EdgeInsets.only(bottom: i == nodes.length - 1 ? 2 : 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${nodes[i]['label'] ?? nodes[i]['title'] ?? nodes[i]['name'] ?? ''}',
+                      style: IuiTokens.subtitleStyle(context)
+                          .copyWith(fontSize: 15),
+                    ),
+                    if ('${nodes[i]['detail'] ?? nodes[i]['description'] ?? ''}'
+                        .trim()
+                        .isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          '${nodes[i]['detail'] ?? nodes[i]['description']}',
+                          style: IuiTokens.metaStyle(context),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ]),
-      ]),
-    );
+        ),
+    ]);
   }
 
   bool get _canInlineHtml {
@@ -2185,20 +2704,23 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
           mozeT(context, 'This HTML card has no content.', '这个 HTML 卡片没有内容。'));
     }
     final scheme = Theme.of(context).colorScheme;
-    final rawH = (root['height'] as num?)?.toDouble();
+    final rawH = iuiAsFiniteDouble(root['height']);
     final frameHeight =
         rawH != null && rawH > 0 ? rawH.clamp(180.0, 420.0) : 260.0;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (summary.isNotEmpty)
         Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(summary,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: scheme.onSurfaceVariant))),
+          padding: const EdgeInsets.only(top: 2),
+          child: Text(
+            summary,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ),
       if (_canInlineHtml) ...[
         const SizedBox(height: 8),
         ClipRRect(
@@ -2279,30 +2801,29 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
       ],
       const SizedBox(height: 10),
       Wrap(spacing: 8, runSpacing: 6, children: [
-        ElasticPress(
-            child: FilledButton.tonalIcon(
-                key: const ValueKey('iui-html-open'),
-                onPressed: () => unawaited(_openIuiHtml(root, split: false)),
-                icon: const AppIcon(Icons.open_in_full, size: 16),
-                label:
-                    Text(mozeT(context, 'Open interactive view', '打开交互视图')))),
-        ElasticPress(
-            child: OutlinedButton.icon(
-                key: const ValueKey('iui-html-split'),
-                onPressed: () => unawaited(_openIuiHtml(root, split: true)),
-                icon: const AppIcon(Icons.vertical_split_outlined, size: 16),
-                label: Text(mozeT(context, 'Open in split', '在分屏打开')))),
-        ElasticPress(
-            child: TextButton.icon(
-                key: const ValueKey('iui-html-copy'),
-                onPressed: () {
-                  unawaited(Clipboard.setData(ClipboardData(text: html)));
-                  ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-                      content: Text(mozeT(context, 'HTML copied', '已复制 HTML')),
-                      duration: const Duration(seconds: 2)));
-                },
-                icon: const AppIcon(Icons.copy, size: 16),
-                label: Text(mozeT(context, 'Copy HTML', '复制 HTML')))),
+        FilledButton.tonalIcon(
+          key: const ValueKey('iui-html-open'),
+          onPressed: () => unawaited(_openIuiHtml(root, split: false)),
+          icon: const AppIcon(Icons.open_in_full, size: 16),
+          label: Text(mozeT(context, 'Open interactive view', '打开交互视图')),
+        ),
+        OutlinedButton.icon(
+          key: const ValueKey('iui-html-split'),
+          onPressed: () => unawaited(_openIuiHtml(root, split: true)),
+          icon: const AppIcon(Icons.vertical_split_outlined, size: 16),
+          label: Text(mozeT(context, 'Open in split', '在分屏打开')),
+        ),
+        TextButton.icon(
+          key: const ValueKey('iui-html-copy'),
+          onPressed: () {
+            unawaited(Clipboard.setData(ClipboardData(text: html)));
+            ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+                content: Text(mozeT(context, 'HTML copied', '已复制 HTML')),
+                duration: const Duration(seconds: 2)));
+          },
+          icon: const AppIcon(Icons.copy, size: 16),
+          label: Text(mozeT(context, 'Copy HTML', '复制 HTML')),
+        ),
       ]),
     ]);
   }
@@ -2348,8 +2869,6 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     }
   }
 
-  /// True when [root] is a widget tree (its own `type` is a container node)
-  /// rather than an IUI card spec with a `kind`.
   bool _isWidgetTree(Map<String, Object?> root) => const {
         'Card',
         'Col',
@@ -2366,43 +2885,65 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         'Input',
       }.contains('${root['type'] ?? ''}');
 
-  /// Text a card falls back to when its structured payload is empty.
   Widget _fallbackText(Map<String, Object?> root) {
+    final captionShown = '${root['caption'] ?? root['subtitle'] ?? ''}'.trim();
     final text =
-        '${root['fallback_text'] ?? root['text'] ?? root['body'] ?? ''}';
-    if (text.trim().isEmpty) return const SizedBox.shrink();
-    return _markdown(data: text);
+        '${root['fallback_text'] ?? root['note'] ?? root['text'] ?? root['body'] ?? root['summary'] ?? ''}'
+            .trim();
+    if (text.isNotEmpty && text != captionShown) return _markdown(data: text);
+    if (captionShown.isNotEmpty) return const SizedBox.shrink();
+    return Text(
+      mozeT(context, 'No card content available.', '暂无可显示的卡片内容。'),
+      style: Theme.of(context)
+          .textTheme
+          .bodySmall
+          ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+    );
   }
 
   List<Widget> _gallery(Map<String, Object?> root) {
     final items = _items(root['items']);
     if (items.isEmpty) return [_fallbackText(root)];
+    final scheme = Theme.of(context).colorScheme;
     return [
-      for (final item in items)
+      for (var i = 0; i < items.length; i++) ...[
+        if (i > 0)
+          Divider(
+              height: 12,
+              color: scheme.outlineVariant.withValues(alpha: 0.25)),
         Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Expanded(
-                  child: Text('${item['title'] ?? item['label'] ?? ''}',
-                      style: Theme.of(context).textTheme.bodyLarge)),
-              if ('${item['tag'] ?? ''}'.trim().isNotEmpty)
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text('${items[i]['title'] ?? items[i]['label'] ?? ''}',
+                      style: Theme.of(context).textTheme.bodyLarge),
+                  if ('${items[i]['tag'] ?? ''}'.trim().isNotEmpty)
+                    Text('${items[i]['tag']}',
+                        style: Theme.of(context)
+                            .textTheme
+                            .labelSmall
+                            ?.copyWith(color: scheme.primary)),
+                ],
+              ),
+              if ('${items[i]['subtitle'] ?? ''}'.trim().isNotEmpty)
                 Padding(
-                    padding: const EdgeInsets.only(left: 8),
-                    child: Text('${item['tag']}',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                            color: Theme.of(context).colorScheme.primary))),
-            ]),
-            if ('${item['subtitle'] ?? ''}'.trim().isNotEmpty)
-              Padding(
                   padding: const EdgeInsets.only(top: 2),
-                  child: Text('${item['subtitle']}',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color:
-                              Theme.of(context).colorScheme.onSurfaceVariant))),
-          ]),
+                  child: Text('${items[i]['subtitle']}',
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: scheme.onSurfaceVariant)),
+                ),
+            ],
+          ),
         ),
+      ],
     ];
   }
 
@@ -2412,8 +2953,8 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
     final scheme = Theme.of(context).colorScheme;
     final points = <({double x, double y, int index})>[];
     for (var i = 0; i < markers.length; i++) {
-      final x = (markers[i]['x'] as num?)?.toDouble();
-      final y = (markers[i]['y'] as num?)?.toDouble();
+      final x = iuiAsFiniteDouble(markers[i]['x']);
+      final y = iuiAsFiniteDouble(markers[i]['y']);
       if (x != null && y != null) points.add((x: x, y: y, index: i));
     }
     Widget canvas = const SizedBox.shrink();
@@ -2422,44 +2963,38 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
       final maxX = points.map((p) => p.x).reduce(math.max);
       final minY = points.map((p) => p.y).reduce(math.min);
       final maxY = points.map((p) => p.y).reduce(math.max);
-      canvas = AspectRatio(
-        aspectRatio: 1.65,
-        child: Container(
-          decoration: BoxDecoration(
-              color: scheme.surfaceContainerHigh,
-              borderRadius: const BorderRadius.all(Radius.circular(16))),
-          child: LayoutBuilder(builder: (context, constraints) {
-            const pad = 22.0;
-            return Stack(children: [
-              for (final point in points)
-                Positioned(
-                  left: pad +
-                      ((point.x - minX) / (maxX == minX ? 1 : maxX - minX)) *
-                          math.max(1.0, constraints.maxWidth - pad * 2),
-                  top: pad +
-                      ((point.y - minY) / (maxY == minY ? 1 : maxY - minY)) *
-                          math.max(1.0, constraints.maxHeight - pad * 2),
-                  child: Tooltip(
-                    message:
-                        '${markers[point.index]['label'] ?? markers[point.index]['title'] ?? ''}',
-                    child: Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                          color: scheme.primary,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: scheme.surface, width: 2)),
-                      alignment: Alignment.center,
-                      child: Text('${point.index + 1}',
-                          style: TextStyle(
-                              fontSize: 10,
-                              color: scheme.onPrimary,
-                              fontWeight: FontWeight.w700)),
-                    ),
-                  ),
+      canvas = RepaintBoundary(
+        child: AspectRatio(
+          aspectRatio: 1.75,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(IuiTokens.surfaceRadius),
+            child: Container(
+              color: IuiTokens.softSurface(scheme),
+              child: CustomPaint(
+                painter: _RouteMapPainter(
+                  points: [
+                    for (final pt in points)
+                      (
+                        x: pt.x,
+                        y: pt.y,
+                        index: pt.index,
+                        label:
+                            '${markers[pt.index]['label'] ?? markers[pt.index]['title'] ?? ''}',
+                      ),
+                  ],
+                  minX: minX,
+                  maxX: maxX,
+                  minY: minY,
+                  maxY: maxY,
+                  accent: IuiTokens.dataPalette(scheme).first,
+                  gridColor: IuiTokens.hairline(scheme),
+                  surfaceColor: scheme.surface,
+                  textColor: scheme.onSurface,
+                  labelStyle: Theme.of(context).textTheme.labelSmall,
                 ),
-            ]);
-          }),
+              ),
+            ),
+          ),
         ),
       );
     }
@@ -2517,23 +3052,22 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
       Align(
         alignment: Alignment.centerLeft,
         child: TextButton.icon(
-            onPressed: () {
-              unawaited(Clipboard.setData(ClipboardData(text: body)));
-              ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-                  content: Text(mozeT(context, 'Copied', '已复制')),
-                  duration: const Duration(seconds: 2)));
-            },
-            icon: const AppIcon(Icons.copy, size: 18),
-            label: Text(mozeT(context, 'Copy text', '复制正文'))),
+          onPressed: () {
+            unawaited(Clipboard.setData(ClipboardData(text: body)));
+            ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+                content: Text(mozeT(context, 'Copied', '已复制')),
+                duration: const Duration(seconds: 2)));
+          },
+          icon: const AppIcon(Icons.copy, size: 18),
+          label: Text(mozeT(context, 'Copy text', '复制正文')),
+        ),
       ),
     ];
   }
 
-  /// Unknown IUI kinds used to render nothing at all; show the fallback prose
-  /// when the server supplied one, otherwise a disclosure with the raw payload
-  /// (the same escape hatch the native renderer uses).
   Widget _unknownKind(Map<String, Object?> root) {
-    final fallback = '${root['fallback_text'] ?? root['text'] ?? ''}';
+    final fallback =
+        '${root['fallback_text'] ?? root['summary'] ?? root['text'] ?? ''}';
     if (fallback.trim().isNotEmpty) return _markdown(data: fallback);
     final children = _items(root['children']);
     if (children.isNotEmpty) {
@@ -2549,15 +3083,19 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
                 ? _items(root['fields'])
                 : _items(root['steps']);
     if (genericRows.isNotEmpty) {
-      return _statusCard({'items': [
-        for (final row in genericRows)
-          {
-            'label': '${row['label'] ?? row['title'] ?? row['q'] ?? row['name'] ?? ''}',
-            'value': '${row['value'] ?? row['a'] ?? row['status'] ?? ''}',
-            'detail': '${row['detail'] ?? row['subtitle'] ?? row['text'] ?? row['body'] ?? ''}',
-            'state': '${row['state'] ?? row['tone'] ?? 'info'}',
-          }
-      ]});
+      return _statusCard({
+        'items': [
+          for (final row in genericRows)
+            {
+              'label':
+                  '${row['label'] ?? row['title'] ?? row['q'] ?? row['name'] ?? ''}',
+              'value': '${row['value'] ?? row['a'] ?? row['status'] ?? ''}',
+              'detail':
+                  '${row['detail'] ?? row['subtitle'] ?? row['text'] ?? row['body'] ?? ''}',
+              'state': '${row['state'] ?? row['tone'] ?? 'info'}',
+            }
+        ]
+      });
     }
     final kind = '${root['kind'] ?? root['type'] ?? '?'}';
     final pretty = const JsonEncoder.withIndent('  ').convert(root);
@@ -2592,7 +3130,8 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
               onPressed: () {
                 unawaited(Clipboard.setData(ClipboardData(text: pretty)));
                 ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
-                    content: Text(mozeT(context, 'Copied raw card', '已复制原始内容')),
+                    content:
+                        Text(mozeT(context, 'Copied raw card', '已复制原始内容')),
                     duration: const Duration(seconds: 2)));
               },
               icon: const AppIcon(Icons.copy, size: 16),
@@ -2619,28 +3158,38 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
           if ('${node['caption'] ?? ''}'.isNotEmpty) Text('${node['caption']}'),
           for (var i = 0; i < children.length; i++)
             _node(children[i], settled: settled),
-          if (!widget.previewOnly && type == 'Form' &&
+          if (!widget.previewOnly &&
+              type == 'Form' &&
               node['onSubmitAction'] != null &&
               settled == null)
-            ElasticPress(
-                child: ElasticPress(
-                    child: FilledButton(
-                        onPressed: () => _press('${node['id'] ?? 'submit'}'),
-                        child: Text(mozeT(context, 'Submit', '提交'))))),
-          if (!widget.previewOnly && type == 'Card' && settled == null && node['confirm'] is Map)
-            ElasticPress(
-                child: ElasticPress(
-                    child: FilledButton(
-                        onPressed: () => _press('confirm'),
-                        child: Text(
-                            '${(node['confirm'] as Map)['label'] ?? 'Continue'}')))),
-          if (!widget.previewOnly && type == 'Card' && settled == null && node['cancel'] is Map)
-            ElasticPress(
-                child: ElasticPress(
-                    child: TextButton(
-                        onPressed: () => _press('cancel'),
-                        child: Text(
-                            '${(node['cancel'] as Map)['label'] ?? 'Cancel'}')))),
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: FilledButton(
+                onPressed: () => _press('${node['id'] ?? 'submit'}'),
+                child: Text(mozeT(context, 'Submit', '提交')),
+              ),
+            ),
+          if (!widget.previewOnly &&
+              type == 'Card' &&
+              settled == null &&
+              node['confirm'] is Map)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: FilledButton(
+                onPressed: () => _press('confirm'),
+                child: Text(
+                    '${(node['confirm'] as Map)['label'] ?? 'Continue'}'),
+              ),
+            ),
+          if (!widget.previewOnly &&
+              type == 'Card' &&
+              settled == null &&
+              node['cancel'] is Map)
+            TextButton(
+              onPressed: () => _press('cancel'),
+              child:
+                  Text('${(node['cancel'] as Map)['label'] ?? 'Cancel'}'),
+            ),
         ]);
       case 'Row':
         return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2653,27 +3202,31 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
             Text('${node['title']}',
                 style: Theme.of(context).textTheme.titleSmall),
           for (final item in children)
-            ElasticPress(
-                child: ElasticPress(
-                    child: ListTile(
-                        dense: true,
-                        title: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if ('${item['title'] ?? item['label'] ?? ''}'
-                                  .isNotEmpty)
-                                Text('${item['title'] ?? item['label']}'),
-                              for (final child in _items(item['children']))
-                                _node(child, settled: settled),
-                            ]),
-                        onTap: settled == null && item['id'] != null
-                            ? () {
-                                final name = '${node['name'] ?? ''}';
-                                if (name.isNotEmpty && item['value'] != null)
-                                  _values[name] = item['value'];
-                                unawaited(_press('${item['id']}'));
-                              }
-                            : null))),
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if ('${item['title'] ?? item['label'] ?? ''}'.isNotEmpty)
+                    Text('${item['title'] ?? item['label']}'),
+                  for (final child in _items(item['children']))
+                    _node(child, settled: settled),
+                ],
+              ),
+              subtitle: iuiString(item['subtitle']).isEmpty ? null : Text(iuiString(item['subtitle'])),
+              onTap: (!widget.previewOnly &&
+                      settled == null &&
+                      item['id'] != null)
+                  ? () {
+                      final name = '${node['name'] ?? ''}';
+                      if (name.isNotEmpty && item['value'] != null) {
+                        _values[name] = item['value'];
+                      }
+                      unawaited(_press('${item['id']}'));
+                    }
+                  : null,
+            ),
         ]);
       case 'Text':
       case 'Title':
@@ -2681,10 +3234,11 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
       case 'Markdown':
       case 'Label':
         return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: _markdown(
-                data:
-                    '${node['text'] ?? node['content'] ?? node['label'] ?? ''}'));
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: _markdown(
+              data:
+                  '${node['text'] ?? node['content'] ?? node['label'] ?? ''}'),
+        );
       case 'Button':
         if (widget.previewOnly) {
           return Text('${node['label'] ?? node['title'] ?? ''}');
@@ -2692,35 +3246,41 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         final action = node['onClickAction'];
         final isUrl = action is Map && action['type'] == 'open_url';
         return Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: ElasticPress(
-                child: FilledButton.tonal(
-                    onPressed: settled == null
-                        ? () {
-                            if (!widget.pairedPhone && isUrl && action['payload'] is Map) {
-                              unawaited(mozeFrontendChannel.invokeMethod<void>(
-                                  'openExternalUrl',
-                                  {'url': (action['payload'] as Map)['url']}));
-                            } else {
-                              unawaited(_press('${node['id'] ?? ''}'));
-                            }
-                          }
-                        : null,
-                    child: Text(
-                        '${node['label'] ?? node['title'] ?? 'Continue'}'))));
+          padding: const EdgeInsets.only(top: 4),
+          child: FilledButton.tonal(
+            onPressed: settled == null
+                ? () {
+                    if (!widget.pairedPhone &&
+                        isUrl &&
+                        action['payload'] is Map) {
+                      final rawUrl = '${(action['payload'] as Map)['url'] ?? ''}';
+                      final safe = normalizeExternalUrl(rawUrl);
+                      if (safe != null) {
+                        unawaited(mozeFrontendChannel.invokeMethod<void>(
+                            'openExternalUrl', {'url': safe}));
+                      }
+                    } else {
+                      unawaited(_press('${node['id'] ?? ''}'));
+                    }
+                  }
+                : null,
+            child: Text('${node['label'] ?? node['title'] ?? 'Continue'}'),
+          ),
+        );
       case 'Input':
       case 'Textarea':
       case 'Select':
         return _field(node, 0);
       case 'Checkbox':
         final id = '${node['name'] ?? node['id'] ?? 'check'}';
-        return ElasticPress(
-            child: ElasticPress(
-                child: CheckboxListTile(
-                    value: _values[id] as bool? ?? node['value'] == true,
-                    title: Text('${node['label'] ?? ''}'),
-                    onChanged: (value) =>
-                        setState(() => _values[id] = value ?? false))));
+        return CheckboxListTile(
+          contentPadding: EdgeInsets.zero,
+          value: _values[id] as bool? ?? node['value'] == true,
+          title: Text('${node['label'] ?? ''}'),
+          onChanged: widget.previewOnly
+              ? null
+              : (value) => setState(() => _values[id] = value ?? false),
+        );
       case 'RadioGroup':
         final id = '${node['name'] ?? node['id'] ?? 'radio'}';
         final options = node['options'] is List
@@ -2728,87 +3288,87 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
                 .map((e) => e is Map ? '${e['label'] ?? e['value']}' : '$e')
                 .toList()
             : <String>[];
-        return Wrap(spacing: 6, children: [
+        return Wrap(spacing: 6, runSpacing: 4, children: [
           for (final option in options)
-            ElasticPress(
-                child: ElasticPress(
-                    child: ChoiceChip(
+            IuiChoice(
               label: Text(option),
               selected: _values[id] == option,
-              onSelected: (selected) =>
-                  setState(() => _values[id] = selected ? option : _values[id]),
-            )))
+              onSelected: widget.previewOnly
+                  ? null
+                  : (selected) => setState(
+                      () => _values[id] = selected ? option : _values[id]),
+            ),
         ]);
       case 'DatePicker':
         final id = '${node['name'] ?? node['id'] ?? 'date'}';
-        if (widget.pairedPhone) {
+        if (widget.pairedPhone || widget.previewOnly) {
           return _field({...node, 'type': 'text', 'id': id}, 0);
         }
-        return ElasticPress(
-            child: ElasticPress(
-                child: ListTile(
-                    dense: true,
-                    title: Text(
-                        '${node['label'] ?? mozeT(context, 'Date', '日期')}'),
-                    subtitle: Text('${_values[id] ?? node['value'] ?? ''}'),
-                    trailing: const AppIcon(Icons.calendar_today_outlined),
-                    onTap: () async {
-                      final picked = await showDatePicker(
-                          context: context,
-                          firstDate: DateTime(1900),
-                          lastDate: DateTime(2200),
-                          initialDate:
-                              DateTime.tryParse('${node['value'] ?? ''}') ??
-                                  DateTime.now());
-                      if (picked != null)
-                        setState(() => _values[id] =
-                            picked.toIso8601String().split('T').first);
-                    })));
+        return ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text('${node['label'] ?? mozeT(context, 'Date', '日期')}'),
+          subtitle: Text('${_values[id] ?? node['value'] ?? ''}'),
+          trailing: const AppIcon(Icons.calendar_today_outlined),
+          onTap: () async {
+            final picked = await showDatePicker(
+                context: context,
+                firstDate: DateTime(1900),
+                lastDate: DateTime(2200),
+                initialDate: DateTime.tryParse('${node['value'] ?? ''}') ??
+                    DateTime.now());
+            if (picked != null && mounted) {
+              setState(
+                  () => _values[id] = picked.toIso8601String().split('T').first);
+            }
+          },
+        );
       case 'TimePicker':
         final id = '${node['name'] ?? node['id'] ?? 'time'}';
-        if (widget.pairedPhone) {
+        if (widget.pairedPhone || widget.previewOnly) {
           return _field({...node, 'type': 'text', 'id': id}, 0);
         }
-        return ElasticPress(
-            child: ElasticPress(
-                child: ListTile(
-                    dense: true,
-                    title: Text(
-                        '${node['label'] ?? mozeT(context, 'Time', '时间')}'),
-                    subtitle: Text('${_values[id] ?? node['value'] ?? ''}'),
-                    trailing: const AppIcon(Icons.schedule_outlined),
-                    onTap: () async {
-                      final picked = await showTimePicker(
-                          context: context,
-                          initialTime: const TimeOfDay(hour: 9, minute: 0));
-                      if (picked != null)
-                        setState(() => _values[id] = picked.format(context));
-                    })));
+        return ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text('${node['label'] ?? mozeT(context, 'Time', '时间')}'),
+          subtitle: Text('${_values[id] ?? node['value'] ?? ''}'),
+          trailing: const AppIcon(Icons.schedule_outlined),
+          onTap: () async {
+            final picked = await showTimePicker(
+                context: context,
+                initialTime: const TimeOfDay(hour: 9, minute: 0));
+            if (picked != null && mounted) {
+              setState(() => _values[id] = picked.format(context));
+            }
+          },
+        );
       case 'DayPicker':
         final id = '${node['name'] ?? node['id'] ?? 'day'}';
         final days = (node['days'] as List?)?.map((e) => '$e').toList() ??
             const ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-        return Wrap(spacing: 4, children: [
+        return Wrap(spacing: 4, runSpacing: 4, children: [
           for (final day in days)
-            ElasticPress(
-                child: ElasticPress(
-                    child: FilterChip(
-                        label: Text(day),
-                        selected:
-                            (_values[id] as List? ?? const []).contains(day),
-                        onSelected: (selected) {
-                          final next = List<String>.from(
-                              _values[id] as List? ?? const []);
-                          if (selected) {
-                            next.add(day);
-                          } else {
-                            next.remove(day);
-                          }
-                          setState(() => _values[id] = next);
-                        })))
+            IuiChoice(
+              toggle: true,
+              label: Text(day),
+              selected: (_values[id] as List? ?? const []).contains(day),
+              onSelected: widget.previewOnly
+                  ? null
+                  : (selected) {
+                      final next =
+                          List<String>.from(_values[id] as List? ?? const []);
+                      if (selected) {
+                        next.add(day);
+                      } else {
+                        next.remove(day);
+                      }
+                      setState(() => _values[id] = next);
+                    },
+            ),
         ]);
       case 'Chart':
-        return _chart(node);
+        return IuiChartView(root: normalizeIuiSpec(node));
       case 'Divider':
         return const Divider();
       case 'Spacer':
@@ -2817,7 +3377,8 @@ class _FlutterIuiCardState extends State<FlutterIuiCard> {
         return Chip(label: Text('${node['label'] ?? ''}'));
       case 'Progress':
         return LinearProgressIndicator(
-            value: (node['value'] as num?)?.toDouble());
+          value: iuiAsFiniteDouble(node['value'])?.clamp(0.0, 1.0),
+        );
       default:
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           for (final child in children) _node(child, settled: settled)
@@ -2857,6 +3418,32 @@ class _ComplexPlotPainter extends CustomPainter {
         origin, size.height * .27, axis..style = PaintingStyle.stroke);
     _arrow(canvas, origin, start, scale, startColor);
     _arrow(canvas, origin, end, scale, endColor);
+    final tickStyle = TextStyle(fontSize: 10.5, color: axisColor.withValues(alpha: 0.9));
+    for (final entry in [
+      ('1', Offset(origin.dx + size.height * .27 + 6, origin.dy + 4)),
+      ('i', Offset(origin.dx + 6, origin.dy - size.height * .27 - 14)),
+      ('−1', Offset(origin.dx - size.height * .27 - 18, origin.dy + 4)),
+      ('−i', Offset(origin.dx + 6, origin.dy + size.height * .27 + 2)),
+    ]) {
+      final tp = TextPainter(
+        text: TextSpan(text: entry.$1, style: tickStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, entry.$2);
+    }
+    final aStart = math.atan2(-start.dy, start.dx);
+    if (aStart.abs() > 0.05) {
+      canvas.drawArc(
+        Rect.fromCircle(center: origin, radius: 26),
+        0,
+        aStart,
+        false,
+        Paint()
+          ..color = endColor.withValues(alpha: 0.45)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4,
+      );
+    }
   }
 
   void _arrow(
@@ -2881,90 +3468,125 @@ class _ComplexPlotPainter extends CustomPainter {
       old.axisColor != axisColor;
 }
 
-class _IuiChartPainter extends CustomPainter {
-  const _IuiChartPainter({
-    required this.series,
-    required this.axisColor,
+class _RouteMapPainter extends CustomPainter {
+  const _RouteMapPainter({
+    required this.points,
+    required this.minX,
+    required this.maxX,
+    required this.minY,
+    required this.maxY,
+    required this.accent,
+    required this.gridColor,
+    required this.surfaceColor,
+    required this.textColor,
+    this.labelStyle,
   });
-  final List<({String name, String type, List<double> values, Color color})>
-      series;
-  final Color axisColor;
+
+  final List<({double x, double y, int index, String label})> points;
+  final double minX, maxX, minY, maxY;
+  final Color accent, gridColor, surfaceColor, textColor;
+  final TextStyle? labelStyle;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final active = series.where((item) => item.values.isNotEmpty).toList();
-    if (active.isEmpty) return;
-    const left = 8.0;
-    const top = 8.0;
-    const bottom = 30.0;
-    const right = 8.0;
-    final plot =
-        Rect.fromLTRB(left, top, size.width - right, size.height - bottom);
-    final count = active.map((item) => item.values.length).reduce(math.max);
-    if (count == 0) return;
-    final all = active.expand((item) => item.values);
-    final minValue = math.min(0.0, all.reduce(math.min));
-    final maxValue = math.max(1.0, all.reduce(math.max));
-    final range = math.max(1e-9, maxValue - minValue);
-    final zeroY = plot.bottom - ((0 - minValue) / range) * plot.height;
-    final axis = Paint()
-      ..color = axisColor
-      ..strokeWidth = 1;
-    for (var row = 0; row < 4; row++) {
-      final y = plot.top + plot.height * row / 3;
-      canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), axis);
+    final gp = Paint()..color = gridColor.withValues(alpha: 0.55)..strokeWidth = 0.8;
+    for (var i = 1; i < 6; i++) {
+      final x = size.width * i / 6;
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), gp);
     }
-    final slot = plot.width / count;
-    for (var s = 0; s < active.length; s++) {
-      final item = active[s];
-      final points = <Offset>[];
-      for (var i = 0; i < item.values.length; i++) {
-        final value = item.values[i];
-        final y = plot.bottom - ((value - minValue) / range) * plot.height;
-        final x = plot.left + slot * (i + .5);
-        points.add(Offset(x, y));
-        final type = item.type.toLowerCase();
-        if (type == 'line' || type == 'scatter' || type == 'point') continue;
-        final barWidth = math.max(2.0, slot * .72 / active.length);
-        final barX =
-            x + (s - (active.length - 1) / 2) * barWidth - barWidth / 2;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTRB(barX, math.min(y, zeroY), barX + barWidth * .88,
-                math.max(y, zeroY)),
-            const Radius.circular(4),
-          ),
-          Paint()..color = item.color,
+    for (var i = 1; i < 4; i++) {
+      final y = size.height * i / 4;
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), gp);
+    }
+    // Subtle schematic river contour band.
+    final river = Path()
+      ..moveTo(0, size.height * 0.72)
+      ..cubicTo(size.width * 0.35, size.height * 0.52, size.width * 0.65,
+          size.height * 0.85, size.width, size.height * 0.62);
+    canvas.drawPath(
+      river,
+      Paint()
+        ..color = accent.withValues(alpha: 0.10)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 18
+        ..strokeCap = StrokeCap.round,
+    );
+
+    const padX = 44.0;
+    const padY = 30.0;
+    Offset toPx(double x, double y) => Offset(
+          padX +
+              ((x - minX) / (maxX == minX ? 1 : maxX - minX)) *
+                  math.max(1.0, size.width - padX * 2),
+          padY +
+              ((y - minY) / (maxY == minY ? 1 : maxY - minY)) *
+                  math.max(1.0, size.height - padY * 2),
         );
+
+    final mapped = [for (final p in points) toPx(p.x, p.y)];
+    if (mapped.length >= 2) {
+      final route = Path()..moveTo(mapped.first.dx, mapped.first.dy);
+      for (var i = 1; i < mapped.length; i++) {
+        final prev = mapped[i - 1];
+        final cur = mapped[i];
+        final mid = Offset((prev.dx + cur.dx) / 2, (prev.dy + cur.dy) / 2 - 12);
+        route.quadraticBezierTo(mid.dx, mid.dy, cur.dx, cur.dy);
       }
-      if (item.type.toLowerCase() == 'line' && points.length > 1) {
-        final path = Path()..moveTo(points.first.dx, points.first.dy);
-        for (final point in points.skip(1)) {
-          path.lineTo(point.dx, point.dy);
-        }
-        canvas.drawPath(
-            path,
-            Paint()
-              ..color = item.color
-              ..strokeWidth = 2.5
-              ..style = PaintingStyle.stroke);
-      }
-      if (item.type.toLowerCase() == 'scatter' ||
-          item.type.toLowerCase() == 'point') {
-        for (final point in points) {
-          canvas.drawCircle(point, 4, Paint()..color = item.color);
-        }
-      } else if (item.type.toLowerCase() == 'line') {
-        for (final point in points) {
-          canvas.drawCircle(point, 3.5, Paint()..color = item.color);
-        }
+      canvas.drawPath(
+        route,
+        Paint()
+          ..color = accent.withValues(alpha: 0.72)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.4
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+    for (var i = 0; i < points.length; i++) {
+      final c = mapped[i];
+      canvas.drawCircle(c, 11, Paint()..color = accent);
+      canvas.drawCircle(
+        c,
+        11,
+        Paint()
+          ..color = surfaceColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+      final numTp = TextPainter(
+        text: TextSpan(
+          text: '${points[i].index + 1}',
+          style: (labelStyle ?? const TextStyle()).copyWith(
+            fontSize: 10.5,
+            color: Colors.white,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      numTp.paint(canvas, c - Offset(numTp.width / 2, numTp.height / 2));
+
+      if (points[i].label.isNotEmpty) {
+        final lblTp = TextPainter(
+          text: TextSpan(
+            text: points[i].label,
+            style: (labelStyle ?? const TextStyle()).copyWith(
+              fontSize: 11,
+              color: textColor,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: 96);
+        final ly = c.dy > size.height * 0.65 ? c.dy - 26 : c.dy + 14;
+        final lx = (c.dx - lblTp.width / 2).clamp(6.0, size.width - lblTp.width - 6);
+        lblTp.paint(canvas, Offset(lx, ly));
       }
     }
   }
 
   @override
-  bool shouldRepaint(covariant _IuiChartPainter old) =>
-      old.series != series || old.axisColor != axisColor;
+  bool shouldRepaint(covariant _RouteMapPainter old) =>
+      old.points != points || old.labelStyle != labelStyle;
 }
 
 class IuiStreamingPlaceholder extends StatelessWidget {
@@ -2972,15 +3594,11 @@ class IuiStreamingPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Container(
+      child: Padding(
         key: const ValueKey('iui-streaming-placeholder'),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-            color: scheme.surfaceContainerLow,
-            borderRadius: const BorderRadius.all(Radius.circular(14))),
+        padding: const EdgeInsets.symmetric(vertical: 4),
         child: Row(children: [
           const SizedBox(
               width: 16,
@@ -2988,10 +3606,11 @@ class IuiStreamingPlaceholder extends StatelessWidget {
               child: CircularProgressIndicator(strokeWidth: 2)),
           const SizedBox(width: 10),
           Expanded(
-              child: Text(
-                  mozeT(
-                      context, 'Generating an interactive card…', '正在生成交互卡片…'),
-                  style: Theme.of(context).textTheme.bodySmall)),
+            child: Text(
+              mozeT(context, 'Generating an interactive card…', '正在生成交互卡片…'),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
         ]),
       ),
     );
@@ -3007,6 +3626,8 @@ class IuiBrokenCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Card(
+      elevation: 0,
+      shadowColor: Colors.transparent,
       margin: const EdgeInsets.symmetric(vertical: 4),
       color: scheme.errorContainer.withValues(alpha: .25),
       child: ExpansionTile(

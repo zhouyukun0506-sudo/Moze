@@ -188,6 +188,14 @@ extension _SettingsDirectory on _SettingsHubPageState {
         Icons.folder_outlined,
         _l('Workspace documents', '工作区文档'),
         'workspace storage documents 工作区 存储 文档');
+    add(
+        'tools',
+        'storage-cache',
+        'Storage & cache',
+        '存储与缓存',
+        Icons.storage_outlined,
+        _l('Local usage and rebuildable cache', '占用明细与可重建缓存清理'),
+        'storage cache space cleanup disk clear 存储 缓存 占用 空间 清理');
     if (defaultTargetPlatform == TargetPlatform.android) {
       add(
           'tools',
@@ -365,8 +373,43 @@ extension _SettingsDirectory on _SettingsHubPageState {
   }
 }
 
+/// Single source of truth for settings routes dispatched directly through
+/// Flutter `_openRoute` rather than falling into the legacy native confirmation.
+const mozeFlutterSettingsRoutes = <String>{
+  'primary-core',
+  'assistant-compute',
+  'usage',
+  'files',
+  'storage-cache',
+  'vps-sites',
+  'terminal-cli',
+  'local-llm',
+  'rooms',
+  'devices',
+  'devices-add',
+  'ai',
+  'vault',
+  'help',
+  'about',
+  'features',
+  'advanced',
+  'account',
+  'plan',
+  'account-plan',
+  'transfer',
+  'transfer-move',
+  'usage-traces',
+  'usage-settings',
+  'provider-signin',
+  'vault-managers',
+  'app-permissions',
+  'all-files-access',
+};
+
 const _settingIds = {
   'devices',
+  'primary-core',
+  'assistant-compute',
   'hidden-bots',
   'ai',
   'local-llm',
@@ -376,6 +419,7 @@ const _settingIds = {
   'connected-apps',
   'usage',
   'files',
+  'storage-cache',
   'terminal-cli',
   'vps-sites',
   'transfer',

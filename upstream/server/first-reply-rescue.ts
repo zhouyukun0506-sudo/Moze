@@ -119,13 +119,18 @@ export function createFirstReplyRescue(deps: FirstReplyRescueDeps): { onEvent(ev
       if (event.type === "turn.started") {
         // A relaunch of the same turn keeps its watch: one notice per turn.
         if (!event.turnId || watch?.turnId === event.turnId) return;
+        // Internal upkeep and routine turns never post a notice (`quiet` in `post` above); starting one must
+        // not retire the notice of the watched turn it ran behind, nor steal the watch from that turn.
+        if (deps.quiet(event.threadId)) return;
         if (watch) close(event.threadId, watch, "over");
         const next: Watch = { turnId: event.turnId, timer: null, phase: "waiting", row: null };
         watches.set(event.threadId, next);
         arm(event.threadId, next);
         return;
       }
-      if (!watch || (event.turnId !== undefined && event.turnId !== watch.turnId)) return;
+      // Every lifecycle, output and wait event a provider emits for a turn carries its turnId. An event with no
+      // turnId (or another turn's) belongs to nobody we watch: it must never settle, pause or end this turn's notice.
+      if (!watch || event.turnId === undefined || event.turnId !== watch.turnId) return;
       if (AI_OUTPUT.has(event.type)) {
         close(event.threadId, watch, "settled");
         return;

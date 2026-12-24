@@ -80,6 +80,8 @@ data class ThreadSummary(
     val routineRunId: String? = null,
     /** Explicit manual unread always takes precedence over device read receipts. */
     val heldUnread: Boolean = false,
+    val originThreadId: String? = null,
+    val originMessageId: String? = null,
 ) {
     val exists: Boolean get() = threadId.isNotBlank()
 }

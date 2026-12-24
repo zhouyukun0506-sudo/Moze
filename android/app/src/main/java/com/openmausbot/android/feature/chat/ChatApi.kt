@@ -73,8 +73,9 @@ internal class ChatApi(
 
     fun threads(botId: String): List<ChatThread> = bot(botId, messages = 0)?.threads ?: emptyList()
 
-    fun threadPage(threadId: String, limit: Int = 40, before: String? = null): ChatMessagePage {
-        val suffix = if (before != null) "&before=${encode(before)}" else ""
+    fun threadPage(threadId: String, limit: Int = 40, before: String? = null, around: String? = null): ChatMessagePage {
+        val suffix = (if (before != null) "&before=${encode(before)}" else "") +
+            (if (around != null) "&around=${encode(around)}" else "")
         val response = get("/api/threads/${encode(threadId)}/messages?limit=$limit$suffix")
         val array = response.optJSONArray("messages") ?: JSONArray()
         val messages = buildList {
@@ -160,6 +161,151 @@ internal class ChatApi(
             "steered" to (response.opt("steered") == true || message?.opt("steered") == true),
             "queueIds" to queues?.let { rows -> (0 until rows.length()).mapNotNull { i -> rows.opt(i) as? String } },
         )
+    }
+
+    /**
+     * Reconciles an unconfirmed send against the server's sendId ledger before
+     * any retry. An older server without the route returns unsupported; the
+     * phone keeps the item pending instead of resending blindly.
+     */
+    fun verifySendStatus(args: Map<*, *>): Map<String, Any?> {
+        val idPattern = Regex("[A-Za-z0-9_-]{1,120}")
+        fun value(name: String) = (args[name] as? String).orEmpty()
+        val workspace = value("sendWorkspace")
+        val group = value("groupId")
+        val bot = value("botId")
+        val thread = value("threadId")
+        val sendId = value("sendId")
+        val text = value("text")
+        require(workspace == "local" || (workspace.startsWith("mac:") && workspace.length > 4))
+        require(idPattern.matches(thread) && (bot.isEmpty() xor group.isEmpty()))
+        require(idPattern.matches(group.ifEmpty { bot }))
+        require(Regex("[A-Za-z0-9_-]{16,80}").matches(sendId) && text.isNotBlank())
+        val body = JSONObject().put("sendId", sendId).put("text", text)
+        (args["replyToId"] as? String)?.takeIf { it.isNotBlank() }?.let { body.put("replyToId", it) }
+        if (args["mode"] == "goal") body.put("mode", "goal")
+        val api = ChatApi(context, workspace)
+        val response = try {
+            api.post("/api/threads/${encode(thread)}/send-status", body)
+        } catch (error: ChatApiException) {
+            if (error.status in setOf(404, 405, 501)) {
+                return mapOf("ok" to false, "unsupported" to true)
+            }
+            if (error.status in setOf(400, 401, 403, 409, 410, 422, 429)) {
+                return mapOf("ok" to false)
+            }
+            throw error
+        }
+        val state = response.optString("state")
+        if (response.opt("ok") == false || state !in setOf("confirmed", "absent", "conflict", "cancelled")) {
+            return mapOf("ok" to false)
+        }
+        return mapOf(
+            "ok" to true,
+            "threadId" to thread,
+            "state" to state,
+            "messageId" to (response.opt("messageId") as? String),
+            "queued" to (response.opt("queued") == true),
+        )
+    }
+
+    private fun jsonObjectMap(value: JSONObject): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        val keys = value.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            out[key] = when (val item = value.opt(key)) {
+                null, JSONObject.NULL -> null
+                is JSONObject -> jsonObjectMap(item)
+                is JSONArray -> (0 until item.length()).map { index ->
+                    when (val child = item.opt(index)) {
+                        null, JSONObject.NULL -> null
+                        is JSONObject -> jsonObjectMap(child)
+                        else -> child
+                    }
+                }
+                else -> item
+            }
+        }
+        return out
+    }
+
+    private fun answerArgs(args: Map<*, *>): Triple<String, String, JSONObject> {
+        val idPattern = Regex("[A-Za-z0-9_-]{1,120}")
+        fun value(name: String) = (args[name] as? String).orEmpty()
+        val workspace = value("sendWorkspace")
+        val thread = value("threadId")
+        require(workspace == "local" || (workspace.startsWith("mac:") && workspace.length > 4))
+        require(idPattern.matches(thread))
+        val body = JSONObject()
+        for (name in listOf("sendId", "messageId", "turnId")) {
+            val v = value(name)
+            require(v.isEmpty() || idPattern.matches(v))
+            if (v.isNotEmpty()) body.put(name, v)
+        }
+        return Triple(workspace, thread, body)
+    }
+
+    /** Read-only answer recovery: authoritative snapshot + turn status; never starts inference. */
+    fun recoverAnswer(args: Map<*, *>): Map<String, Any?> {
+        val (workspace, thread, body) = answerArgs(args)
+        val api = ChatApi(context, workspace)
+        val query = StringBuilder("includeSnapshot=").append(if (args["includeSnapshot"] == false) "0" else "1")
+        for (name in listOf("sendId", "messageId", "turnId")) {
+            val v = body.optString(name)
+            if (v.isNotEmpty()) query.append("&").append(name).append("=").append(encode(v))
+        }
+        val route = if (args["includeSnapshot"] == false) "answer-status" else "answer-recovery"
+        return try {
+            val response = api.call("GET", "/api/threads/${encode(thread)}/$route?$query", null)
+            jsonObjectMap(response) + mapOf("ok" to true, "threadId" to thread)
+        } catch (error: ChatApiException) {
+            if (error.status in setOf(404, 405, 501)) {
+                mapOf("ok" to false, "unsupported" to true, "code" to "answer_recovery_unavailable", "threadId" to thread)
+            } else {
+                val parsed = runCatching { JSONObject(error.body.orEmpty()) }.getOrNull()?.let(::jsonObjectMap) ?: emptyMap()
+                parsed + mapOf("ok" to false, "threadId" to thread)
+            }
+        }
+    }
+
+    /** Explicit user-confirmed continuation; one confirmCost request maps to one server ledger entry. */
+    fun continueAnswer(args: Map<*, *>): Map<String, Any?> {
+        val (workspace, thread, body) = answerArgs(args)
+        val continueId = (args["continueId"] as? String).orEmpty()
+        require(Regex("[A-Za-z0-9_-]{8,120}").matches(continueId))
+        require(args["confirmCost"] == true) { "confirmCost required" }
+        body.put("continueId", continueId).put("confirmCost", true)
+        val api = ChatApi(context, workspace)
+        return try {
+            val response = api.call("POST", "/api/threads/${encode(thread)}/continue-answer", body.toString())
+            jsonObjectMap(response) + mapOf("ok" to true, "threadId" to thread)
+        } catch (error: ChatApiException) {
+            val parsed = runCatching { JSONObject(error.body.orEmpty()) }.getOrNull()?.let(::jsonObjectMap) ?: emptyMap()
+            val base = if (parsed.isEmpty() && error.status in setOf(404, 405, 501))
+                mapOf("unsupported" to true, "code" to "continue_unsupported") else parsed
+            base + mapOf("ok" to false, "threadId" to thread)
+        }
+    }
+
+    /**
+     * Checks whether a served draft attachment still exists on the current
+     * workspace without downloading more than the first byte.
+     */
+    fun probeAttachment(rawPath: String): String {
+        val path = when {
+            rawPath.startsWith("/api/") -> rawPath
+            rawPath.startsWith("attachments/") -> "/api/$rawPath"
+            else -> return "missing"
+        }
+        val raw = callRaw("GET", path, null, mapOf("Range" to "bytes=0-0"))
+            ?: return "unreadable"
+        return when {
+            raw.code in 200..299 -> "ok"
+            raw.code == 404 || raw.code == 410 -> "missing"
+            raw.code == 401 || raw.code == 403 -> "permission"
+            else -> "unreadable"
+        }
     }
 
     /** Same body as the web composer. */
@@ -286,8 +432,19 @@ internal class ChatApi(
     fun deleteGroupThread(groupId: String, threadId: String): JSONObject =
         call("DELETE", "/api/groups/${encode(groupId)}/tasks/${encode(threadId)}", null)
 
-    fun forkGroup(groupId: String, threadId: String): JSONObject =
-        post("/api/groups/${encode(groupId)}/tasks/${encode(threadId)}/forks", JSONObject().put("latest", true))
+    fun forkGroup(
+        groupId: String,
+        threadId: String,
+        messageId: String? = null,
+        title: String? = null,
+        clientRequestId: String? = null,
+    ): JSONObject {
+        val body = JSONObject()
+        if (!messageId.isNullOrBlank()) body.put("messageId", messageId) else body.put("latest", true)
+        if (!title.isNullOrBlank()) body.put("title", title)
+        if (!clientRequestId.isNullOrBlank()) body.put("clientRequestId", clientRequestId)
+        return post("/api/groups/${encode(groupId)}/tasks/${encode(threadId)}/forks", body)
+    }
 
     fun patchThread(botId: String, threadId: String, patch: JSONObject): JSONObject =
         call("PATCH", "/api/bots/${encode(botId)}/tasks/${encode(threadId)}", patch.toString())
@@ -304,10 +461,21 @@ internal class ChatApi(
     fun startFresh(botId: String, threadId: String): JSONObject =
         post("/api/bots/${encode(botId)}/start-fresh", JSONObject().put("threadId", threadId))
 
-    /** Fork the conversation at its latest message into a new thread (`.../tasks/<id>/forks`). */
-    fun fork(botId: String, threadId: String, latest: Boolean = true, messageId: String? = null): JSONObject {
-        val body = if (messageId != null) JSONObject().put("messageId", messageId)
-        else JSONObject().put("latest", true)
+    /** Fork the conversation at a specific settled message or latest (`.../tasks/<id>/forks`). */
+    fun fork(
+        botId: String,
+        threadId: String,
+        latest: Boolean = true,
+        messageId: String? = null,
+        branchLeafId: String? = null,
+        title: String? = null,
+        clientRequestId: String? = null,
+    ): JSONObject {
+        val body = JSONObject()
+        if (!messageId.isNullOrBlank()) body.put("messageId", messageId) else body.put("latest", latest)
+        if (!branchLeafId.isNullOrBlank()) body.put("branchLeafId", branchLeafId)
+        if (!title.isNullOrBlank()) body.put("title", title)
+        if (!clientRequestId.isNullOrBlank()) body.put("clientRequestId", clientRequestId)
         return post("/api/bots/${encode(botId)}/tasks/${encode(threadId)}/forks", body)
     }
 
@@ -424,7 +592,7 @@ internal class ChatApi(
         val response = BackendClient.authorized(context, method, path, body, timeoutMs = READ_TIMEOUT_MS,
             expectedChatWorkspace = expectedChatWorkspace)
         if (response.code !in 200..299) {
-            throw ChatApiException(errorMessage(response.body, response.code), response.code)
+            throw ChatApiException(errorMessage(response.body, response.code), response.code, response.body)
         }
         if (response.body.isBlank()) return JSONObject()
         return try {

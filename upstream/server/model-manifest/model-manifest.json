@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-24T06:00:00Z",
+  "updatedAt": "2026-12-23T16:30:00Z",
   "engines": {
     "claude": {
       "default": "claude-sonnet-5",
@@ -120,22 +120,82 @@
         {
           "id": "kimi-code/k3",
           "name": "Kimi K3",
-          "status": "current"
+          "status": "current",
+          "contextWindow": 262144,
+          "variants": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "max",
+              "label": "Max"
+            }
+          ]
         },
         {
           "id": "kimi-code/k3-256k",
           "name": "Kimi K3 256K",
-          "status": "current"
+          "status": "current",
+          "contextWindow": 262144,
+          "variants": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "max",
+              "label": "Max"
+            }
+          ]
         },
         {
           "id": "kimi-code/kimi-for-coding",
           "name": "Kimi for Coding",
-          "status": "current"
+          "status": "current",
+          "contextWindow": 1048576,
+          "variants": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "max",
+              "label": "Max"
+            }
+          ]
         },
         {
           "id": "kimi-code/kimi-for-coding-highspeed",
           "name": "Kimi for Coding Highspeed",
-          "status": "current"
+          "status": "current",
+          "contextWindow": 262144,
+          "variants": [
+            {
+              "id": "low",
+              "label": "Low"
+            },
+            {
+              "id": "high",
+              "label": "High"
+            },
+            {
+              "id": "max",
+              "label": "Max"
+            }
+          ]
         }
       ]
     },

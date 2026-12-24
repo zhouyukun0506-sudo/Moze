@@ -472,6 +472,157 @@ describe("browser control capability", () => {
   });
 });
 
+
+describe("desktop control capability", () => {
+  beforeEach(() => {
+    rmSync(DATA_DIR, { recursive: true, force: true });
+  });
+
+  it("defaults desktop access and separate shell execution to off", () => {
+    const registry = new DeviceRegistry();
+    const { device } = pair(registry);
+    expect(device.desktopAccess).toBe(false);
+    expect(device.desktopExecAccess).toBe(false);
+    expect(registry.list()[0].desktopAccess).toBe(false);
+    expect(registry.list()[0].desktopExecAccess).toBe(false);
+  });
+
+  it("reads an older record as off and persists grants per device across restarts", () => {
+    const registry = new DeviceRegistry();
+    const first = pair(registry, "First").device;
+    const second = pair(registry, "Second").device;
+    const path = join(DATA_DIR, "devices.json");
+    const stored = JSON.parse(readFileSync(path, "utf8"));
+    delete stored.devices[0].desktopAccess;
+    delete stored.devices[0].desktopExecAccess;
+    writeFileSync(path, JSON.stringify(stored));
+    const reloaded = new DeviceRegistry();
+    expect(reloaded.authenticate(registry.pairing()?.token ?? "")).toBeNull();
+    expect(reloaded.list().find((d) => d.id === first.id)?.desktopAccess).toBe(false);
+
+    expect(reloaded.setDesktopAccess(first.id, true)).toBe(true);
+    expect(reloaded.list().find((d) => d.id === first.id)?.desktopAccess).toBe(true);
+    expect(reloaded.list().find((d) => d.id === first.id)?.desktopExecAccess).toBe(false);
+    expect(reloaded.setDesktopExecAccess(first.id, true)).toBe(true);
+    expect(reloaded.list().find((d) => d.id === first.id)?.desktopExecAccess).toBe(true);
+    expect(reloaded.list().find((d) => d.id === second.id)?.desktopAccess).toBe(false);
+
+    const restarted = new DeviceRegistry();
+    expect(restarted.list().find((d) => d.id === first.id)).toMatchObject({
+      desktopAccess: true, desktopExecAccess: true,
+    });
+    // The two grants are independent: revoking desktop control leaves the explicit exec grant alone.
+    expect(restarted.setDesktopAccess(first.id, false)).toBe(true);
+    expect(restarted.list().find((d) => d.id === first.id)).toMatchObject({
+      desktopAccess: false, desktopExecAccess: true,
+    });
+    expect(restarted.setDesktopExecAccess(first.id, false)).toBe(true);
+    expect(restarted.list().find((d) => d.id === first.id)?.desktopExecAccess).toBe(false);
+    expect(restarted.setDesktopAccess("missing", true)).toBe(false);
+    expect(restarted.setDesktopExecAccess("missing", true)).toBe(false);
+  });
+
+  it("splits view, control and file grants so each can be revoked independently", () => {
+    const registry = new DeviceRegistry();
+    const { device, token } = pair(registry);
+    expect(device.desktopViewAccess).toBe(false);
+    expect(device.desktopControlAccess).toBe(false);
+    expect(device.desktopFileAccess).toBe(false);
+    expect(device.capabilitiesVersion).toBe(0);
+
+    expect(registry.setDesktopViewAccess(device.id, true)).toBe(true);
+    expect(registry.setDesktopControlAccess(device.id, true)).toBe(true);
+    expect(registry.setDesktopFileAccess(device.id, true)).toBe(true);
+    expect(registry.setDesktopControlAccess(device.id, false)).toBe(true);
+
+    const reloaded = new DeviceRegistry();
+    expect(reloaded.list().find((d) => d.id === device.id)).toMatchObject({
+      desktopViewAccess: true,
+      desktopControlAccess: false,
+      desktopFileAccess: true,
+      desktopAccess: true,
+    });
+
+    expect(reloaded.setDesktopViewAccess(device.id, false)).toBe(true);
+    expect(reloaded.setDesktopFileAccess(device.id, false)).toBe(true);
+    expect(reloaded.list().find((d) => d.id === device.id)?.desktopAccess).toBe(false);
+    expect(reloaded.authenticate(token)?.id).toBe(device.id);
+    expect(reloaded.setDesktopViewAccess("missing", true)).toBe(false);
+    expect(reloaded.setDesktopControlAccess("missing", true)).toBe(false);
+    expect(reloaded.setDesktopFileAccess("missing", true)).toBe(false);
+  });
+
+  it("migrates an old aggregate desktopAccess grant and fails closed for missing new bits", () => {
+    const registry = new DeviceRegistry();
+    const legacy = pair(registry, "Legacy").device;
+    const denied = pair(registry, "Denied").device;
+    const path = join(DATA_DIR, "devices.json");
+    const stored = JSON.parse(readFileSync(path, "utf8"));
+    const legacyRow = stored.devices.find((d: { id: string }) => d.id === legacy.id);
+    legacyRow.desktopAccess = true;
+    for (const key of ["desktopViewAccess", "desktopControlAccess", "desktopFileAccess", "capabilitiesVersion"]) {
+      delete legacyRow[key];
+    }
+    const deniedRow = stored.devices.find((d: { id: string }) => d.id === denied.id);
+    delete deniedRow.desktopAccess;
+    for (const key of ["desktopViewAccess", "desktopControlAccess", "desktopFileAccess"]) {
+      delete deniedRow[key];
+    }
+    // A row with only one fine-grained bit never inherits the old aggregate.
+    legacyRow.desktopControlAccess = false;
+    writeFileSync(path, JSON.stringify(stored));
+
+    const reloaded = new DeviceRegistry();
+    expect(reloaded.list().find((d) => d.id === legacy.id)).toMatchObject({
+      desktopAccess: false,
+      desktopViewAccess: false,
+      desktopControlAccess: false,
+      desktopFileAccess: false,
+      capabilitiesVersion: 0,
+    });
+    expect(reloaded.list().find((d) => d.id === denied.id)).toMatchObject({
+      desktopAccess: false,
+      desktopViewAccess: false,
+      desktopControlAccess: false,
+      desktopFileAccess: false,
+    });
+
+    // With no fine-grained keys at all, the old explicit aggregate covers all three.
+    delete legacyRow.desktopControlAccess;
+    writeFileSync(path, JSON.stringify({ devices: [legacyRow, deniedRow] }));
+    const migrated = new DeviceRegistry();
+    expect(migrated.list().find((d) => d.id === legacy.id)).toMatchObject({
+      desktopAccess: true,
+      desktopViewAccess: true,
+      desktopControlAccess: true,
+      desktopFileAccess: true,
+    });
+    expect(migrated.list().find((d) => d.id === denied.id)).toMatchObject({
+      desktopAccess: false, desktopViewAccess: false, desktopControlAccess: false, desktopFileAccess: false,
+    });
+  });
+
+  it("records a phone's confirmed capability version once and never lowers it", () => {
+    const registry = new DeviceRegistry();
+    const { code } = registry.openPairing();
+    const paired = registry.redeem(code, "New phone", undefined, undefined, "2");
+    if ("error" in paired) throw new Error(paired.error);
+    expect(paired.device.capabilitiesVersion).toBe(2);
+    expect(paired.device.desktopViewAccess).toBe(false);
+
+    const legacy = pair(registry, "Old phone");
+    expect(legacy.device.capabilitiesVersion).toBe(0);
+    expect(registry.confirmClientCapabilities(legacy.device.id, 1)).toBe(false);
+    expect(registry.confirmClientCapabilities(legacy.device.id, "junk")).toBe(false);
+    expect(registry.list().find((d) => d.id === legacy.device.id)?.capabilitiesVersion).toBe(0);
+    expect(registry.confirmClientCapabilities(legacy.device.id, 2)).toBe(true);
+    expect(registry.confirmClientCapabilities(legacy.device.id, 2)).toBe(false);
+    expect(registry.confirmClientCapabilities(paired.device.id, 1)).toBe(false);
+    expect(new DeviceRegistry().list().find((d) => d.id === legacy.device.id)?.capabilitiesVersion).toBe(2);
+    expect(registry.confirmClientCapabilities("missing", 2)).toBe(false);
+  });
+});
+
 describe("re-pairing with the token a phone already holds", () => {
   beforeEach(() => {
     rmSync(DATA_DIR, { recursive: true, force: true });

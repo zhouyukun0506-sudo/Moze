@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createPhoneRelay } from "./phone-relay.ts";
+import { createContinuationHandoffStore, createPhoneRelay } from "./phone-relay.ts";
 import { createPhoneSnapshotStore } from "./phone-workspace-snapshot.ts";
 // The sidecar: `node companion/src/index.ts`. Running it is the opt-in.
 //
@@ -8,6 +8,7 @@ import { createPhoneSnapshotStore } from "./phone-workspace-snapshot.ts";
 //   :8799  127.0.0.1  the harness spoken to as this machine, unmodified
 //   UDS/pipe            one Electron-owned sidecar generation, never TCP
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Server as NetServer } from "node:net";
@@ -41,7 +42,7 @@ import { gzipTunnelReplies } from "./tunnel-gzip.ts";
 import { normalizedPhoneSecretPublicKey } from "./phone-secret-key.ts";
 import { machineNameFromConfig } from "./machine-name.ts";
 import { DATA_DIR } from "./state.ts";
-import { ensureCompanionTls, type CompanionTlsMaterial } from "./tls.ts";
+import { acknowledgeCompanionTlsChange, ensureCompanionTls, type CompanionTlsMaterial } from "./tls.ts";
 
 // Only Electron supplies this port; Electron children fail closed until initialized.
 const parentPort = (process as NodeJS.Process & {
@@ -157,15 +158,26 @@ const mdns = new MdnsResponder();
 const e2e = new E2ERegistry(devices);
 let relay: RelayClient | null = null;
 const relayBaseUrl = relayBaseUrlOverride(process.env.OMB_COMPANION_RELAY_URL);
+const tlsRequired = process.env.OMB_COMPANION_TLS === "1";
 let tlsMaterial: CompanionTlsMaterial | null = null;
-if (process.env.OMB_COMPANION_TLS === "1") {
+let tlsError: string | null = null;
+if (tlsRequired) {
   try {
     tlsMaterial = ensureCompanionTls(DATA_DIR);
-    console.log(`companion: TLS enabled (fp=${tlsMaterial.fingerprint.slice(0, 12)}…)`);
+    console.log(
+      `companion: TLS enabled (fp=${tlsMaterial.fingerprint.slice(0, 12)}…)${tlsMaterial.changed ? ", certificate changed — re-verify or re-pair phones" : ""}`,
+    );
   } catch (error) {
-    console.warn(`companion: failed to initialize TLS, falling back to HTTP: ${error instanceof Error ? error.message : String(error)}`);
+    // Fail closed: never silently expose device tokens, pairing and chat over
+    // plaintext HTTP just because the certificate could not be prepared.
+    tlsError = error instanceof Error ? error.message : String(error);
+    console.error(`companion: TLS required but initialization failed; remote device access disabled: ${tlsError}`);
   }
 }
+/** Local control/harness work stays up, but no remote listener is exposed without TLS when required. */
+const directCapable = (): boolean => !tlsRequired || tlsMaterial !== null;
+/** Whether the direct device listener is bound right now. */
+let directListening = false;
 
 /** Advertise when a network appears, re-advertise when DHCP moves us, withdraw
  * when it goes. */
@@ -173,7 +185,12 @@ const watcher = createAddressWatcher({
   addresses: advertisableAddresses,
   name: machineName,
   // Called when the address set (or the name) changes: a relay socket that crossed networks may be dead without knowing it.
-  advertise: () => (relay?.checkAlive(), mdns.advertise(service())),
+  advertise: async () => {
+    relay?.checkAlive();
+    if (directCapable() && directListening) return mdns.advertise(service());
+    await mdns.stop();
+    return false;
+  },
   withdraw: () => (relay?.checkAlive(), mdns.stop()),
   log: (line) => console.log(`bonjour: ${line}`),
   // On a Mac a failed join is not papered over by the default-route
@@ -215,18 +232,26 @@ const phoneWorkspaceSnapshots = process.env.MOZE_NATIVE_PHONE_SNAPSHOTS === "1" 
   ? createPhoneSnapshotStore() : null;
 // Only native, pinned direct Companion sessions use this mailbox. No listener is added.
 const phoneRelay = phoneWorkspaceSnapshots ? createPhoneRelay(Date.now, phoneWorkspaceSnapshots.clear) : undefined;
+const continuationHandoffs = createContinuationHandoffStore(Date.now, join(DATA_DIR, "continuation-handoffs.json"));
 const proxy = createProxyHandler({
     phoneRelay,
+    continuationHandoffs,
     acceptPhoneWorkspaceSnapshot: phoneWorkspaceSnapshots?.put,
     harnessPort: HARNESS_PORT,
     mutationToken: parentPort ? () => mutationToken : undefined,
     // Also stamps lastSeenAt.
     authenticate: (token) => devices.authenticate(token),
-    redeem: (code, deviceName, pairRequestId, replacesToken) => devices.redeem(code, deviceName, pairRequestId, replacesToken),
+    confirmClientCapabilities: (deviceId, version) => {
+      devices.confirmClientCapabilities(deviceId, version);
+    },
+    redeem: (code, deviceName, pairRequestId, replacesToken, capabilitiesVersion) =>
+      devices.redeem(code, deviceName, pairRequestId, replacesToken, capabilitiesVersion),
     serverName: machineName,
     version: process.env.OMB_APP_VERSION,
     hosts: () => hostCandidates(),
-    endpoints: () => companionEndpointCandidates(COMPANION_PORT, undefined, undefined, hostedUrl, undefined, tlsMaterial ? "https" : "http"),
+    endpoints: () => directCapable()
+      ? companionEndpointCandidates(COMPANION_PORT, undefined, undefined, hostedUrl, undefined, tlsMaterial ? "https" : "http")
+      : [],
     connected: connectedDevices.open,
     e2eDescriptor: (deviceId) => e2e.descriptor(deviceId),
     e2ePaired: (context, deviceId) => e2e.paired(context, deviceId),
@@ -239,16 +264,30 @@ const companion = tlsMaterial
   ? createHttpsServer({ key: tlsMaterial.key, cert: tlsMaterial.cert }, (req, res) => proxy(req, res, "lan"))
   : createServer((req, res) => proxy(req, res, "lan"));
 const directSockets = new Set<import("node:net").Socket>();
+// Loopback is accepted on the direct listener only when the connection is
+// already encrypted (TLS, so a VPS tunnel sees ciphertext and still needs a
+// device token) or in the documented local test rig that points the test
+// relay URL at loopback. Plaintext loopback tunnels are refused.
+const loopbackDirectAllowed = (): boolean => Boolean(tlsMaterial)
+  || /^wss?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(process.env.OMB_COMPANION_RELAY_URL ?? "");
+const acceptsDirect = (local: string | undefined, remote: string | undefined): boolean =>
+  acceptsConnection(local, remote, directRoutes(), undefined, { allowLoopback: loopbackDirectAllowed() });
 companion.on("connection", (socket) => {
-  if (!acceptsConnection(socket.localAddress, socket.remoteAddress)) return void socket.destroy();
+  if (!acceptsDirect(socket.localAddress, socket.remoteAddress)) return void socket.destroy();
   directSockets.add(socket);
   socket.once("close", () => directSockets.delete(socket));
 });
-let directListening = false;
-
 /** Binds the device port while Same Wi-Fi or Tailscale is on, and drops connections on a way in just turned off. */
 async function syncDirectListener(): Promise<void> {
-  for (const socket of directSockets) if (!acceptsConnection(socket.localAddress, socket.remoteAddress)) socket.destroy();
+  for (const socket of directSockets) if (!directCapable() || !acceptsDirect(socket.localAddress, socket.remoteAddress)) socket.destroy();
+  if (!directCapable()) {
+    if (directListening) {
+      directListening = false;
+      companion.closeAllConnections?.();
+      await new Promise<void>((resolve) => companion.close(() => resolve()));
+    }
+    return;
+  }
   if (anyDirectRoute() && !directListening) {
     await listen(companion, COMPANION_PORT, "0.0.0.0");
     directListening = true;
@@ -311,6 +350,7 @@ devices.onDropped((deviceId) => {
 
 function disconnectDevice(deviceId: string): void {
   phoneRelay?.clear(deviceId);
+  continuationHandoffs.clearDevice(deviceId);
   connectedDevices.disconnect(deviceId);
   proxy.disconnectDevice(deviceId);
 }
@@ -331,6 +371,7 @@ devices.onReplaced((deviceId) => setImmediate(() => {
 
 const control = createControlServer({
   phoneRelay,
+  continuationHandoffs,
   phoneWorkspaceSnapshot: phoneWorkspaceSnapshots?.get,
   devices,
   controlToken: () => controlToken,
@@ -343,6 +384,7 @@ const control = createControlServer({
   discovery: () => ({ advertising: mdns.advertising, name: service().name }),
   connectedDeviceIds: connectedDevices.ids,
   disconnectDevice,
+  revokeCapability: (deviceId, capability) => proxy.revokeCapability(deviceId, capability),
   revoked: deviceRevoked,
   setDirectRoutes: (body) => {
     const next = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
@@ -373,6 +415,20 @@ const control = createControlServer({
     return true;
   },
   tlsFingerprint: () => tlsMaterial?.fingerprint ?? null,
+  tlsRequired: () => tlsRequired,
+  tlsError: () => tlsError,
+  tlsIdentityChanged: () => tlsMaterial?.changed === true,
+  acknowledgeTlsIdentity: () => {
+    if (!tlsMaterial) return false;
+    try {
+      acknowledgeCompanionTlsChange(DATA_DIR);
+      tlsMaterial = { ...tlsMaterial, changed: false, previousFingerprint: undefined };
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  directListening: () => directListening,
 });
 
 const listen = (server: NetServer, port: number, host: string): Promise<void> =>
@@ -424,21 +480,27 @@ async function main(): Promise<void> {
   }
   await listen(control, CONTROL_PORT, "127.0.0.1");
   await syncDirectListener();
-  if (managedOrigin && PRIVATE_ORIGIN) {
+  if (managedOrigin && PRIVATE_ORIGIN && directCapable()) {
     await listenCompanionOrigin(managedOrigin, PRIVATE_ORIGIN);
+  } else if (managedOrigin && PRIVATE_ORIGIN) {
+    console.error("companion: hosted origin listener skipped because TLS could not be initialized");
   }
 
   // Before advertising, so the first record already carries the name; a later rename withdraws the old one.
   await refreshMachineName();
 
   // Through the watcher: a laptop may have no addresses yet, and they change
-  // under a running sidecar. Discovery failing is never fatal.
-  if (process.env.OMB_COMPANION_BONJOUR !== "0") {
+  // under a running sidecar. Discovery failing is never fatal. Never
+  // advertise a device port that is not actually listening.
+  if (directCapable() && process.env.OMB_COMPANION_BONJOUR !== "0") {
     await watcher.check();
     watcher.start();
   }
   // A rename in Settings reaches the phone within one tick: the watcher re-advertises when the name moves.
-  nameTimer = setInterval(() => void refreshMachineName().then((changed) => (changed && !stopping ? watcher.check() : undefined)), 30_000);
+  nameTimer = setInterval(
+    () => void refreshMachineName().then((changed) => (changed && !stopping && directCapable() ? watcher.check() : undefined)),
+    30_000,
+  );
   nameTimer.unref?.();
 
   const addresses = routedAddresses();
@@ -446,9 +508,11 @@ async function main(): Promise<void> {
   const reach = tailnetName() ?? tailscale ?? addresses[0];
   const on = Object.entries(directRoutes()).filter(([name, value]) => name !== "tailnetName" && value).map(([name]) => name);
   const scheme = tlsMaterial ? "https" : "http";
-  console.log(directListening
-    ? `companion  ${scheme}://0.0.0.0:${COMPANION_PORT} (${on.join(", ")})  →  harness 127.0.0.1:${HARNESS_PORT}`
-    : `companion  no direct way in is on  →  harness 127.0.0.1:${HARNESS_PORT}`);
+  console.log(!directCapable()
+    ? `companion  remote device access disabled (TLS required, failed to initialize)  →  harness 127.0.0.1:${HARNESS_PORT}`
+    : directListening
+      ? `companion  ${scheme}://0.0.0.0:${COMPANION_PORT} (${on.join(", ")})  →  harness 127.0.0.1:${HARNESS_PORT}`
+      : `companion  no direct way in is on  →  harness 127.0.0.1:${HARNESS_PORT}`);
   if (!parentPort) console.log(`pair here  http://127.0.0.1:${CONTROL_PORT}/#token=${controlToken}`);
   if (reach && directListening) console.log(`on your phone, enter  ${reach}:${COMPANION_PORT}`);
 }

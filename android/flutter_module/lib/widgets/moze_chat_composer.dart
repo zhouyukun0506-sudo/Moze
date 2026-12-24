@@ -2,12 +2,15 @@ import 'dart:async';
 
 import 'package:fl_clash/ui/surface.dart';
 import 'package:fl_clash/ui/typography.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../chat_composer_layout.dart';
 import '../core/moze_bridge.dart';
 import 'moze_primitives.dart';
+
+export 'moze_draft_attachments.dart';
 import 'moze_product_motion.dart';
 
 /// One source of truth for the pointer and the keyboard. The text stays editable
@@ -23,6 +26,7 @@ class MozeComposerCommands {
     required this.onSend,
     required this.onStop,
     this.onVoice,
+    this.onVoiceExpand,
     this.onFiles,
     this.onPaste,
   });
@@ -36,6 +40,7 @@ class MozeComposerCommands {
   final VoidCallback onSend;
   final VoidCallback onStop;
   final VoidCallback? onVoice;
+  final VoidCallback? onVoiceExpand;
   final VoidCallback? onFiles;
   final Future<void> Function()? onPaste;
 
@@ -105,14 +110,24 @@ class MozeComposerField extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final desktop = theme.platform == TargetPlatform.macOS;
-    final compact = availableHeight < 300;
-    final fieldInset = 5 + 7 * mozeComposerRoom(availableHeight);
+    final fieldInset = mozeComposerFieldInset(availableHeight);
     final maxHeight = mozeComposerFieldLimit(context, availableHeight);
     final showShortcut = desktop &&
         !commands.busy &&
         !commands.sending &&
         MediaQuery.textScalerOf(context).scale(15) <= 20;
     final prompt = mozeT(context, 'Message', '发消息');
+    final fieldStyle = (desktop ? AppTextStyle.subheadline : AppTextStyle.body)
+        .of(context)
+        .copyWith(leadingDistribution: TextLeadingDistribution.even);
+    final fieldStrut = StrutStyle.fromTextStyle(
+      fieldStyle,
+      leadingDistribution: TextLeadingDistribution.even,
+      forceStrutHeight: true,
+    );
+    final hintStyle = fieldStyle.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     final editable = TextField(
       key: _EditorKey(focusNode),
       controller: commands.controller,
@@ -123,8 +138,8 @@ class MozeComposerField extends StatelessWidget {
       textInputAction: TextInputAction.newline,
       textCapitalization: TextCapitalization.sentences,
       textAlignVertical: TextAlignVertical.center,
-      style:
-          (desktop ? AppTextStyle.subheadline : AppTextStyle.body).of(context),
+      style: fieldStyle,
+      strutStyle: fieldStrut,
       decoration: InputDecoration(
         hintText: showShortcut ? null : prompt,
         hint: !showShortcut
@@ -132,7 +147,10 @@ class MozeComposerField extends StatelessWidget {
             : Row(children: [
                 Expanded(
                     child: Text(prompt,
-                        maxLines: 1, overflow: TextOverflow.ellipsis)),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: hintStyle,
+                        strutStyle: fieldStrut)),
                 Semantics(
                   label: mozeT(
                       context, 'Command Return to send', '按 Command 回车发送'),
@@ -148,17 +166,15 @@ class MozeComposerField extends StatelessWidget {
                 ),
               ]),
         hintMaxLines: 1,
-        hintStyle: TextStyle(color: theme.colorScheme.onSurfaceVariant),
+        hintStyle: hintStyle,
+        maintainHintSize: false,
         isDense: true,
         filled: false,
         border: InputBorder.none,
         enabledBorder: InputBorder.none,
         focusedBorder: InputBorder.none,
-        contentPadding: desktop &&
-                !compact &&
-                MediaQuery.textScalerOf(context).scale(15) <= 20
-            ? const EdgeInsets.fromLTRB(4, 16, 4, 8)
-            : EdgeInsets.symmetric(vertical: fieldInset, horizontal: 4),
+        contentPadding:
+            EdgeInsets.symmetric(vertical: fieldInset, horizontal: 4),
       ),
     );
     return Focus(
@@ -170,9 +186,9 @@ class MozeComposerField extends StatelessWidget {
         // RenderAnimatedSize cannot restart with a zero-duration clock while
         // laying out. Keep the same keyed editor if accessibility changes.
         child: MediaQuery.disableAnimationsOf(context)
-            ? editable
+            ? Center(child: editable)
             : AnimatedSize(
-                alignment: Alignment.bottomCenter,
+                alignment: Alignment.center,
                 duration: MozeMotion.release,
                 curve: Curves.easeOutCubic,
                 child: editable,
@@ -183,64 +199,84 @@ class MozeComposerField extends StatelessWidget {
 }
 
 class MozeComposerActions extends StatelessWidget {
-  const MozeComposerActions({required this.commands, super.key});
+  const MozeComposerActions({
+    required this.commands,
+    this.hideTooltipListenable,
+    super.key,
+  });
 
   final MozeComposerCommands commands;
+  final ValueListenable<bool>? hideTooltipListenable;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return ValueListenableBuilder<TextEditingValue>(
-      valueListenable: commands.controller,
-      builder: (context, value, _) {
-        final draft = commands.hasDraft;
-        final voice = !commands.busy && !draft && commands.onVoice != null;
-        final submitting = commands.canSend;
-        Widget action({required bool stop, required bool mic}) {
-          final handle = stop
-              ? commands.onStop
-              : mic
-                  ? (mozeIsComposing(value) ? null : commands.onVoice)
-                  : submitting
-                      ? commands.submit
-                      : null;
-          return ElasticPress(
-            enabled: handle != null,
-            child: ComposerRoundAction(
-              label: stop
-                  ? mozeT(context, 'Stop', '停止')
+    Widget buildButtons(bool hideTooltips) =>
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: commands.controller,
+          builder: (context, value, _) {
+            final draft = commands.hasDraft;
+            final voice = !commands.busy && !draft && commands.onVoice != null;
+            final submitting = commands.canSend;
+            Widget action({required bool stop, required bool mic}) {
+              final handle = stop
+                  ? commands.onStop
                   : mic
-                      ? mozeT(context, 'Voice input', '语音输入')
-                      : mozeT(context, 'Send', '发送'),
-              onPressed: handle,
-              icon: stop
-                  ? Icons.stop
-                  : mic
-                      ? Icons.mic_none
-                      : Icons.arrow_upward,
-              background: stop
-                  ? context.raisedSurfaceLevel.colorOf(scheme)
-                  : mic
-                      ? Colors.transparent
-                      : scheme.primary,
-              foreground: stop
-                  ? scheme.onSurface
-                  : mic
-                      ? scheme.onSurfaceVariant
-                      : scheme.onPrimary,
-            ),
-          );
-        }
+                      ? (mozeIsComposing(value) ? null : commands.onVoice)
+                      : submitting
+                          ? commands.submit
+                          : null;
+              return ElasticPress(
+                enabled: handle != null,
+                child: ComposerRoundAction(
+                  label: stop
+                      ? mozeT(context, 'Stop', '停止')
+                      : mic
+                          ? mozeT(
+                              context,
+                              'Voice input · hold for continuous voice',
+                              '语音输入 · 长按连续语音',
+                            )
+                          : mozeT(context, 'Send', '发送'),
+                  showTooltip: !hideTooltips,
+                  onPressed: handle,
+                  onLongPress: mic && mozeIsComposing(value) == false
+                      ? commands.onVoiceExpand
+                      : null,
+                  icon: stop
+                      ? Icons.stop
+                      : mic
+                          ? Icons.mic_none
+                          : Icons.arrow_upward,
+                  background: stop
+                      ? context.raisedSurfaceLevel.colorOf(scheme)
+                      : mic
+                          ? Colors.transparent
+                          : scheme.primary,
+                  foreground: stop
+                      ? scheme.onSurface
+                      : mic
+                          ? scheme.onSurfaceVariant
+                          : scheme.onPrimary,
+                ),
+              );
+            }
 
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            action(stop: commands.busy, mic: voice),
-            if (commands.busy && commands.followUp && draft)
-              action(stop: false, mic: false),
-          ],
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                action(stop: commands.busy, mic: voice),
+                if (commands.busy && commands.followUp && draft)
+                  action(stop: false, mic: false),
+              ],
+            );
+          },
         );
-      },
+    final listenable = hideTooltipListenable;
+    if (listenable == null) return buildButtons(false);
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      builder: (context, hidden, _) => buildButtons(hidden),
     );
   }
 }

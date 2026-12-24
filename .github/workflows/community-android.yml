@@ -1,0 +1,146 @@
+name: Android community test
+run-name: Android community ${{ github.run_number }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community-android-test-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
+  MOZE_RUNTIME_PROFILE: "community-byo"
+  NODE_OPTIONS: "--max-old-space-size=4096"
+
+jobs:
+  build:
+    if: github.event.repository.private && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/test/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Require a GitHub-hosted runner
+        run: test "${{ runner.environment }}" = github-hosted
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.4.0'
+          package-manager-cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.local/share/pnpm/store
+          key: pnpm-linux-comm-26.4-${{ hashFiles('upstream/pnpm-lock.yaml') }}
+          restore-keys: pnpm-linux-comm-26.4-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/moze-flutter-3.50.1
+            ~/.pub-cache
+          key: flutter-3.50.1-comm-${{ hashFiles('android/flutter_module/pubspec.lock', 'android/macos_host/pubspec.lock') }}
+          restore-keys: flutter-3.50.1-comm-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-comm-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/build.gradle*', 'android/app/build.gradle.kts', 'android/flutter_module/pubspec.lock') }}
+          restore-keys: gradle-comm-
+      - name: Run Community-specific checks and public inputs bootstrap
+        run: |
+          python3 -B tools/bootstrap-public-inputs.py --fetch
+          make check
+      - name: Prepare Android SDK, NDK 28.2.13676358 and pinned Flutter
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          if [ ! -x "$HOME/moze-flutter-3.50.1/bin/flutter" ]; then
+            rm -rf "$HOME/moze-flutter-3.50.1"
+            git clone -q --depth=1 --branch 3.50.1 https://github.com/flutter/flutter.git "$HOME/moze-flutter-3.50.1"
+          fi
+          test "$(git -C "$HOME/moze-flutter-3.50.1" rev-parse HEAD)" = ae9b586f34a8443573f82ef57c3bf914a908cbf7
+          echo "$HOME/moze-flutter-3.50.1/bin" >> "$GITHUB_PATH"
+          "$HOME/moze-flutter-3.50.1/bin/flutter" precache --android
+      - name: Build Community backend, companion and web fallback
+        run: |
+          (cd upstream && npm install --global pnpm@10.33.0 --ignore-scripts --no-audit --no-fund && pnpm install --frozen-lockfile --ignore-scripts && pnpm build:server && pnpm build:companion)
+          bash scripts/build-community-web.sh
+      - name: Fetch the pinned Community Android Node binary
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: a0ecbacb1e9ab39dfaf8ef668899d21133bb7932
+          path: .node-android
+          persist-credentials: false
+      - name: Verify Community Node 24.22.3 and build terminal helpers
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          node=staged/jniLibs/arm64-v8a/libnode.so
+          mkdir -p "$(dirname "$node")" sources/node
+          zstd -qdc .node-android/libnode.so.zst > "$node"
+          echo "4dac929e9c63306506a1591ac674f811daceb9a40c1762c550972b8ec0d88da3  $node" | sha256sum -c -
+          chmod 755 "$node"
+          bash scripts/build-node-android.sh --verify-only --skip-wrappers
+          curl -fsSL --retry 3 https://nodejs.org/dist/v24.22.3/node-v24.22.3.tar.xz -o "$RUNNER_TEMP/node.tar.xz"
+          echo "48ca3aa8a9b02133356922ef4fc80200e00598c80a4ef446f7c39a459222593d  $RUNNER_TEMP/node.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" -C sources/node node-v24.22.3/deps/npm
+          bash android/scripts/terminal/build.sh
+          bash scripts/build-harnesses-android.sh --assets --no-verify
+      - name: Stage inputs and run Community runtime gate
+        run: |
+          mkdir -p android/app/src/main/assets android/app/src/main/jniLibs/arm64-v8a
+          rsync -a staged/assets/ android/app/src/main/assets/
+          rsync -a staged/jniLibs/arm64-v8a/ android/app/src/main/jniLibs/arm64-v8a/
+          rm -f android/release/community-runtime-lock.json
+          python3 - "$PWD" <<'PY'
+          import hashlib, json, runpy, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          guard = runpy.run_path(str(root / "android/scripts/community-runtime.py"))
+          got = guard["summarize_platform"](root, "android")
+          ev = {
+              "platform": "android",
+              "freshBuild": True,
+              "publishable": False,
+              "profile": "community-byo",
+              "nodeAndroidLibSha256": hashlib.sha256((root / "android/app/src/main/jniLibs/arm64-v8a/libnode.so").read_bytes()).hexdigest(),
+              "expectedInputs": got,
+          }
+          Path("/tmp/ev-android.json").write_text(json.dumps(ev, indent=2, sort_keys=True) + "\n")
+          PY
+          python3 -B android/scripts/community-runtime.py --root . record-candidate android --evidence /tmp/ev-android.json
+          python3 -B android/scripts/community-runtime.py --root . check android
+      - name: Run targeted Community Flutter tests and Kotlin compile
+        run: |
+          (cd android/flutter_module && flutter pub get --enforce-lockfile && flutter test --no-pub --concurrency=1 test/moze_startup_test.dart test/preferences_405_test.dart test/moze_about_release_test.dart test/v060_e2e_friday_demo_test.dart)
+          (cd android && ./gradlew --no-daemon --max-workers=2 -PskipDependencyChecks=true :app:compileDebugKotlin)
+      - name: Assemble unsigned Community Android APK
+        working-directory: android
+        run: ./gradlew --no-daemon --max-workers=2 -PskipDependencyChecks=true -Ptarget-platform=android-arm64 -PmozeReleaseProfile=community-byo :app:assembleRelease
+      - name: Verify APK exclusions, identity and digests
+        run: |
+          mkdir -p artifact
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk artifact/Moze-Community-unsigned.apk
+          cp android/release/community-runtime-lock.json artifact/community-runtime-lock.ci.json
+          python3 -B android/scripts/community-runtime.py archive-exclusion artifact/Moze-Community-unsigned.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging artifact/Moze-Community-unsigned.apk | grep -E '^package:|^sdkVersion|^targetSdkVersion|^launchable-activity|^native-code' > artifact/apk-identity.txt
+          (cd artifact && sha256sum Moze-Community-unsigned.apk > SHA256SUMS && sha256sum -c SHA256SUMS)
+          echo "$GITHUB_SHA" > artifact/source-commit.txt
+      - name: Upload unsigned Community Android artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Moze-Community-Android-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Free disk space before post-cache steps
+        run: |
+          rm -rf "$RUNNER_TEMP/node.tar.xz" sources/node staged upstream/node_modules android/app/build android/flutter_module/build artifact .node-android

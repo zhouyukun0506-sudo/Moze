@@ -78,6 +78,34 @@ def run(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT)
 
 
+COMMUNITY_CORE_APK = {
+    "assets/app/dist-server/index.js",
+    "assets/app/npm/bin/npm-cli.js",
+    "assets/cacert.pem",
+    "lib/arm64-v8a/libnode.so",
+    "lib/arm64-v8a/libmozepty.so",
+    "lib/arm64-v8a/libmozeexec.so",
+    "lib/arm64-v8a/libapp.so",
+    "lib/arm64-v8a/libflutter.so",
+}
+COMMUNITY_MAC_REQUIRED = {
+    "Moze.app/Contents/Resources/server/index.js",
+    "Moze.app/Contents/Resources/companion/src/index.ts",
+}
+COMMUNITY_FORBIDDEN = (
+    "lib/arm64-v8a/libllama_server.so",
+    "Moze.app/Contents/Helpers/llama-server",
+)
+
+
+def community_archives(apk_names, mac_names):
+    names = set(apk_names)
+    require(COMMUNITY_CORE_APK <= names, "missing Community Android core input")
+    require(COMMUNITY_MAC_REQUIRED <= set(mac_names), "missing Community Mac core input")
+    require(not any(path in names or path in mac_names for path in COMMUNITY_FORBIDDEN),
+            "Community candidate must not bundle a local model runtime")
+
+
 def verify(directory, root, version, build):
     require(re.fullmatch(r"\d+\.\d+\.\d+", version) and build > 0, "invalid version/build")
     apk = directory / f"Moze-{version}-Android-arm64.apk"
@@ -100,8 +128,7 @@ def verify(directory, root, version, build):
         info = plistlib.loads(mz.read("Moze.app/Contents/Info.plist"))
         require(info["CFBundleIdentifier"] == "app.moze.macos" and info["CFBundleShortVersionString"] == version and
                 info["CFBundleVersion"] == str(build), "Mac version/build mismatch")
-        require("lib/arm64-v8a/libllama_server.so" in az.namelist() and
-                "Moze.app/Contents/Helpers/llama-server" in mz.namelist(), "missing local model runtime")
+        community_archives(az.namelist(), mz.namelist())
     android_hash = compare_runtime(a, root / "android/app/src/main/assets/app/dist-server")
     mac_hash = compare_runtime(m, root / "upstream/dist-server")
     differences = sorted(k for k in a if a[k] != m.get(k))
@@ -125,8 +152,12 @@ def verify(directory, root, version, build):
         runtime = runpy.run_path(str(Path(__file__).with_name("release-runtime.py")))
         spec = runtime["PAIR"]["pair"](root)
         runtime["PAIR"]["signer_check"](spec, result)
-        runtime["check"](root)
-        result["verifiedContents"] = runtime["artifacts"](root, directory, spec)
+        community = runpy.run_path(str(Path(__file__).with_name("community-runtime.py")))
+        community["lock_for"](root)
+        verified = community["check"](root, "both")
+        community["audit_artifact"](apk)
+        community["audit_artifact"](mac)
+        result["verifiedContents"] = verified
     return result
 
 

@@ -79,6 +79,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     MozeFrontendBridge.shared.install(on: flutterViewController)
 
     super.awakeFromNib()
+    mozeInstallSolidChrome()
     companionWindow.install(on: flutterViewController)
     updateContentMinimum()
     let notifications = NotificationCenter.default
@@ -273,4 +274,21 @@ final class MozeCompanionWindow: NSObject, NSMenuItemValidation {
   }
 
   @objc private func toggleFromMenu() { toggle() }
+}
+
+
+// The titlebar is outside Flutter's contentView. Let AppKit expose a solid
+// window backing here, including when the sidebar draws behind the Flutter
+// view. Leaving the window itself clear produces a fully transparent titlebar.
+extension NSWindow {
+  func mozeInstallSolidChrome() {
+    backgroundColor = NSColor(name: nil) { appearance in
+      if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+        return NSColor(srgbRed: 0.075, green: 0.075, blue: 0.085, alpha: 1)
+      }
+      return NSColor(srgbRed: 0.940, green: 0.934, blue: 0.944, alpha: 1)
+    }
+    titlebarAppearsTransparent = true // Show the solid backing instead of system vibrancy.
+    titlebarSeparatorStyle = .none
+  }
 }

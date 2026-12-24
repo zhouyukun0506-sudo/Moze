@@ -59,4 +59,17 @@ describe("when a turn's end is news", () => {
   it("leaves routine runs to their own rules", () => {
     expect(notice({ awaiting: new Set(["t"]), queued: new Set(["t"]) }).atTurnEnd(turn({ routine: true }))).toBe("notify");
   });
+
+  it("stays quiet when a turn did not succeed for the person, and forgets any owed review done", () => {
+    // A stopped or silent empty turn must never push "done", even with a queued follow-up behind it.
+    const done = notice({ queued: new Set(["t"]) });
+    expect(done.atTurnEnd(turn({ ok: false }))).toBe("quiet");
+    expect(done.owes("t")).toBe(false);
+
+    const held = notice({ awaiting: new Set(["t"]) });
+    held.atTurnEnd(turn());
+    expect(held.owes("t")).toBe(true);
+    expect(held.atTurnEnd(turn({ ok: false }))).toBe("quiet");
+    expect(held.owes("t")).toBe(false);
+  });
 });

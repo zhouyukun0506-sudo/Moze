@@ -195,12 +195,21 @@ class ShellDisplayDaemon {
                 }
             }
             "launch" -> {
-                val target = parts.getOrNull(1) ?: ""
-                if (target.isBlank()) {
+                val target = parts.getOrNull(1)?.trim() ?: ""
+                if (target.isEmpty()) {
                     writeLine(output, "ERR package required")
+                } else if (!AutomationPolicy.validPackageName(target)) {
+                    writeLine(output, "ERR invalid package name")
                 } else {
-                    val result = shell("am start --display $displayId $(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $target 2>/dev/null | tail -1)")
-                    writeLine(output, if (result.contains("Error") || result.isBlank()) "ERR $result" else "OK launched")
+                    val component = resolveLauncherComponent(target)
+                    if (component == null) {
+                        writeLine(output, "ERR no launchable activity for $target")
+                    } else {
+                        val result = exec(
+                            "/system/bin/am", "start", "--display", displayId.toString(), component,
+                        )
+                        writeLine(output, if (result.contains("Error") || result.isBlank()) "ERR ${result.trim()}" else "OK launched")
+                    }
                 }
             }
             "tap" -> {
@@ -208,7 +217,7 @@ class ShellDisplayDaemon {
                 val y = parts.getOrNull(2)?.toFloatOrNull()
                 if (x == null || y == null) writeLine(output, "ERR x y required")
                 else {
-                    shell("input -d $displayId tap ${x.toInt()} ${y.toInt()}")
+                    exec("/system/bin/input", "-d", displayId.toString(), "tap", x.toInt().toString(), y.toInt().toString())
                     writeLine(output, "OK tapped")
                 }
             }
@@ -217,11 +226,14 @@ class ShellDisplayDaemon {
                 val y1 = parts.getOrNull(2)?.toIntOrNull()
                 val x2 = parts.getOrNull(3)?.toIntOrNull()
                 val y2 = parts.getOrNull(4)?.toIntOrNull()
-                val duration = parts.getOrNull(5)?.toIntOrNull() ?: 300
+                val duration = (parts.getOrNull(5)?.toIntOrNull() ?: 300).coerceIn(1, 60_000)
                 if (x1 == null || y1 == null || x2 == null || y2 == null) {
                     writeLine(output, "ERR x1 y1 x2 y2 required")
                 } else {
-                    shell("input -d $displayId swipe $x1 $y1 $x2 $y2 $duration")
+                    exec(
+                        "/system/bin/input", "-d", displayId.toString(), "swipe",
+                        x1.toString(), y1.toString(), x2.toString(), y2.toString(), duration.toString(),
+                    )
                     writeLine(output, "OK swiped")
                 }
             }
@@ -229,7 +241,7 @@ class ShellDisplayDaemon {
                 val code = parts.getOrNull(1)?.toIntOrNull() ?: -1
                 if (code <= 0) writeLine(output, "ERR keycode required")
                 else {
-                    shell("input -d $displayId keyevent $code")
+                    exec("/system/bin/input", "-d", displayId.toString(), "keyevent", code.toString())
                     writeLine(output, "OK keyed")
                 }
             }
@@ -237,7 +249,8 @@ class ShellDisplayDaemon {
                 val text = parts.drop(1).joinToString(" ")
                 if (text.isBlank()) writeLine(output, "ERR text required")
                 else {
-                    shell("input -d $displayId text '${text.replace("'", "'\\''")}'")
+                    // Array argument, never a shell: text is passed verbatim as one argv entry.
+                    exec("/system/bin/input", "-d", displayId.toString(), "text", text)
                     writeLine(output, "OK typed")
                 }
             }
@@ -245,10 +258,18 @@ class ShellDisplayDaemon {
                 // Bring the current top app of the virtual display onto the
                 // main screen (display 0) without closing anything.
                 val top = topPackage()
-                if (top.isBlank()) writeLine(output, "ERR no app on the virtual display")
-                else {
-                    shell("am start --display 0 $(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $top 2>/dev/null | tail -1)")
-                    writeLine(output, "OK brought $top")
+                if (top.isBlank()) {
+                    writeLine(output, "ERR no app on the virtual display")
+                } else if (!AutomationPolicy.validPackageName(top)) {
+                    writeLine(output, "ERR invalid top package")
+                } else {
+                    val component = resolveLauncherComponent(top)
+                    if (component == null) {
+                        writeLine(output, "ERR no launchable activity for $top")
+                    } else {
+                        exec("/system/bin/am", "start", "--display", "0", component)
+                        writeLine(output, "OK brought $top")
+                    }
                 }
             }
             "close" -> {
@@ -310,23 +331,46 @@ class ShellDisplayDaemon {
         }
     }
 
+    /** Resolves a strict package name to its launcher component without a shell. */
+    private fun resolveLauncherComponent(pkg: String): String? {
+        if (!AutomationPolicy.validPackageName(pkg)) return null
+        val result = exec(
+            "/system/bin/cmd", "package", "resolve-activity", "--brief",
+            "-c", "android.intent.category.LAUNCHER", pkg,
+        )
+        val component = result.lineSequence()
+            .map { it.trim() }
+            .lastOrNull { it.isNotBlank() && !it.startsWith("No activity") && it.contains("/") }
+            ?: return null
+        return component.takeIf { Regex("^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$").matches(it) }
+    }
+
     /** Best-effort foreground package of the virtual display. */
     private fun topPackage(): String {
         return try {
-            val result = shell("dumpsys activity activities --display $displayId | grep -m1 'topResumedActivity' || dumpsys activity activities | grep -m1 'mResumedActivity'")
-            Regex("([a-zA-Z0-9_.]+)/").find(result)?.groupValues?.get(1) ?: ""
+            val result = exec("/system/bin/dumpsys", "activity", "activities", "--display", displayId.toString())
+            val preferred = result.lineSequence().firstOrNull { it.contains("topResumedActivity") }
+                ?: result.lineSequence().firstOrNull { it.contains("mResumedActivity") }
+                ?: result.lineSequence().firstOrNull { it.contains("ResumedActivity") }
+                ?: return ""
+            Regex("([a-zA-Z0-9_.]+)/").find(preferred)?.groupValues?.get(1)?.takeIf(AutomationPolicy::validPackageName) ?: ""
         } catch (t: Throwable) {
             ""
         }
     }
 
-    private fun shell(command: String): String = try {
-        val process = ProcessBuilder("/system/bin/sh", "-c", command)
+    /** Runs a system tool directly with argv (no shell interpretation). */
+    private fun exec(vararg argv: String): String = try {
+        val process = ProcessBuilder(*argv)
             .redirectErrorStream(true)
             .start()
         val out = process.inputStream.readBytes().toString(Charsets.UTF_8)
-        process.waitFor()
-        out
+        if (!process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            ""
+        } else {
+            out
+        }
     } catch (t: Throwable) {
         ""
     }

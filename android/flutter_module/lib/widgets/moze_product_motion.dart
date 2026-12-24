@@ -1,6 +1,67 @@
+import 'dart:math' as math;
+import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 import '../predictive_back.dart';
 import 'moze_appearance.dart';
+
+const double kMozeMessageArrivalRise = 28.0;
+
+/// M3 Expressive physics tokens (mass = 1): spatial springs may overshoot,
+/// effects springs are critically damped (no overshoot).
+class MozeSprings {
+  const MozeSprings._(this.zeta, this.stiffness, this.settleMs);
+
+  final double zeta;
+  final double stiffness;
+  final double settleMs;
+
+  SpringDescription get description => SpringDescription(
+        mass: 1,
+        stiffness: stiffness,
+        damping: 2 * zeta * math.sqrt(stiffness),
+      );
+
+  static const fastSpatial = MozeSprings._(0.6, 800, 420);
+  static const sheetSpatial = MozeSprings._(0.7, 700, 320);
+  static const defaultSpatial = MozeSprings._(0.8, 380, 475);
+  static const slowSpatial = MozeSprings._(0.8, 200, 655);
+  static const fastEffects = MozeSprings._(1.0, 3800, 149);
+  static const defaultEffects = MozeSprings._(1.0, 1600, 230);
+}
+
+/// Exact damped-harmonic spring curve sampled once from a SpringSimulation.
+class MozeSpringCurve extends Curve {
+  const MozeSpringCurve._(this.samples, this.period);
+
+  factory MozeSpringCurve.fromSpring(MozeSprings spec) {
+    final spring = SpringDescription(
+      mass: 1,
+      stiffness: spec.stiffness,
+      damping: 2 * spec.zeta * math.sqrt(spec.stiffness),
+    );
+    final sim = SpringSimulation(spring, 0, 1, 0);
+    final seconds = spec.settleMs / 1000.0;
+    const n = 128;
+    final vals = List<double>.generate(n + 1, (i) {
+      if (i == n) return 1.0;
+      return sim.x(seconds * i / n);
+    }, growable: false);
+    return MozeSpringCurve._(vals, seconds);
+  }
+
+  final List<double> samples;
+  final double period;
+
+  @override
+  double transformInternal(double t) {
+    if (t <= 0) return samples.first;
+    if (t >= 1) return samples.last;
+    final pos = t * (samples.length - 1);
+    final i = pos.floor();
+    final frac = pos - i;
+    return samples[i] + (samples[i + 1] - samples[i]) * frac;
+  }
+}
 
 /// Small, platform-independent transitions. Keep native route gestures and
 /// menu positioning: style their clocks, not their navigation behavior.
@@ -10,14 +71,34 @@ abstract final class MozeMotion {
   static const enter = Duration(milliseconds: 180);
   static const exit = Duration(milliseconds: 140);
 
+  static final Curve spatialCurve =
+      MozeSpringCurve.fromSpring(MozeSprings.defaultSpatial);
+  static final Curve springySpatialCurve =
+      MozeSpringCurve.fromSpring(MozeSprings.fastSpatial);
+  static final Curve sheetSpringCurve =
+      MozeSpringCurve.fromSpring(MozeSprings.sheetSpatial);
+  static final Curve effectsCurve =
+      MozeSpringCurve.fromSpring(MozeSprings.defaultEffects);
+  static const Curve snapCurve = Cubic(0.16, 1.0, 0.3, 1.0);
+
   static AnimationStyle style(BuildContext context) =>
       MediaQuery.disableAnimationsOf(context)
           ? AnimationStyle.noAnimation
           : const AnimationStyle(
               duration: enter,
               reverseDuration: exit,
-              curve: Curves.easeOutCubic,
+              curve: snapCurve,
               reverseCurve: Curves.easeOutCubic,
+            );
+
+  static AnimationStyle sheetStyle(BuildContext context) =>
+      MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : AnimationStyle(
+              duration: const Duration(milliseconds: 280),
+              reverseDuration: const Duration(milliseconds: 180),
+              curve: sheetSpringCurve,
+              reverseCurve: Curves.easeInCubic,
             );
 }
 
@@ -204,7 +285,11 @@ class _MozeTabStackState extends State<MozeTabStack>
       return;
     }
     if (next == _target) return;
-    final direction = !MozeAppearanceScope.of(context).slide ? 0.0 : widget.index < oldWidget.index ? -1.0 : 1.0;
+    final direction = !MozeAppearanceScope.of(context).slide
+        ? 0.0
+        : widget.index < oldWidget.index
+            ? -1.0
+            : 1.0;
     final p = Curves.easeOutCubic.transform(_clock.value);
     final poses = <Object, _Pose>{};
     if (p == 1) {
@@ -263,6 +348,7 @@ class _MozeTabStackState extends State<MozeTabStack>
           ? null
           : context.findAncestorStateOfType<PredictiveBackStepState>();
       final drag = reduced ? 0.0 : progress;
+      final gestureTracking = owner?.isTrackingGesture ?? false;
       final direction = owner?.edgeSign ?? 1;
       final exit = owner?.departure ?? 0.0;
       final stack = AnimatedBuilder(
@@ -330,7 +416,7 @@ class _MozeTabStackState extends State<MozeTabStack>
             if (!shown) inactive[id] = children.last;
           }
           return AbsorbPointer(
-            absorbing: !interactive || drag > 0,
+            absorbing: !interactive || gestureTracking,
             child: Stack(fit: StackFit.expand, children: children),
           );
         },
@@ -490,7 +576,8 @@ class _MozeMessageArrivalState extends State<MozeMessageArrival>
     super.didChangeDependencies();
     final reduced = MediaQuery.disableAnimationsOf(context);
     if (!_initialized && widget.animate && !reduced) {
-      _clock = AnimationController(vsync: this, duration: MozeMotion.enter)
+      _clock = AnimationController(
+          vsync: this, duration: const Duration(milliseconds: 360))
         ..forward();
     } else if (reduced && _clock != null && !_clock!.isCompleted) {
       _clock!.value = 1;
@@ -508,13 +595,19 @@ class _MozeMessageArrivalState extends State<MozeMessageArrival>
   Widget build(BuildContext context) {
     final animation = _clock;
     if (animation == null) return widget.child;
+    const fadeCurve = Interval(0, 0.42, curve: Curves.easeOut);
     return AnimatedBuilder(
       animation: animation,
       child: widget.child,
       builder: (_, child) {
-        final p = Curves.easeOutCubic.transform(animation.value);
-        return Transform.translate(
-            offset: Offset(0, 5 * (1 - p)), child: child);
+        final p = MozeMotion.springySpatialCurve.transform(animation.value);
+        return Opacity(
+          opacity: fadeCurve.transform(animation.value).clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset(0, kMozeMessageArrivalRise * (1 - p)),
+            child: child,
+          ),
+        );
       },
     );
   }

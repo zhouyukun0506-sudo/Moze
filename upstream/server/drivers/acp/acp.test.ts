@@ -1589,7 +1589,7 @@ describe("ACP turns (fake CLI)", () => {
     await instance.adapter.sendTurn({ threadId: "t-schema-refusal", text: "go" });
     expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false });
     expect(recorder.events.find((event) => event.type === "runtime.error")).toMatchObject({
-      message: "Kimi refused this turn as an invalid request because the input schema of one of this bot's tools is too large, so nothing ran. "
+      message: "Kimi Code refused this turn as an invalid request because the input schema of one of this bot's tools is too large, so nothing ran. "
         + "Turn off the MCP server or app that tool comes from for this bot, or switch the bot to another AI.",
     });
   });

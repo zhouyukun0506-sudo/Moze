@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import '../core/moze_bridge.dart';
+import '../core/moze_diagnostics_log.dart';
+
+export 'moze_delivery_status.dart';
 
 typedef PhoneDeliveryRequest = Future<Map<String, Object?>> Function(
   String kind,
@@ -13,6 +16,41 @@ enum PhoneDeliveryState { delivered, pending, refused }
 class PhoneDeliveryException implements Exception {
   const PhoneDeliveryException({required this.retryable});
   final bool retryable;
+}
+
+/// The answer to "did an earlier attempt with this sendId reach the peer?"
+/// [unknown] means the endpoint could not verify it (an older host or a
+/// network failure); callers must keep the item pending instead of resending.
+enum PhoneVerificationOutcome { confirmed, absent, unknown, conflict }
+
+class PhoneVerificationResult {
+  const PhoneVerificationResult.confirmed({this.messageId})
+      : outcome = PhoneVerificationOutcome.confirmed;
+  const PhoneVerificationResult.absent()
+      : outcome = PhoneVerificationOutcome.absent,
+        messageId = null;
+  const PhoneVerificationResult.unknown()
+      : outcome = PhoneVerificationOutcome.unknown,
+        messageId = null;
+  const PhoneVerificationResult.conflict()
+      : outcome = PhoneVerificationOutcome.conflict,
+        messageId = null;
+  final PhoneVerificationOutcome outcome;
+  final String? messageId;
+}
+
+typedef PhoneDeliveryVerify = Future<PhoneVerificationResult> Function(
+  String kind,
+  Map<String, Object?> item,
+);
+
+enum PhoneCancelOutcome { cancelled, notFound, notCancellable, failed, closed }
+
+class PhoneCancelResult {
+  const PhoneCancelResult(this.outcome, {this.text, this.messageId});
+  final PhoneCancelOutcome outcome;
+  final String? text;
+  final String? messageId;
 }
 
 /// Opaque key for the server's existing sendId ledger. A new lease or relay
@@ -71,6 +109,14 @@ class PhoneDeliveryQueue {
       _items.where((row) => row['blocked'] == true).firstOrNull?['text']
           as String?;
   String? get storageId => _storageId;
+  List<Map<String, Object?>> get items => List.unmodifiable([
+        for (final row in _items) Map<String, Object?>.unmodifiable(row),
+      ]);
+  Map<String, Object?>? item(String sendId) =>
+      _items.where((row) => row['id'] == sendId).firstOrNull;
+  String? get pendingMessageId => _items
+      .where((row) => row['kind'] == 'chat.send' && row['blocked'] != true)
+      .firstOrNull?['id'] as String?;
   Map<String, String> get scope => Map.unmodifiable(_scope);
   int get _now => DateTime.now().millisecondsSinceEpoch;
   static bool _validText(Object? value) =>
@@ -198,15 +244,20 @@ class PhoneDeliveryQueue {
     });
   }
 
-  Future<PhoneDeliveryState> send(String text, PhoneDeliveryRequest request) =>
-      _append('chat.send', text, null, request);
+  Future<PhoneDeliveryState> send(String text, PhoneDeliveryRequest request,
+          {PhoneDeliveryVerify? verify,
+          void Function(String sendId, String? messageId)? onConfirmed}) =>
+      _append('chat.send', text, null, request,
+          verify: verify, onConfirmed: onConfirmed);
 
   Future<PhoneDeliveryState> draft(
           String text, String expectedDraft, PhoneDeliveryRequest request) =>
       _append('chat.draft', text, expectedDraft, request);
 
   Future<PhoneDeliveryState> _append(String kind, String text, String? expected,
-          PhoneDeliveryRequest request) =>
+          PhoneDeliveryRequest request,
+          {PhoneDeliveryVerify? verify,
+          void Function(String sendId, String? messageId)? onConfirmed}) =>
       _locked(() async {
         if (_closed ||
             _retired.containsKey(_key) ||
@@ -223,6 +274,7 @@ class PhoneDeliveryQueue {
             return PhoneDeliveryState.refused;
           }
           final previous = _items.lastOrNull;
+          String? freshId;
           // A repeated tap on an unresolved send or save must not append a new
           // server ID. A repeated send after a confirmed receipt is a new action.
           if (previous == null ||
@@ -249,28 +301,84 @@ class PhoneDeliveryQueue {
               entry['expectedDraft'] = previous!['text'];
             }
             await _save([..._items, entry]);
+            freshId = entry['id'] as String;
           }
-          return await _drain(request);
+          return await _drain(request,
+              verify: verify, onConfirmed: onConfirmed, freshId: freshId);
         } catch (_) {
           // A rejected write must leave the editor intact.
           return PhoneDeliveryState.refused;
         }
       });
 
-  Future<PhoneDeliveryState> flush(PhoneDeliveryRequest request) =>
+  Future<PhoneDeliveryState> flush(PhoneDeliveryRequest request,
+          {PhoneDeliveryVerify? verify,
+          void Function(String sendId, String? messageId)? onConfirmed}) =>
       _locked(() async {
         if (_closed || _retired.containsKey(_key)) {
           return PhoneDeliveryState.refused;
         }
         try {
           await _load();
-          return await _drain(request);
+          return await _drain(request, verify: verify, onConfirmed: onConfirmed);
         } catch (_) {
           return PhoneDeliveryState.refused;
         }
       });
 
-  Future<PhoneDeliveryState> _drain(PhoneDeliveryRequest request) async {
+  /// Removes one message that has not left this phone and returns its text so
+  /// the caller may restore a draft. Serialized with delivery: a racing receipt
+  /// either wins (the item is already gone) or leaves the item cancellable.
+  Future<PhoneCancelResult> cancelPending(String sendId) => _locked(() async {
+        if (_closed || _retired.containsKey(_key)) {
+          return const PhoneCancelResult(PhoneCancelOutcome.closed);
+        }
+        try {
+          await _load();
+        } catch (_) {
+          return const PhoneCancelResult(PhoneCancelOutcome.failed);
+        }
+        final index = _items.indexWhere((row) => row['id'] == sendId);
+        if (index == -1) {
+          return const PhoneCancelResult(PhoneCancelOutcome.notFound);
+        }
+        final first = _items[index];
+        if (first['kind'] != 'chat.send' || first['blocked'] == true) {
+          return PhoneCancelResult(PhoneCancelOutcome.notCancellable,
+              text: first['text'] as String?);
+        }
+        final next = [..._items]..removeAt(index);
+        try {
+          await _save(next);
+        } catch (_) {
+          return const PhoneCancelResult(PhoneCancelOutcome.failed);
+        }
+        return PhoneCancelResult(PhoneCancelOutcome.cancelled,
+            text: first['text'] as String);
+      });
+
+  /// Removes an item already present in the server transcript (a real receipt)
+  /// without issuing any network request.
+  Future<bool> resolveConfirmed(String sendId) => _locked(() async {
+        if (_closed || _retired.containsKey(_key)) return false;
+        try {
+          await _load();
+        } catch (_) {
+          return false;
+        }
+        if (!_items.any((row) => row['id'] == sendId)) return false;
+        try {
+          await _save(_items.where((row) => row['id'] != sendId).toList());
+          return true;
+        } catch (_) {
+          return false;
+        }
+      });
+
+  Future<PhoneDeliveryState> _drain(PhoneDeliveryRequest request,
+      {PhoneDeliveryVerify? verify,
+      void Function(String sendId, String? messageId)? onConfirmed,
+      String? freshId}) async {
     while (_items.isNotEmpty) {
       if (_closed || _retired.containsKey(_key)) {
         return PhoneDeliveryState.refused;
@@ -280,6 +388,42 @@ class PhoneDeliveryQueue {
       final age = _now - (first['created'] as int);
       bool acked = false;
       if (age >= 0 && age < const Duration(hours: 24).inMilliseconds) {
+        if (first['kind'] == 'chat.send' &&
+            verify != null &&
+            first['id'] != freshId) {
+          PhoneVerificationResult check;
+          try {
+            check = await verify('chat.send', Map<String, Object?>.unmodifiable(first));
+          } catch (_) {
+            check = const PhoneVerificationResult.unknown();
+          }
+          if (_closed || _retired.containsKey(_key)) {
+            return PhoneDeliveryState.refused;
+          }
+          if (check.outcome == PhoneVerificationOutcome.confirmed) {
+            try {
+              await _save(_items.skip(1).toList());
+            } catch (_) {
+              return PhoneDeliveryState.pending;
+            }
+            onConfirmed?.call(first['id'] as String, check.messageId);
+            continue;
+          }
+          if (check.outcome == PhoneVerificationOutcome.conflict) {
+            try {
+              await _save([
+                {...first, 'blocked': true},
+                ..._items.skip(1)
+              ]);
+            } catch (_) {
+              return PhoneDeliveryState.pending;
+            }
+            return PhoneDeliveryState.refused;
+          }
+          if (check.outcome == PhoneVerificationOutcome.unknown) {
+            return PhoneDeliveryState.pending;
+          }
+        }
         final kind = first['kind'] as String;
         try {
           if (kind == 'chat.send' &&
@@ -302,8 +446,9 @@ class PhoneDeliveryQueue {
           if (err.retryable) return PhoneDeliveryState.pending;
         } on TimeoutException {
           return PhoneDeliveryState.pending;
-        } catch (_) {
+        } catch (e, st) {
           // A malformed receipt or unknown exception is not proof of an outage.
+          mozeLog.warn('phone_delivery_queue', 'caught exception in phone_delivery_queue.containsKey', e, st);
         }
       }
       if (!acked) {

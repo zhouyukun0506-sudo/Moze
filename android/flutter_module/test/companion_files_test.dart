@@ -60,6 +60,9 @@ void main() {
         return {'bytes': 4096, 'total': 8192};
       case 'cancelCompanionFile':
         return null;
+      case 'getWidgetState':
+      case 'saveWidgetState':
+        return null;
       default:
         return transfer(call);
     }
@@ -233,8 +236,13 @@ void main() {
     expect(find.textContaining('Downloads/Moze'), findsWidgets);
     await t.tap(find.byKey(const ValueKey('confirm-mac-upload')));
     await t.pumpAndSettle();
-    expect(calls.singleWhere((c) => c.method == 'uploadDesktopFile').arguments,
-        {'id': 'mac-1', 'handle': 'selected-file'});
+    final uploadArgs =
+        calls.singleWhere((c) => c.method == 'uploadDesktopFile').arguments as Map;
+    expect(uploadArgs['id'], 'mac-1');
+    expect(uploadArgs['handle'], 'selected-file');
+    expect(uploadArgs['workspace'], 'local');
+    expect(uploadArgs['transferId'],
+        matches(RegExp(r'^tx_[0-9a-f]{24}$')));
     expect(find.textContaining('copy (1).pdf'), findsOneWidget);
   });
 }

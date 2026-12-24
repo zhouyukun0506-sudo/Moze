@@ -2,6 +2,7 @@ import 'moze_appearance.dart';
 import 'package:fl_clash/ui/navigation_dock.dart' as fl;
 import 'package:fl_clash/ui/icons/icons.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icon.dart';
@@ -9,7 +10,7 @@ import '../moze_assets.dart';
 
 class ElasticPress extends StatefulWidget {
   const ElasticPress(
-      {required this.child, this.scale = .975, this.enabled, super.key});
+      {required this.child, this.scale = .90, this.enabled, super.key});
   final Widget child;
   final double scale;
   final bool? enabled;
@@ -23,10 +24,15 @@ class _ElasticPressState extends State<ElasticPress> {
     if (widget.child is ElasticPress) return widget.child;
     // Keep the same subtree when reduced motion or a command's availability
     // changes: swapping a button's parent drops focus and recognizer state.
-    return fl.ElasticPress(
-      enabled: _isEnabled && !MediaQuery.disableAnimationsOf(context),
-      pressedScale: widget.scale,
-      child: widget.child,
+    final active = _isEnabled && !MediaQuery.disableAnimationsOf(context);
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: active ? (_) => HapticFeedback.selectionClick() : null,
+      child: fl.ElasticPress(
+        enabled: active,
+        pressedScale: widget.scale,
+        child: widget.child,
+      ),
     );
   }
 
@@ -120,19 +126,27 @@ class _FloatingDockState extends State<FloatingDock> {
   @override
   Widget build(BuildContext context) {
     assert(widget.labels.length == widget.icons.length);
+    void handleSelected(int i) {
+      widget.onSelected(i);
+    }
+
     if (!MozeAppearanceScope.of(context).floating) {
       return NavigationBar(
         selectedIndex: widget.selectedIndex,
-        onDestinationSelected: widget.onSelected,
-        destinations: List.generate(widget.labels.length, (i) => NavigationDestination(
-          icon: AppIcon(widget.icons[i].$1), selectedIcon: AppIcon(widget.icons[i].$2), label: widget.labels[i],
-        )),
+        onDestinationSelected: handleSelected,
+        destinations: List.generate(
+            widget.labels.length,
+            (i) => NavigationDestination(
+                  icon: AppIcon(widget.icons[i].$1),
+                  selectedIcon: AppIcon(widget.icons[i].$2),
+                  label: widget.labels[i],
+                )),
       );
     }
     return fl.NavigationDock(
       destinations: List.generate(widget.labels.length, _destination),
       selectedIndex: widget.selectedIndex,
-      onSelected: widget.onSelected,
+      onSelected: handleSelected,
     );
   }
 }

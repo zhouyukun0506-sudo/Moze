@@ -94,31 +94,66 @@ void main() {
   testWidgets('assistant access follows one explicit target and can be revoked',
       (tester) async {
     final grants = <Object?>[];
+    final writes = <Map<Object?, Object?>>[];
+    final connections = <Map<String, Object?>>[
+      for (final id in ['A', 'B'])
+        {
+          'id': id,
+          'label': id,
+          'pairedAt': 10,
+          'state': 'connected',
+          'online': true,
+          'tls': true,
+          'revoked': false,
+          'paired': true,
+          'assistantEnabled': false,
+        },
+    ];
     await pumpPage(tester, (call) async {
       if (call.method == 'setAssistantMac') {
-        grants.add((call.arguments as Map)['id']);
+        final args = Map<Object?, Object?>.from(call.arguments as Map);
+        writes.add(args);
+        grants.add(args['id']);
+        for (final row in connections) {
+          row['assistantEnabled'] = args['id'] == row['id'];
+        }
         return null;
       }
       return switch (call.method) {
+        'getActiveWorkspace' => {'mode': 'local', 'workspaceEpoch': 7},
         'getRemoteControlState' => {'supported': true, 'installed': false},
         'getPhoneAccessState' => {'supported': false, 'enabled': false},
         'getPairingOffers' => {'host': '', 'offers': []},
-        'getComputerConnections' => [
-          for (final id in ['A', 'B']) {'id': id, 'label': id, 'online': true},
-        ],
+        'getComputerConnections' => connections,
         _ => null,
       };
     });
     Finder toggle(String id) => find.byKey(ValueKey('assistant-mac-$id'));
-    expect(grants, isEmpty);
-    for (final id in ['A', 'B', 'B']) {
+    Future<void> flip(String id) async {
       await tester.ensureVisible(toggle(id));
       await tester.pumpAndSettle();
       await tester.tap(toggle(id));
       await tester.pumpAndSettle();
-      if (id == 'B') expect(tester.widget<SwitchListTile>(toggle('A')).value, isFalse);
+      expect(find.byKey(const ValueKey('compute-confirm')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('compute-confirm')));
+      await tester.pumpAndSettle();
     }
+
+    expect(grants, isEmpty);
+    await flip('A');
+    expect(tester.widget<SwitchListTile>(toggle('A')).value, isTrue);
+    await flip('B');
+    expect(tester.widget<SwitchListTile>(toggle('A')).value, isFalse);
+    expect(tester.widget<SwitchListTile>(toggle('B')).value, isTrue);
+    await flip('B');
+    expect(tester.widget<SwitchListTile>(toggle('A')).value, isFalse);
+    expect(tester.widget<SwitchListTile>(toggle('B')).value, isFalse);
     expect(grants, ['A', 'B', null]);
+    expect(writes, [
+      {'id': 'A', 'guarded': true, 'expectedMacId': null, 'workspaceEpoch': 7},
+      {'id': 'B', 'guarded': true, 'expectedMacId': 'A', 'workspaceEpoch': 7},
+      {'id': null, 'guarded': true, 'expectedMacId': 'B', 'workspaceEpoch': 7},
+    ]);
   });
 
   testWidgets('scan flow redeems only the scanned official Companion URI',

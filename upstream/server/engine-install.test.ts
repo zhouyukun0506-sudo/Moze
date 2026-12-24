@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { StandaloneRelease } from "./contracts.ts";
-import { enginesBinDir, enginesPrefix, installNpmEngine, npmPackageOf, registerEnginesBinDir, serverInstallFor, standaloneEnginePath } from "./engine-install.ts";
+import { enginesBinDir, enginesPrefix, installNpmEngine, npmPackageOf, publicMirrorOverride, registerEnginesBinDir, serverInstallFor, standaloneEnginePath } from "./engine-install.ts";
 import { standaloneEngineDir, standalonePlatformKey } from "./engine-standalone.ts";
 import { augmentedPath, findCliCandidates, registerPathDir, resetPathCacheForTests } from "./env-path.ts";
 import { removeTempDir } from "./testing/cleanup.ts";
@@ -256,5 +256,28 @@ describe("PATH for an engine the app can install itself", () => {
     const path = [npm, "/home/ada/.local/bin", "/usr/bin", "/data/tools/standalone/opencode/bin"].join(delimiter);
     expect(standaloneEnginePath(path, "/data").split(delimiter)).toEqual(["/home/ada/.local/bin", "/usr/bin", "/data/tools/standalone/opencode/bin", npm]);
     expect(standaloneEnginePath(["/usr/bin", "/bin"].join(delimiter), "/data")).toBe(["/usr/bin", "/bin"].join(delimiter));
+  });
+});
+
+describe("Kimi managed npm install flags and mirror choice", () => {
+  const { ctx, calls } = useFakeNpm();
+
+  it("passes --ignore-scripts when requested so vendor PATH takeover cannot run", async () => {
+    await installNpmEngine("fake-engine", { baseDir: ctx.base, cli: "fakebin", ignoreScripts: true });
+    expect(calls()).toHaveLength(1);
+    expect(calls()[0]!.args).toContain("--ignore-scripts");
+  });
+
+  it("keeps --allow-scripts default untouched for engines that need install scripts", async () => {
+    await installNpmEngine("fake-engine", { baseDir: ctx.base, cli: "fakebin" });
+    expect(calls()[0]!.args).not.toContain("--ignore-scripts");
+  });
+
+  it("only replaces the default npmjs registry and respects custom registries and env overrides", () => {
+    expect(publicMirrorOverride("https://registry.npmjs.org/")).toBe("https://registry.npmmirror.com");
+    expect(publicMirrorOverride("https://registry.npmjs.org")).toBe("https://registry.npmmirror.com");
+    expect(publicMirrorOverride("")).toBe("https://registry.npmmirror.com");
+    expect(publicMirrorOverride("https://registry.corp.example.com/")).toBeUndefined();
+    expect(publicMirrorOverride("https://registry.npmjs.org/", "https://mirror.example.test/")).toBe("https://mirror.example.test/");
   });
 });

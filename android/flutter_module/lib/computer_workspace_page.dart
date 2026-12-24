@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -11,11 +10,16 @@ import 'design_system/moze_style.dart';
 
 import 'app_icon.dart';
 import 'companion_files.dart';
+import 'device_contact.dart';
 import 'android_window.dart';
+import 'connection_preflight.dart';
+import 'connection_retry.dart';
 import 'fusion_tile.dart';
 import 'features/iui/iui_card.dart';
 import 'moze_selectable_text.dart';
 import 'remote_desktop_page.dart';
+import 'widgets/moze_connection_preflight.dart';
+import 'widgets/moze_device_contact.dart';
 import 'widgets/moze_remote_theme_guard.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
@@ -41,6 +45,7 @@ class ComputerWorkspacePage extends StatefulWidget {
     required this.computer,
     this.embedded = false,
     this.renderMarkdown,
+    this.autoRetryOnTransient = false,
     super.key,
   });
 
@@ -48,12 +53,18 @@ class ComputerWorkspacePage extends StatefulWidget {
   final bool embedded;
   final Widget Function(String text)? renderMarkdown;
 
+  /// Production pages may retry transient read failures with bounded backoff.
+  /// Tests and offline previews keep this off unless they inject a scheduler.
+  final bool autoRetryOnTransient;
+
   @override
   State<ComputerWorkspacePage> createState() => _ComputerWorkspacePageState();
 }
 
-class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
+class _ComputerWorkspacePageState extends State<ComputerWorkspacePage>
+    with WidgetsBindingObserver {
   final TextEditingController _title = TextEditingController();
+  late final MozeConnectionRetryCoordinator _retry = MozeConnectionRetryCoordinator();
   Map<String, Object?> _workspace = const {};
   Map<String, Object?> _desktop = const {};
   bool _loading = true;
@@ -69,6 +80,35 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
   int _visit = 0;
 
   String get _computerId => '${widget.computer['id'] ?? ''}';
+  String get _retryKey => 'computer:$_computerId';
+
+  MozeConnectionResult _outcomeForFailure(String? code, String? message) {
+    if (code == null) return MozeConnectionResult.confirmed;
+    final c = code.toLowerCase();
+    final m = message ?? '';
+    if (c.contains('revoked') ||
+        c.contains('expired') ||
+        c.contains('unpaired')) {
+      return MozeConnectionResult.revoked;
+    }
+    if (m.contains('安全证书') || m.toLowerCase().contains('certificate')) {
+      return MozeConnectionResult.identityMismatch;
+    }
+    if (c.contains('permission') || m.contains('拒绝')) {
+      return MozeConnectionResult.permissionDenied;
+    }
+    if (c.contains('unsupported') || c.contains('too_old')) {
+      return MozeConnectionResult.unsupported;
+    }
+    return MozeConnectionResult.transient;
+  }
+
+  Future<MozeConnectionResult> _retryAttempt() async {
+    if (!mounted) return MozeConnectionResult.revoked;
+    await _load(fromRetry: true);
+    if (!mounted) return MozeConnectionResult.revoked;
+    return _outcomeForFailure(_errorCode, _errorText);
+  }
   String get _label => '${widget.computer['label'] ?? widget.computer['serverName'] ?? 'Mac'}';
   List<Map<String, Object?>> get _bots => _maps(_workspace['bots']);
   List<Map<String, Object?>> get _threads => _maps(_workspace['threads']);
@@ -77,7 +117,23 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
   @override
   void initState() {
     super.initState();
+    if (widget.autoRetryOnTransient) {
+      WidgetsBinding.instance.addObserver(this);
+    }
     unawaited(_load());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!widget.autoRetryOnTransient) return;
+    if (state == AppLifecycleState.resumed) {
+      _retry
+        ..onForeground()
+        ..onNetworkAvailable();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _retry.onBackground();
+    }
   }
 
   @override
@@ -98,6 +154,10 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
 
   @override
   void dispose() {
+    if (widget.autoRetryOnTransient) {
+      WidgetsBinding.instance.removeObserver(this);
+    }
+    _retry.dispose();
     _title.dispose();
     super.dispose();
   }
@@ -126,7 +186,7 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
     }
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool fromRetry = false}) async {
     final revision = ++_workspaceLoad;
     final id = _computerId;
     bool current() => mounted && revision == _workspaceLoad && id == _computerId;
@@ -142,6 +202,10 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
       if (value == null || value['id'] != id || id.isEmpty) {
         throw PlatformException(code: 'computer_changed');
       }
+      MozeDeviceContactTrace.instance.markWorkspaceRead(
+        id,
+        MozeDeviceContact.millis(value['readAt']) ?? DateTime.now(),
+      );
       setState(() {
         _workspace = value;
         _loading = false;
@@ -155,17 +219,29 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
           _desktop = Map<String, Object?>.from(desktop);
         }
       });
+      if (widget.autoRetryOnTransient) {
+        _retry.noteResult(_retryKey, MozeConnectionResult.confirmed);
+      }
     } on PlatformException catch (error) {
-      if (!current()) return;
+      if (!current() || !mounted) return;
+      final message = error.message ??
+          _t(context, 'The Mac workspace could not be read.',
+              '无法读取 Mac 工作区。');
       setState(() {
         _workspace = const {};
         _desktop = const {};
         _loading = false;
         _errorCode = error.code;
-        _errorText = error.message ??
-            _t(context, 'The Mac workspace could not be read.',
-                '无法读取 Mac 工作区。');
+        _errorText = message;
       });
+      if (widget.autoRetryOnTransient && !fromRetry) {
+        final outcome = _outcomeForFailure(error.code, message);
+        if (outcome == MozeConnectionResult.transient) {
+          _retry.defer(_retryKey, _retryAttempt);
+        } else {
+          _retry.noteResult(_retryKey, outcome);
+        }
+      }
     }
   }
 
@@ -294,6 +370,25 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
     if (mounted) unawaited(_load());
   }
 
+  Future<void> _checkConnection() async {
+    if (_checkBusy) return;
+    setState(() => _checkBusy = true);
+    try {
+      final raw = await _frontend.invokeMapMethod<String, Object?>(
+          'checkComputerConnection', {'id': _computerId});
+      if (!mounted) return;
+      final report = MozeConnectionPreflight.fromBridge(raw);
+      await showMozeConnectionPreflight(context, preflight: report);
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      await showMozeConnectionPreflight(
+          context, preflight: MozeConnectionPreflight.fromBridge(null));
+      if (mounted && error.message != null) _notice(error.message!);
+    } finally {
+      if (mounted) setState(() => _checkBusy = false);
+    }
+  }
+
   Future<void> _requestDesktopPermissions() async {
     final visit = _visit;
     try {
@@ -355,6 +450,17 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
                 .bodySmall
                 ?.copyWith(color: scheme.onSurfaceVariant),
           ),
+          const SizedBox(height: 14),
+          MozeDeviceContactStrip(
+            contact: MozeDeviceContact.forComputer(
+              widget.computer,
+              workspace: _workspace.isEmpty ? null : _workspace,
+              workspaceFailed: _errorText != null || _errorCode != null,
+              trace: MozeDeviceContactTrace.instance,
+              now: DateTime.now(),
+            ),
+            showNote: true,
+          ),
         ],
       ),
     );
@@ -393,12 +499,30 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage> {
           const SizedBox(height: 6),
           Text(_errorText ?? '',
               style: TextStyle(color: scheme.onErrorContainer)),
+          const SizedBox(height: 6),
+          Text(
+            _t(
+                context,
+                'Only reading the Mac workspace failed here. Device online, file access and desktop control are separate capabilities and stay as shown above.',
+                '这里仅工作区读取未完成；设备在线、文件可访问、桌面可控分别核实，仍以上方状态为准。'),
+            key: const ValueKey('computer-workspace-scope-note'),
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: scheme.onErrorContainer),
+          ),
           const SizedBox(height: 8),
           Wrap(spacing: 8, children: [
             FilledButton.tonalIcon(
               onPressed: _loading ? null : () => unawaited(_refresh()),
               icon: const AppIcon(Icons.refresh, size: 18),
               label: Text(_t(context, 'Retry', '重试')),
+            ),
+            TextButton.icon(
+              key: const ValueKey('workspace-check-connection'),
+              onPressed: _checkBusy ? null : () => unawaited(_checkConnection()),
+              icon: const AppIcon(Icons.network_check, size: 18),
+              label: Text(_t(context, 'Check connection', '检查连接')),
             ),
             if (_errorCode == 'computer_revoked' ||
                 _errorCode == 'computer_expired')
@@ -976,7 +1100,7 @@ class _RemoteMacThreadPageState extends State<RemoteMacThreadPage> {
         context: context,
         showDragHandle: true,
         isScrollControlled: true,
-        sheetAnimationStyle: MozeMotion.style(context),
+        sheetAnimationStyle: MozeMotion.sheetStyle(context),
         builder: (ctx) => ElevatedSurfaceTheme(child: SafeArea(
           child: SingleChildScrollView(
             padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
@@ -1387,48 +1511,47 @@ class _RemoteMacThreadPageState extends State<RemoteMacThreadPage> {
     required String messageId,
     required String text,
     required Widget Function(String text)? markdown,
+    bool isStreaming = false,
   }) {
-    final iuiFence = RegExp(
-      r'```intelligence-ui\s*([\s\S]*?)```|~~~intelligence-ui\s*([\s\S]*?)~~~',
-    );
-    final matches = iuiFence.allMatches(text).toList();
-    if (matches.isEmpty) {
+    if (!hasRichIuiContent(text)) {
       return markdown != null ? markdown(text) : MozeSelectableText(text);
     }
-    final parts = <Widget>[];
-    var cursor = 0;
-    var cardIndex = 0;
-    for (final match in matches) {
-      final before = text.substring(cursor, match.start).trim();
-      if (before.isNotEmpty) {
-        parts.add(markdown != null ? markdown(before) : MozeSelectableText(before));
-      }
-      final rawJson = (match.group(1) ?? match.group(2) ?? '').trim();
-      Object? decoded;
-      try {
-        decoded = jsonDecode(rawJson);
-      } catch (_) {
-        decoded = null;
-      }
-      if (decoded is Map) {
-        parts.add(FlutterIuiCard(
-          messageId: '$messageId-iui-${cardIndex++}',
-          root: normalizeIuiSpec(Map<String, Object?>.from(decoded)),
-          rev: 0,
-          onPress: (_, __) async {},
-          onPrompt: (prompt) {
-            _composer.text = prompt;
-            unawaited(_send());
-          },
-        ));
-      } else {
-        parts.add(IuiBrokenCard(raw: rawJson));
-      }
-      cursor = match.end;
+    final segments = parseIuiMessageBlocks(
+      text,
+      isStreaming: isStreaming,
+      defaultHtmlTitle: _t(context, 'Interactive page', '交互页面'),
+    );
+    if (segments.length == 1 && segments.first is IuiMarkdownSegment) {
+      final md = (segments.first as IuiMarkdownSegment).text;
+      return markdown != null ? markdown(md) : MozeSelectableText(md);
     }
-    final tail = text.substring(cursor).trim();
-    if (tail.isNotEmpty) {
-      parts.add(markdown != null ? markdown(tail) : MozeSelectableText(tail));
+    final scope =
+        'mac:${widget.computer['id'] ?? ''}|${widget.botId}|${widget.threadId}';
+    final parts = <Widget>[];
+    for (final seg in segments) {
+      switch (seg) {
+        case IuiMarkdownSegment(:final text):
+          parts.add(
+              markdown != null ? markdown(text) : MozeSelectableText(text));
+        case IuiSpecSegment(:final slot, :final spec):
+          parts.add(FlutterIuiCard(
+            key: ValueKey('mac-iui-$messageId-$slot'),
+            messageId: messageId,
+            cardIndex: slot,
+            stateScope: scope,
+            root: spec,
+            rev: 0,
+            onPress: (_, __) async {},
+            onPrompt: (prompt) {
+              _composer.text = prompt;
+              unawaited(_send());
+            },
+          ));
+        case IuiStreamingSegment():
+          parts.add(const IuiStreamingPlaceholder());
+        case IuiBrokenSegment(:final raw):
+          parts.add(IuiBrokenCard(raw: raw));
+      }
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

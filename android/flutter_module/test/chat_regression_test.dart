@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:openmausbot_flutter/features/iui/iui_tokens.dart' show IuiQuietChip;
 import 'package:openmausbot_flutter/iui_math_plot.dart'
     show IuiFunctionPlot, evaluateMathExpression;
 import 'package:openmausbot_flutter/moze_selectable_text.dart';
@@ -412,11 +413,18 @@ void main() {
     ))));
     await tester.pumpAndSettle();
     expect(find.byType(Card), findsNothing);
-    expect(find.byType(FilterChip), findsNWidgets(2));
+    // IUI 2.0 uses quiet legend pills rather than Material FilterChip.
+    final legendChips = find.byType(IuiQuietChip);
+    expect(legendChips, findsNWidgets(2));
     expect(find.textContaining('一月'), findsOneWidget);
-    await tester.tap(find.byType(FilterChip).first);
+    expect(tester.widget<IuiQuietChip>(legendChips.first).selected, isTrue);
+    await tester.tap(legendChips.first);
     await tester.pumpAndSettle();
+    expect(tester.widget<IuiQuietChip>(legendChips.first).selected, isFalse);
     expect(find.byType(CustomPaint), findsWidgets);
+    await tester.tap(legendChips.first);
+    await tester.pumpAndSettle();
+    expect(tester.widget<IuiQuietChip>(legendChips.first).selected, isTrue);
   });
 
   testWidgets(
@@ -1028,8 +1036,8 @@ void main() {
   testWidgets('ChatMarkdown normalizes and opens both markdown and bare URLs',
       (tester) async {
     expect(
-      normalizeExternalUrl('https://vps.example.invalid/s/demo/，'),
-      'https://vps.example.invalid/s/demo/',
+      normalizeExternalUrl('https://sites.example.test/s/demo/，'),
+      'https://sites.example.test/s/demo/',
     );
     expect(
       normalizeExternalUrl('www.example.com/app'),
@@ -1054,7 +1062,7 @@ void main() {
       home: Scaffold(
         body: ChatMarkdown(
           data:
-              'Visit [Demo Site](https://vps.example.invalid/s/demo/) or https://vps.example.invalid/app/bot/，直接查看。',
+              'Visit [Demo Site](https://sites.example.test/s/demo/) or https://sites.example.test/app/bot/，直接查看。',
         ),
       ),
     ));
@@ -1074,13 +1082,13 @@ void main() {
 
     await tapSpan('Demo Site');
     await tester.pump();
-    expect(opened, ['https://vps.example.invalid/s/demo/']);
+    expect(opened, ['https://sites.example.test/s/demo/']);
 
-    await tapSpan('https://vps.example.invalid/app/bot/');
+    await tapSpan('https://sites.example.test/app/bot/');
     await tester.pump();
     expect(opened, [
-      'https://vps.example.invalid/s/demo/',
-      'https://vps.example.invalid/app/bot/',
+      'https://sites.example.test/s/demo/',
+      'https://sites.example.test/app/bot/',
     ]);
   });
 }

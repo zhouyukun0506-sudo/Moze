@@ -357,7 +357,7 @@ class _MirrorTranscript extends StatelessWidget {
               final slot = rows.length - index - 1;
               final row = rows[slot];
               if (terminal) {
-                return SelectableText(row.text,
+                return MozeSelectableText(row.text,
                     style: const TextStyle(
                         fontFamily: 'monospace', fontSize: 13, height: 1.45));
               }

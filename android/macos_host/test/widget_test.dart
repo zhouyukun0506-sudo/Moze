@@ -8,6 +8,7 @@ import 'package:openmausbot_flutter/main.dart' show HomeShell, OpenMausBotApp;
 void main() {
   testWidgets('macOS host mounts the shared Moze application', (tester) async {
     final savedErrorHandler = FlutterError.onError;
+    final savedErrorBuilder = ErrorWidget.builder;
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
     addTearDown(() {
       debugDefaultTargetPlatformOverride = null;
@@ -36,6 +37,7 @@ void main() {
     } finally {
       // The actual shared entry installs a production error handler.
       FlutterError.onError = savedErrorHandler;
+      ErrorWidget.builder = savedErrorBuilder;
     }
     // Production idle visuals can keep a ticker alive. Pump until mounted.
     for (var frame = 0; frame < 25; frame++) {

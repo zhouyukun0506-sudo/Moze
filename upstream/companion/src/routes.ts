@@ -70,6 +70,40 @@ export function isCloudDesktopAccess(method: string, path: string): boolean {
     || (method === LOCAL_VM_JOIN_ROUTE.method && LOCAL_VM_JOIN_ROUTE.path.test(path));
 }
 
+/** The embedded Mac desktop surface. Host-only sidecar routes; every one
+ * requires a confirmed fine-grained client and its matching per-device grant:
+ * viewing needs desktopViewAccess, input/window focus desktopControlAccess,
+ * upload desktopFileAccess, and /exec needs desktopExecAccess on top of a
+ * desktop or assistant grant. */
+export const DESKTOP_GET_ROUTE = /^\/api\/companion\/desktop\/(?:info|health|frame|stream|h264|windows)$/;
+export const DESKTOP_POST_ROUTE = /^\/api\/companion\/desktop\/(?:window\/focus|input|upload|exec|request-permissions|delegate)$/;
+export const DESKTOP_EXEC_ROUTE = /^\/api\/companion\/desktop\/exec$/;
+export const DESKTOP_VIEW_POST_ROUTE = /^\/api\/companion\/desktop\/request-permissions$/;
+export const DESKTOP_CONTROL_ROUTE = /^\/api\/companion\/desktop\/(?:input|window\/focus)$/;
+export const DESKTOP_FILE_ROUTE = /^\/api\/companion\/desktop\/(?:upload|delegate)$/;
+
+export type DesktopCapability = "view" | "control" | "file" | "exec";
+
+/** Which fine-grained grant one embedded desktop route needs. */
+export function desktopCapabilityFor(method: string, path: string): DesktopCapability | null {
+  if (method === "GET" && DESKTOP_GET_ROUTE.test(path)) return "view";
+  if (method !== "POST") return null;
+  if (DESKTOP_VIEW_POST_ROUTE.test(path)) return "view";
+  if (DESKTOP_CONTROL_ROUTE.test(path)) return "control";
+  if (DESKTOP_FILE_ROUTE.test(path)) return "file";
+  if (DESKTOP_EXEC_ROUTE.test(path)) return "exec";
+  return null;
+}
+
+export function isDesktopAccess(method: string, path: string): boolean {
+  return (method === "GET" && DESKTOP_GET_ROUTE.test(path))
+    || (method === "POST" && DESKTOP_POST_ROUTE.test(path));
+}
+
+export function isDesktopExecAccess(method: string, path: string): boolean {
+  return method === "POST" && DESKTOP_EXEC_ROUTE.test(path);
+}
+
 /** Watching and driving are one permission: seeing a logged-in session is
  * already past the line. */
 export function isBrowserControlAccess(method: string, path: string): boolean {
@@ -175,6 +209,11 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   LOCAL_VM_SCREENSHOT_ROUTE,
   // Behind the same capability, while a person holds the computer.
   LOCAL_VM_JOIN_ROUTE,
+  // Host-confirmed fine-grained desktop grants (desktopViewAccess,
+  // desktopControlAccess, desktopFileAccess, plus desktopExecAccess for
+  // /exec), default off and enforced per request in the proxy.
+  { method: "GET", path: DESKTOP_GET_ROUTE },
+  { method: "POST", path: DESKTOP_POST_ROUTE },
   { method: "GET", path: /^\/api\/groups$/ },
   { method: "GET", path: /^\/api\/groups\/[\w-]+$/ },
   { method: "POST", path: /^\/api\/groups$/ },
@@ -210,18 +249,13 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "DELETE", path: /^\/api\/moze\/boards\/[\w-]+\/blocks\/[\w-]+$/ },
   { method: "GET", path: /^\/api\/moze\/boards\/[\w-]+\/blocks\/[\w-]+\/files\/\d{1,3}$/ },
   { method: "GET", path: /^\/api\/moze\/opencode-go\/usage$/ },
-  { method: "GET", path: /^\/api\/moze\/vps-sites\/config$/ },
-  { method: "PUT", path: /^\/api\/moze\/vps-sites\/config$/ },
+  // Read-only health/status of the host-managed VPS sites. Config writes,
+  // publishing, lifecycle actions and deletion stay on the host (see EXPLAINED).
   { method: "GET", path: /^\/api\/moze\/vps-sites\/overview$/ },
-  { method: "POST", path: /^\/api\/moze\/vps-sites\/publish-(?:static|dynamic)$/ },
-  { method: "POST", path: /^\/api\/moze\/vps-sites\/[a-z0-9-]+\/action$/ },
   { method: "GET", path: /^\/api\/moze\/vps-sites\/[a-z0-9-]+\/logs$/ },
-  { method: "DELETE", path: /^\/api\/moze\/vps-sites\/[a-z0-9-]+$/ },
+  // Reading the local-model status is inert; changing its endpoint, external
+  // sending or rewriting replies stays on the host (see EXPLAINED).
   { method: "GET", path: /^\/api\/moze\/local-llm\/config$/ },
-  { method: "PUT", path: /^\/api\/moze\/local-llm\/config$/ },
-  { method: "POST", path: /^\/api\/moze\/local-llm\/humanize$/ },
-  { method: "POST", path: /^\/api\/moze\/local-llm\/messages\/humanize$/ },
-  { method: "POST", path: /^\/api\/moze\/local-llm\/messages\/revert$/ },
 
   { method: "GET", path: /^\/api\/threads\/[\w-]+\/messages$/ },
   { method: "GET", path: /^\/api\/threads\/[\w-]+\/messages\/[\w-]+\/image$/ },
@@ -339,6 +373,14 @@ const EXPLAINED: ReadonlyArray<{ path: RegExp; error: string }> = [
     error: "this routine operation is only available on your computer",
   },
   { path: /^\/api\/teams(\/|$)/, error: "teams are imported and exported on your computer" },
+  {
+    path: /^\/api\/moze\/vps-sites\/(?:config$|publish-(?:static|dynamic)$|[a-z0-9-]+(?:\/action)?$)/,
+    error: "VPS publishing settings are managed on your computer",
+  },
+  {
+    path: /^\/api\/moze\/local-llm\/(?:config$|humanize$|messages\/(?:humanize|revert)$)/,
+    error: "local model settings are managed on your computer",
+  },
 ];
 
 /** Default deny: anything not listed is "no route", so a stolen token cannot

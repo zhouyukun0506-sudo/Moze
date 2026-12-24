@@ -66,8 +66,8 @@ final _trackSpring = SpringDescription.withDurationAndBounce(
 );
 final _pressSpring = SpringDescription.withDampingRatio(
   mass: 1,
-  stiffness: 311,
-  ratio: 0.593,
+  stiffness: 720,
+  ratio: 0.48,
 );
 final _followSpring = SpringDescription.withDampingRatio(
   mass: 1,
@@ -1430,8 +1430,6 @@ class _FloatingNavigationBarState extends State<FloatingNavigationBar>
                             animation: _motion,
                             builder: (_, child) => _LensContent(
                               rect: lensRect(),
-                              lift: _lift.value,
-                              warp: ultra,
                               child: child!,
                             ),
                             child: items(_LensPart.inside),
@@ -1575,59 +1573,22 @@ List<BoxShadow> _lensShadows(ColorScheme colorScheme, double lift) {
   ];
 }
 
-/// What a lifted lens on glass shows of the destinations under it, over the
-/// [_GlassLens], with a pane of its own that warps only them: they are drawn
-/// offscreen, so that pane reads them and not the bar.
+/// Bend only the background. Keep the selected glyph and label crisp
+/// through the entire drag, including when the lens crosses a neighbour.
 class _LensContent extends StatelessWidget {
-  const _LensContent({
-    required this.rect,
-    required this.lift,
-    required this.warp,
-    required this.child,
-  });
+  const _LensContent({required this.rect, required this.child});
 
   final Rect rect;
-  final double lift;
-  final bool warp;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    final textDirection = Directionality.of(context);
-    final clipper = _LensClip(rect, textDirection);
-    if (!warp) {
-      return Positioned.fill(
-        child: IgnorePointer(
-          child: ExcludeSemantics(
-            child: ClipPath(clipper: clipper, child: child),
-          ),
-        ),
-      );
-    }
     return Positioned.fill(
       child: IgnorePointer(
         child: ExcludeSemantics(
           child: ClipPath(
-            clipper: clipper,
-            clipBehavior: Clip.antiAliasWithSaveLayer,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Positioned.fill(child: child),
-                Positioned.directional(
-                  textDirection: textDirection,
-                  start: rect.left,
-                  top: rect.top,
-                  width: rect.width,
-                  height: rect.height,
-                  child: LiquidGlass(
-                    style: LiquidGlassStyle.lensContent(
-                      context.colorScheme,
-                    ).scale(lift),
-                  ),
-                ),
-              ],
-            ),
+            clipper: _LensClip(rect, Directionality.of(context)),
+            child: child,
           ),
         ),
       ),
@@ -1724,8 +1685,7 @@ class _FloatingBarItemState extends State<_FloatingBarItem> {
                 const <WidgetState>{},
               ) ??
               colorScheme.primary;
-    if (widget.part == _LensPart.inside &&
-        LiquidGlassScope.qualityOf(context) == LiquidGlassQuality.standard) {
+    if (widget.part == _LensPart.inside) {
       // Without a pane of its own the copy takes the light that one adds.
       final brightness = LiquidGlassStyle.lensContent(colorScheme).brightness;
       tint = Color.from(

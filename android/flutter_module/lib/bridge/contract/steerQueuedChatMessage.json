@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moze://bridge/contract/steerQueuedChatMessage",
+  "title": "steerQueuedChatMessage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sendWorkspace", "groupId", "threadId", "queueId"],
+  "properties": {
+    "sendWorkspace": { "const": "local" },
+    "botId": { "type": "string" },
+    "groupId": { "type": "string", "minLength": 1 },
+    "threadId": { "type": "string", "minLength": 1 },
+    "queueId": { "type": "string", "minLength": 1 }
+  },
+  "x-moze-rules": {
+    "target": "groupId non-empty; botId must be empty or omitted; text is not accepted"
+  }
+}

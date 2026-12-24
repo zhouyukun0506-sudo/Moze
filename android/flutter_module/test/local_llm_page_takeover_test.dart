@@ -543,12 +543,251 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(save.hitTestable());
     await tester.pumpAndSettle();
+    // External services require explicit confirmation before anything is saved.
+    expect(host.events, isEmpty);
+    expect(find.byKey(const ValueKey('external-consent-confirm')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('http://127.0.0.1:8892/v1'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('recent conversation turns'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('external-consent-confirm')));
+    await tester.pumpAndSettle();
     expect(host.config, containsPair('model', 'fixture-model-id'));
+    expect(host.config['externalConsent'], {
+      'endpoint': 'http://127.0.0.1:8892/v1',
+      'contextTurns': 6,
+      'autoHumanize': true,
+    });
     expect(host.config, containsPair('endpoint', 'http://127.0.0.1:8892/v1'));
     expect(host.config, containsPair('externalConfigured', true));
     expect(host.config['mode'], 'off');
     expect(host.frontendCalls, isNot(contains('localLlmStart')));
     expect(host.frontendCalls, isNot(contains('localLlmImportModel')));
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final (reason, title, fieldKey, fixLabel) in [
+    ('model_missing', 'Service online, model missing', 'local-model-byo-id', 'Fix model ID'),
+    ('tls_untrusted', 'Certificate not trusted', 'local-model-byo-endpoint', 'Review HTTPS address'),
+    ('auth_failed', 'Authorization rejected', 'local-model-byo-endpoint', 'Review authorization'),
+    ('connect_failed', 'Cannot reach the service', 'local-model-byo-endpoint', 'Check service URL'),
+  ]) {
+    testWidgets('self-check reports $reason and points to the fix field', (tester) async {
+      final host = _Host(
+        config: {
+          'mode': 'off',
+          'endpoint': 'http://127.0.0.1:8892/v1',
+          'model': 'fixture-model',
+          'externalConfigured': true,
+        },
+        status: {
+          'supported': false,
+          'managed': false,
+          'byoOnly': true,
+          'state': 'needs_configuration',
+        },
+        health: {'reachable': false, 'status': 'offline', 'reason': reason, 'models': []},
+      );
+      host.install();
+      addTearDown(host.uninstall);
+      await _pump(tester);
+      expect(find.text(title), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-model-self-check')), findsOneWidget);
+      final fix = find.byKey(const ValueKey('local-model-self-check-fix'));
+      await _reveal(tester, fix);
+      expect(
+        find.descendant(of: fix, matching: find.text(fixLabel)),
+        findsOneWidget,
+      );
+      await tester.tap(fix);
+      await tester.pumpAndSettle();
+      final field = find.byKey(ValueKey(fieldKey));
+      await _reveal(tester, field);
+      expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
+      expect(host.boardCalls.where((call) => call.$1 == 'localLlmHumanize'), isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('self-check passes for a reachable model and recheck only reads status and catalog', (tester) async {
+    final host = _Host(
+      config: {
+        'mode': 'off',
+        'endpoint': 'http://127.0.0.1:8892/v1',
+        'model': 'fixture-model',
+        'externalConfigured': true,
+      },
+      status: {'supported': false, 'managed': false, 'byoOnly': true, 'state': 'needs_configuration'},
+      health: {'reachable': true, 'status': 'ok', 'reason': 'ok', 'models': ['fixture-model']},
+    );
+    host.install();
+    addTearDown(host.uninstall);
+    await _pump(tester);
+    expect(find.text('Self-check passed'), findsOneWidget);
+    expect(find.byKey(const ValueKey('local-model-self-check-fix')), findsNothing);
+    final recheck = find.byKey(const ValueKey('local-model-self-check-recheck'));
+    await _reveal(tester, recheck);
+    final before = host.boardCalls.where((call) => call.$1 == 'localLlmConfig').length;
+    await tester.tap(recheck);
+    await tester.pumpAndSettle();
+    expect(host.boardCalls.where((call) => call.$1 == 'localLlmConfig').length, greaterThan(before));
+    expect(host.boardCalls.where((call) => call.$1 == 'localLlmHumanize'), isEmpty);
+  });
+
+  testWidgets('daily self-check fix starts the local engine without sending content', (tester) async {
+    final host = _Host(
+      status: {'supported': true, 'state': 'stopped', 'ctxSize': 8192, 'lastError': null},
+      health: {'reachable': false, 'status': 'offline', 'reason': 'connect_failed', 'models': []},
+    );
+    host.install();
+    addTearDown(host.uninstall);
+    await _pump(tester);
+    expect(find.text('Cannot reach the service'), findsOneWidget);
+    final fix = find.byKey(const ValueKey('local-model-self-check-fix'));
+    await _reveal(tester, fix);
+    expect(find.descendant(of: fix, matching: find.text('Start engine now')), findsOneWidget);
+    await tester.tap(fix);
+    await tester.pumpAndSettle();
+    expect(host.frontendCalls, contains('localLlmStart'));
+    expect(host.boardCalls.where((call) => call.$1 == 'localLlmHumanize'), isEmpty);
+    final recipient = find.byKey(const ValueKey('local-model-recipient'));
+    await _revealUp(tester, recipient);
+    expect(find.textContaining('Data recipient: this phone’s local engine'), findsOneWidget);
+    expect(find.byKey(const ValueKey('local-model-external-consent')), findsNothing);
+  });
+
+  testWidgets('external humanizer shows recipient and asks before auto mode or widening context', (tester) async {
+    final host = _Host(
+      config: {
+        'endpoint': 'https://models.example.test/v1',
+        'model': 'remote-model',
+        'mode': 'both',
+        'autoHumanize': false,
+        'humanizerContextTurns': 4,
+        'allowRemoteEndpoint': true,
+      },
+      status: {'supported': true, 'state': 'stopped', 'ctxSize': 8192, 'lastError': null},
+      health: {'reachable': true, 'status': 'ok', 'reason': 'ok', 'models': ['remote-model']},
+    );
+    host.install();
+    addTearDown(host.uninstall);
+    await _pump(tester);
+
+    final recipient = find.byKey(const ValueKey('local-model-recipient'));
+    await _reveal(tester, recipient);
+    expect(find.textContaining('https://models.example.test/v1'), findsWidgets);
+    expect(find.textContaining('bot reply being rewritten plus up to 4 recent conversation turns'),
+        findsOneWidget);
+    expect(find.text('Confirmation required'), findsOneWidget);
+
+    final review = find.byKey(const ValueKey('local-model-external-consent'));
+    await _reveal(tester, review);
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('external-consent-confirm')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('bot reply being rewritten'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('external-consent-cancel')));
+    await tester.pumpAndSettle();
+    expect(host.boardCalls.where((call) => call.$1 == 'localLlmSaveConfig'), isEmpty);
+
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('external-consent-confirm')));
+    await tester.pumpAndSettle();
+    expect(host.config['externalConsent'], {
+      'endpoint': 'https://models.example.test/v1',
+      'contextTurns': 4,
+      'autoHumanize': false,
+    });
+    expect(find.text('Confirmed'), findsOneWidget);
+
+    final autoSwitch = find.byKey(const ValueKey('local-llm-auto-humanize'));
+    await _reveal(tester, autoSwitch);
+    await tester.tap(autoSwitch);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('external-consent-confirm')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('external-consent-confirm')));
+    await tester.pumpAndSettle();
+    expect(host.config['autoHumanize'], isTrue);
+    expect(host.config['externalConsent'], containsPair('autoHumanize', true));
+
+    final tenTurns = find.byKey(const ValueKey('local-llm-context-10'));
+    await _reveal(tester, tenTurns);
+    await tester.tap(tenTurns);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('external-consent-confirm')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('external-consent-cancel')));
+    await tester.pumpAndSettle();
+    expect(host.config['humanizerContextTurns'], 4);
+    await tester.tap(tenTurns);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('external-consent-confirm')));
+    await tester.pumpAndSettle();
+    expect(host.config['humanizerContextTurns'], 10);
+    expect(host.config['externalConsent'], containsPair('contextTurns', 10));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('320 dp and 200% text keeps self-check and recipient cards readable', (tester) async {
+    tester.view.physicalSize = const Size(320, 760);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final host = _Host(
+      config: {
+        'mode': 'off',
+        'endpoint': 'https://models.example.test/v1',
+        'model': 'remote-model',
+        'externalConfigured': true,
+        'autoHumanize': true,
+      },
+      status: {
+        'supported': false,
+        'managed': false,
+        'byoOnly': true,
+        'state': 'needs_configuration',
+      },
+      health: {
+        'reachable': false,
+        'status': 'offline',
+        'reason': 'tls_untrusted',
+        'models': [],
+      },
+    );
+    host.install();
+    addTearDown(host.uninstall);
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context)
+            .copyWith(textScaler: const TextScaler.linear(2)),
+        child: child!,
+      ),
+      home: const LocalLlmPage(),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await _reveal(tester, find.byKey(const ValueKey('local-model-self-check')));
+    expect(find.text('Certificate not trusted'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _reveal(tester, find.byKey(const ValueKey('local-model-recipient')));
+    expect(find.text('External humanizer service'), findsOneWidget);
+    await _revealUp(tester, find.byKey(const ValueKey('local-model-byo-save')));
     expect(tester.takeException(), isNull);
   });
 }

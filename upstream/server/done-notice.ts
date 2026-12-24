@@ -19,6 +19,12 @@ export function createDoneNotice(deps: DoneNoticeDeps) {
     atTurnEnd(turn: { botId: string; threadId: string; review: boolean; ok: boolean; routine: boolean }): DoneVerdict {
       if (turn.review && !owed.has(turn.threadId)) return "quiet";
       if (turn.routine) return "notify";
+      // A turn that did not succeed for the person (stopped, cancelled, or silent and empty) is never a "done".
+      // Failure notifications have their own path; without this, an ok:true cancel pushed an empty "done" banner.
+      if (!turn.ok) {
+        owed.delete(turn.threadId);
+        return "quiet";
+      }
       // A review that hands work off again (another round) is not the end either: the debt carries to the next review.
       if (turn.ok && deps.awaitingTeammates(turn.threadId)) {
         owed.add(turn.threadId);

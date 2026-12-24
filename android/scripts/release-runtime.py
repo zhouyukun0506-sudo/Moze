@@ -18,6 +18,8 @@ MAC = Path('android/macos_host/macos/Runner/Resources')
 MANIFEST = 'asset-manifest.json'
 STAGED = Path('staged/assets/app/dist-server')
 JNI = Path('android/app/src/main/jniLibs/arm64-v8a')
+SUPPORTED_BUILDS = (500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805)
+RELAY_OVERLAY_BUILDS = (503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805)
 
 
 def summary(mapping):
@@ -61,7 +63,7 @@ def overlay(root, spec):
         "upstream/companion/test/phone-workspace-snapshot.test.ts",
     }
     v = spec['build']
-    require(v in (500, 501, 502, 503, 504) and
+    require(v in SUPPORTED_BUILDS and
             spec['companionOverlay'] == f'companion-overlay-{v if v >= 503 else min(v, 501)}.json',
             'unrecognised candidate Companion overlay')
     if v >= 501:
@@ -70,7 +72,7 @@ def overlay(root, spec):
             "upstream/companion/test/pairing-feedback.test.ts",
             "upstream/companion/test/phone-delegation.test.ts",
         })
-    if v in (503, 504):
+    if v in RELAY_OVERLAY_BUILDS:
         allowed.add('upstream/companion/test/phone-long-poll.test.ts')
     records = json.loads((root/'android/release'/spec['companionOverlay']).read_text())
     require(set(records) == allowed, 'outside approved Companion delta')
@@ -187,20 +189,15 @@ def artifacts(root, directory, spec):
 
 if __name__ == '__main__':
     if len(sys.argv) not in (2, 4) or sys.argv[1] not in ('android', 'mac', 'both'):
-        sys.exit('usage: release-runtime.py android|mac|both [--profile daily|community-byo]')
+        sys.exit('usage: release-runtime.py android|mac|both [--profile community-byo]')
     profile = 'community-byo'
     if len(sys.argv) == 4:
         require(sys.argv[2] == '--profile', 'invalid release flag')
         profile = sys.argv[3]
     try:
-        require(profile in ('daily', 'community-byo'), 'invalid release profile')
-        if profile == 'community-byo':
-            checker = runpy.run_path(str(Path(__file__).with_name('community-runtime.py')))
-            print(json.dumps(checker['check'](ROOT, sys.argv[1]), sort_keys=True))
-        else:
-            print(json.dumps(check(ROOT, sys.argv[1]), sort_keys=True))
+        require(profile == 'community-byo',
+                'Community checkout only supports the community-byo profile; never reuse the daily lock')
+        checker = runpy.run_path(str(Path(__file__).with_name('community-runtime.py')))
+        print(json.dumps(checker['check'](ROOT, sys.argv[1]), sort_keys=True))
     except (ValueError, OSError, KeyError, TypeError) as error:
-        if profile == 'community-byo':
-            sys.exit(f'Community Release blocked: {error}. Keep the Community input lock separate from daily.')
-        sys.exit(f'Release blocked: {error}. Use bash android/scripts/build-local-pair.sh --fresh '
-                 '/path/to/NEW-empty-build from the project root; never relabel an old asset manifest.')
+        sys.exit(f'Community Release blocked: {error}. Keep the Community input lock separate from daily.')

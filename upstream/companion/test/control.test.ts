@@ -9,6 +9,7 @@ let port = 0;
 let devices: DeviceRegistry;
 let connectedDeviceIds: string[] = [];
 let disconnectedDeviceIds: string[] = [];
+const revokedCapabilities: Array<{ id: string; capability: string }> = [];
 let revokedDeviceIds: string[] = [];
 const routeBodies: unknown[] = [];
 const CONTROL_TOKEN = "c".repeat(43);
@@ -48,6 +49,9 @@ beforeAll(async () => {
     disconnectDevice: (deviceId) => {
       disconnectedDeviceIds.push(deviceId);
       connectedDeviceIds = connectedDeviceIds.filter((connectedId) => connectedId !== deviceId);
+    },
+    revokeCapability: (deviceId, capability) => {
+      revokedCapabilities.push({ id: deviceId, capability });
     },
     revoked: (deviceId) => {
       revokedDeviceIds.push(deviceId);
@@ -138,6 +142,123 @@ describe("origins the control server will change state for", () => {
     expect(devices.authenticate(paired.token)?.cloudDesktopAccess).toBe(false);
     expect(disconnectedDeviceIds).toEqual([paired.device.id]);
     expect((await ask("POST", "/devices/missing/cloud-desktop")).status).toBe(404);
+  });
+
+  const confirmedDevice = (name = "iPhone") => {
+    const { code } = devices.openPairing();
+    const paired = devices.redeem(code, name, undefined, undefined, 2);
+    if ("error" in paired) throw new Error(paired.error);
+    return paired;
+  };
+
+  it("controls each Mac desktop grant and separate command execution per paired device", async () => {
+    const paired = confirmedDevice();
+    const id = paired.device.id;
+    expect(paired.device.desktopAccess).toBe(false);
+    expect(paired.device.desktopViewAccess).toBe(false);
+    expect(paired.device.desktopControlAccess).toBe(false);
+    expect(paired.device.desktopFileAccess).toBe(false);
+    expect(paired.device.desktopExecAccess).toBe(false);
+    expect(paired.device.capabilitiesVersion).toBe(2);
+
+    revokedCapabilities.length = 0;
+    expect((await ask("POST", `/devices/${id}/desktop-view`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopViewAccess).toBe(true);
+    expect(devices.authenticate(paired.token)?.desktopControlAccess).toBe(false);
+    expect(devices.authenticate(paired.token)?.desktopAccess).toBe(true);
+    expect(revokedCapabilities).toEqual([]);
+    expect((await ask("POST", `/devices/${id}/desktop-control`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopControlAccess).toBe(true);
+    expect((await ask("POST", `/devices/${id}/desktop-file`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopFileAccess).toBe(true);
+    // Revoking only control closes only control: it asks the proxy to release
+    // held input, not to tear down picture streams.
+    disconnectedDeviceIds = [];
+    expect((await ask("DELETE", `/devices/${id}/desktop-control`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopControlAccess).toBe(false);
+    expect(devices.authenticate(paired.token)?.desktopViewAccess).toBe(true);
+    expect(devices.authenticate(paired.token)?.desktopFileAccess).toBe(true);
+    expect(disconnectedDeviceIds).toEqual([]);
+    expect(revokedCapabilities).toEqual([{ id, capability: "desktopControl" }]);
+    expect((await ask("DELETE", `/devices/${id}/desktop-view`)).status).toBe(200);
+    expect(revokedCapabilities.at(-1)).toEqual({ id, capability: "desktopView" });
+    expect((await ask("DELETE", `/devices/${id}/desktop-file`)).status).toBe(200);
+    expect(revokedCapabilities.at(-1)).toEqual({ id, capability: "desktopFile" });
+    expect(devices.authenticate(paired.token)?.desktopAccess).toBe(false);
+
+    expect((await ask("POST", `/devices/${id}/desktop-exec`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopExecAccess).toBe(true);
+    expect(devices.authenticate(paired.token)?.desktopAccess).toBe(false);
+    expect((await ask("DELETE", `/devices/${id}/desktop-exec`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.desktopExecAccess).toBe(false);
+    expect(revokedCapabilities.at(-1)).toEqual({ id, capability: "desktopExec" });
+
+    // Legacy aggregate endpoint still grants and revokes all three at once.
+    expect((await ask("POST", `/devices/${id}/desktop-access`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)).toMatchObject({
+      desktopAccess: true, desktopViewAccess: true, desktopControlAccess: true, desktopFileAccess: true,
+    });
+    expect((await ask("DELETE", `/devices/${id}/desktop-access`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)).toMatchObject({
+      desktopAccess: false, desktopViewAccess: false, desktopControlAccess: false, desktopFileAccess: false,
+    });
+    expect(revokedCapabilities.slice(-3).map((entry) => entry.capability)).toEqual([
+      "desktopView", "desktopControl", "desktopFile",
+    ]);
+    expect((await ask("POST", "/devices/missing/desktop-access")).status).toBe(404);
+    expect((await ask("POST", "/devices/missing/desktop-exec")).status).toBe(404);
+    expect((await ask("DELETE", "/devices/missing/desktop-exec")).status).toBe(404);
+    expect((await ask("POST", "/devices/missing/desktop-view")).status).toBe(404);
+  });
+
+  it("keeps legacy phones restricted on new desktop grants with an upgrade hint", async () => {
+    const { code } = devices.openPairing();
+    const paired = devices.redeem(code, "Old phone");
+    if ("error" in paired) throw new Error(paired.error);
+    const id = paired.device.id;
+    expect(paired.device.capabilitiesVersion).toBe(0);
+    for (const segment of ["desktop-view", "desktop-control", "desktop-file", "desktop-access", "desktop-exec"]) {
+      const refused = await ask("POST", `/devices/${id}/${segment}`);
+      expect(refused.status, segment).toBe(409);
+      expect(refused.body.code).toBe("client_upgrade_required");
+      expect(refused.body.error).toContain("Update Moze on your phone");
+    }
+    expect(devices.authenticate(paired.token)?.desktopAccess).toBe(false);
+    // Existing explicit assistant grants still work for older phones.
+    expect((await ask("POST", `/devices/${id}/cloud-desktop`)).status).toBe(200);
+    expect((await ask("POST", `/devices/${id}/browser-control`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.cloudDesktopAccess).toBe(true);
+    expect(devices.authenticate(paired.token)?.browserControlAccess).toBe(true);
+    expect((await ask("DELETE", `/devices/${id}/cloud-desktop`)).status).toBe(200);
+    expect((await ask("DELETE", `/devices/${id}/browser-control`)).status).toBe(200);
+  });
+
+  it("revoking a desktop grant never unpairs the phone or touches paired identity", async () => {
+    const paired = confirmedDevice("Keep me");
+    const id = paired.device.id;
+    await ask("POST", `/devices/${id}/desktop-view`);
+    await ask("POST", `/devices/${id}/desktop-control`);
+    expect((await ask("DELETE", `/devices/${id}/desktop-view`)).status).toBe(200);
+    expect((await ask("DELETE", `/devices/${id}/desktop-control`)).status).toBe(200);
+    expect(devices.authenticate(paired.token)?.name).toBe("Keep me");
+    expect(devices.list().some((device) => device.id === id)).toBe(true);
+    expect(revokedDeviceIds).not.toContain(id);
+  });
+
+  it("lists every grant in the control page and marks unconfirmed phones", async () => {
+    const paired = confirmedDevice("Card phone");
+    await ask("POST", `/devices/${paired.device.id}/desktop-view`);
+    const page = await ask("GET", "/", {}, undefined, {});
+    expect(page.status).toBe(200);
+    for (const label of ["View screen", "Control input", "File transfer", "Assistant: Cloud desktop", "Assistant: Browser control", "Assistant: Command execution"]) {
+      expect(page.body).toContain(label);
+    }
+    expect(page.body).toContain("data-grant");
+    expect(page.body).toContain("Update Moze on your phone");
+    expect(page.body).not.toContain(paired.token);
+    const state = await ask("GET", "/state");
+    const row = state.body.devices.find((device: { id: string }) => device.id === paired.device.id);
+    expect(row).toMatchObject({ capabilitiesVersion: 2, capabilitiesConfirmed: true });
   });
 
   it("reports a permission write failure without dropping the control server", async () => {

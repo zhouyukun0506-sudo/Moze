@@ -14,6 +14,7 @@ import 'moze_product_components.dart';
 import 'moze_product_motion.dart';
 import 'phone_collaboration.dart';
 import 'phone_share_photos.dart';
+import '../core/moze_diagnostics_log.dart';
 
 typedef PhoneRelayApproval = Future<Map> Function(
     String macId, String requestId, String kind, Map<String, Object?> body);
@@ -355,9 +356,10 @@ class _PhoneRelayPageState extends State<PhoneRelayPage>
     _contacted = false;
     try {
       await _channel.invokeMethod<bool>('closePhoneRelay', {'id': _id});
-    } catch (_) {
-      // Drop local authority even if the native channel is already detached.
-    }
+    } catch (e, st) {
+          // Drop local authority even if the native channel is already detached.
+          mozeLog.warn('phone_relay_page', 'caught exception in phone_relay_page._revoke', e, st);
+        }
   }
 
   void _end(_End reason, {bool rebuild = true}) {

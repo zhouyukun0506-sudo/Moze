@@ -1,7 +1,10 @@
 .PHONY: check
 check:
 	python3 -B tools/check-source.py
+	python3 -B tools/check-doc-version.py
 	python3 -B tools/bootstrap-public-inputs.py
+	python3 -B tools/check-community-mac-icons.py
+	python3 -B tools/test-community-mac-icons.py
 	python3 -B android/scripts/check-channel-parity.py
 	bash android/scripts/verify-native-bridges.sh
 	python3 -B android/scripts/test-community-runtime.py

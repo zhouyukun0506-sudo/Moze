@@ -289,13 +289,13 @@ class _FlutterDataPageState extends State<FlutterDataPage> {
                           overflow: TextOverflow.ellipsis),
                       trailing: const AppIcon(Icons.chevron_right),
                       onTap: () =>
-                          Navigator.of(context).push<void>(MaterialPageRoute(
+                          Navigator.of(context).push<void>(MozePageRoute(
                         builder: (_) => FlutterRoomPage(
                             room: room,
                             bots: widget.bots,
                             onChanged: _load,
                             onOpenChat: (threadId) => Navigator.of(context)
-                                    .push<void>(MaterialPageRoute(
+                                    .push<void>(MozePageRoute(
                                   builder: (_) => FlutterChatPage(
                                       groupId: '${room['id']}',
                                       threadId: threadId),
@@ -325,7 +325,7 @@ class _FlutterDataPageState extends State<FlutterDataPage> {
     final description = TextEditingController();
     final selected = <String>{};
     final created = await showModalBottomSheet<bool>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
@@ -502,7 +502,7 @@ class _FlutterDataPageState extends State<FlutterDataPage> {
                           _text(context, 'By bot', '按机器人'),
                           trailing: TextButton.icon(
                             onPressed: () => Navigator.of(context).push<void>(
-                                MaterialPageRoute(
+                                MozePageRoute(
                                     builder: (_) => const UsageTracesPage())),
                             icon: const AppIcon(Icons.receipt_long_outlined,
                                 size: 18),
@@ -775,7 +775,7 @@ class _FlutterRoomPageState extends State<FlutterRoomPage> {
     final selected = {...initial};
     Map<String, Object?>? updated;
     await showModalBottomSheet<void>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       isScrollControlled: true,
       showDragHandle: true,

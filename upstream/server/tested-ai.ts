@@ -62,7 +62,7 @@ const RESULT_TTL_MS = 24 * 60 * 60_000;
 export function backgroundAiChecks(env: NodeJS.ProcessEnv = process.env): boolean {
   const flag = env.OMB_AI_CHECKS?.trim();
   if (flag === "0") return false;
-  return (env.VITEST !== "true" && env.OMB_TEST_SEALED_PATH !== "1") || flag === "1";
+  return (env.VITEST !== "true" && env.OMB_TEST_SEALED_PATH !== "1" && env.OMB_QA_ISOLATED !== "1") || flag === "1";
 }
 
 /** What makes an engine sign in: its driver, settings and environment (keys among them), never its name or icon. Kept as a

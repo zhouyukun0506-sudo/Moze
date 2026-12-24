@@ -2,6 +2,8 @@
 import io
 import json
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -38,6 +40,13 @@ class CommunityFixture(unittest.TestCase):
         for p in ("android","mac","both"):
             with self.assertRaisesRegex(ValueError,"no independently rebuilt"):
                 check(self.root,p)
+    def test_release_runtime_blocks_daily_profile_in_community_checkout(self):
+        script = Path(__file__).resolve().parents[1] / "release-runtime.py"
+        result = subprocess.run([sys.executable, "-B", str(script), "android", "--profile", "daily"],
+                                cwd=script.parents[2], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("community-byo", result.stdout + result.stderr)
+
     def test_public_guard_rejects_wrong_profile(self):
         self.put(ns["LOCK"],b'{"schema":1,"profile":"daily"}')
         with self.assertRaisesRegex(ValueError,"wrong Community"):

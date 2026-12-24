@@ -148,6 +148,7 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
         val truncated = data.optBoolean("phoneIndexMore")
         if (!busy && truncated) return
         val refs = busyTurns(data)
+        TaskNotifications.observeIndex(bots, refs, truncated)
         // A truncated listing cannot prove uniqueness, so only remember a
         // server target when the whole phone index showed exactly one turn.
         activeBotId = if (!truncated && refs.size == 1) refs[0].first else ""
@@ -195,9 +196,16 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
                 // The notification is private on the lock screen, and never
                 // includes a requested credential or an untrusted URL action.
                 if (row.optString("kind") != "secret") put("body", row.optString("body").take(240))
-                for (field in listOf("botId", "threadId")) {
+                // Local alerts come from this device's local server workspace.
+                put("workspaceId", "local")
+                put("workspaceMode", "local")
+                // Exact source ids travel only when the server actually put
+                // them on the row. A legacy feed entry without them stays a
+                // legacy notification (conversation run picker), never a guess.
+                for (field in listOf("botId", "threadId", "turnId", "runId", "noticeId", "messageId")) {
+                    if (!row.has(field) || row.isNull(field)) continue
                     val value = row.optString(field)
-                    if (validId.matches(value)) put(field, value)
+                    if (value.isNotEmpty() && value.length <= 200 && validId.matches(value)) put(field, value)
                 }
             }
             NotificationHelper.showFromPage(context, payload)
@@ -465,7 +473,10 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
         // Milestone 9: Live Updates / 流体云 task status.
         "android_task_status" -> taskStatus(args)
         // Milestone 9: Accessibility Phone Control.
-        "android_ui_tree" -> a11y { it.uiTree(args.optInt("displayId", android.view.Display.DEFAULT_DISPLAY)) }
+        "android_ui_tree" -> a11y {
+            stampPhoneControl()
+            it.uiTree(args.optInt("displayId", android.view.Display.DEFAULT_DISPLAY))
+        }
         "android_ui_tap" -> a11y {
             stampPhoneControl()
             val displayId = args.optInt("displayId", android.view.Display.DEFAULT_DISPLAY)
@@ -544,9 +555,13 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
 
     private fun virtualScreen(args: JSONObject): JSONObject {
         val screen = args.optString("screen").trim().lowercase().ifBlank { "browser" }
-        val url = args.optString("url").trim().ifBlank { null }
-        if (url != null && !url.startsWith("http://") && !url.startsWith("https://")) {
-            throw IllegalArgumentException("Only http:// and https:// addresses can open on the virtual Browser screen.")
+        val rawUrl = args.optString("url").trim().ifBlank { null }
+        val url = rawUrl?.let { value ->
+            val normalized = BrowserPolicy.normalize(value)
+                ?: throw IllegalArgumentException("Only http:// and https:// addresses can open on the virtual Browser screen.")
+            val refusal = SandboxUrlPolicy.virtualWebRefusal(normalized, BrowserBridge.ownPorts())
+            if (refusal != null) throw IllegalArgumentException(refusal)
+            normalized
         }
         val intent = Intent(VirtualScreenAction.ACTION)
             .setPackage(context.packageName)
@@ -608,6 +623,12 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
             packageName.isNotBlank() -> packageName
             appName.isNotBlank() -> resolveAppByName(appName)
             else -> throw IllegalArgumentException("packageName or appName is required.")
+        }
+        if (!AutomationPolicy.validPackageName(target)) {
+            throw IllegalArgumentException("Invalid package name: $target")
+        }
+        if (context.packageManager.getLaunchIntentForPackage(target) == null) {
+            throw IllegalArgumentException("No launchable app: $target")
         }
         val reply = ShellDisplayClient.command(context, "launch $target", 20_000)
         if (!reply.startsWith("OK")) throw IllegalStateException(reply)
@@ -728,6 +749,7 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
             } catch (_: Throwable) {
                 ""
             }
+            if (!AutomationPolicy.validPackageName(pkg)) continue
             if (label.isNotBlank() && label.lowercase().contains(query)) return pkg
             if (pkg.lowercase().contains(query)) return pkg
         }
@@ -849,7 +871,8 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
 
     private fun stampPhoneControl() {
         lastPhoneControlAt = System.currentTimeMillis()
-        if (AgentTaskTracker.current().state == AgentTaskTracker.State.IDLE) {
+        val state = AgentTaskTracker.current().state
+        if (!state.active() && state != AgentTaskTracker.State.PAUSED) {
             AgentTaskTracker.update(state = AgentTaskTracker.State.OPERATING_PHONE, title = "Operating the phone")
         }
     }
@@ -857,7 +880,8 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
     private fun stampFiles() {
         SafetyPolicy.get(context).refreshAllFiles()
         lastFilesAt = System.currentTimeMillis()
-        if (AgentTaskTracker.current().state == AgentTaskTracker.State.IDLE) {
+        val state = AgentTaskTracker.current().state
+        if (!state.active() && state != AgentTaskTracker.State.PAUSED) {
             AgentTaskTracker.update(state = AgentTaskTracker.State.ORGANIZING_FILES, title = "Organizing files")
         }
     }
@@ -958,11 +982,18 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
     // --------------------------------------------------------- notification
 
     private fun notify(args: JSONObject): JSONObject {
+        val validRef = Regex("[A-Za-z0-9_.:@-]{1,200}")
         val payload = JSONObject().apply {
             put("title", args.optString("title").ifBlank { "OpenMausBot" })
             put("body", args.optString("body"))
-            if (args.has("botId")) put("botId", args.optString("botId"))
-            if (args.has("threadId")) put("threadId", args.optString("threadId"))
+            for (field in listOf("botId", "threadId", "turnId", "runId", "noticeId", "messageId")) {
+                if (!args.has(field)) continue
+                val value = args.optString(field).trim()
+                if (value.isNotEmpty() && validRef.matches(value)) put(field, value)
+            }
+            // android_notify runs inside this device's local workspace server.
+            put("workspaceId", "local")
+            put("workspaceMode", "local")
             put("tag", "android-mcp:${System.currentTimeMillis()}")
         }
         val shown = NotificationHelper.showFromPage(context, payload)

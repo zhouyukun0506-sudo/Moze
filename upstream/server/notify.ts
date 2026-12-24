@@ -54,7 +54,12 @@ export function buildNotification(
   bot: Omit<NotifyBot, "threadId"> & { threadId?: string },
   threadId: string,
   detail: string,
-  extra?: { avatarUrl?: string; group?: { id: string; name: string }; site?: string; label?: string; app?: string; handoff?: boolean; routine?: boolean },
+  extra?: {
+    avatarUrl?: string; group?: { id: string; name: string }; site?: string; label?: string; app?: string;
+    handoff?: boolean; routine?: boolean;
+    /** Exact identifiers from the source event; absent when the source has none. */
+    turnId?: string; runId?: string; noticeId?: string; messageId?: string;
+  },
 ): Notification | null {
   if (bot.notifications === false) return null;
 
@@ -74,6 +79,15 @@ export function buildNotification(
   if (extra?.avatarUrl) notification.avatarUrl = extra.avatarUrl;
   if (extra?.group) notification.groupId = extra.group.id;
   if (extra?.routine && kind === "done") notification.routine = true;
+  // Only identifiers the source actually carries; never synthesize one from the
+  // thread's newest run or the delivery time.
+  for (const key of ["turnId", "runId", "noticeId", "messageId"] as const) {
+    const value = extra?.[key];
+    if (typeof value !== "string") continue;
+    const clean = value.trim();
+    if (!clean || clean.length > 200 || /[\u0000-\u001f\u007f]/.test(clean)) continue;
+    notification[key] = clean;
+  }
   return notification;
 }
 
@@ -109,7 +123,9 @@ export function buildMentionNotification(
   });
   for (const text of texts) {
     const excerpt = personMentionExcerpt(text, { profileName: turn.profileName, botNames });
-    if (excerpt) return buildNotification("mention", { ...bot, threadId: turn.threadId }, turn.threadId, excerpt, { avatarUrl: bot.avatarUrl, group: room });
+    if (excerpt) return buildNotification("mention", { ...bot, threadId: turn.threadId }, turn.threadId, excerpt, {
+      avatarUrl: bot.avatarUrl, group: room, ...(turn.turnId ? { turnId: turn.turnId } : {}),
+    });
   }
   return null;
 }

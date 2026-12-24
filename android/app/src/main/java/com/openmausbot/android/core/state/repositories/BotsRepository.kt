@@ -54,6 +54,7 @@ object BotsRepository {
             anyUnread = anyUnread || unread
             anyBusy = anyBusy || busy
             if (updatedAt > lastActivity) lastActivity = updatedAt
+            val origin = task.optJSONObject("origin")
             threads.add(
                 ThreadSummary(
                     threadId = threadId,
@@ -67,6 +68,8 @@ object BotsRepository {
                     updatedAt = updatedAt,
                     routineRunId = task.optString("routineRunId").takeIf { it.isNotBlank() },
                     heldUnread = !task.isNull("heldUnread"),
+                    originThreadId = origin?.optString("threadId")?.takeIf { it.isNotBlank() },
+                    originMessageId = origin?.optString("messageId")?.takeIf { it.isNotBlank() },
                 ),
             )
         }

@@ -5,8 +5,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type ServerResponse } from "node:http";
 
-import { readPhoneRelayBody, relayId, type PhoneRelay } from "./phone-relay.ts";
-import type { DeviceRegistry, DeviceRoutes } from "./devices.ts";
+import { readPhoneRelayBody, relayId, type ContinuationHandoffStore, type PhoneRelay } from "./phone-relay.ts";
+import {
+  CLIENT_CAPABILITIES_VERSION,
+  type DeviceCapability,
+  type DeviceRegistry,
+  type DeviceRoutes,
+} from "./devices.ts";
 import type { E2EDescriptor } from "./e2e/descriptor.ts";
 import type { LiveRoute } from "./e2e/registry.ts";
 import { companionEndpointCandidates, hostedCompanionUrl } from "./endpoints.ts";
@@ -20,6 +25,7 @@ export const CONTROL_TOKEN_HEADER = "x-openmausbot-control-token";
 
 export interface ControlOptions {
   phoneRelay?: PhoneRelay;
+  continuationHandoffs?: ContinuationHandoffStore;
   phoneWorkspaceSnapshot?: (id: string) => unknown | null;
   devices: DeviceRegistry;
   /** Null until the launching app has sent it: every route but the page answers 403. */
@@ -36,6 +42,9 @@ export interface ControlOptions {
   connectedDeviceIds?: () => string[];
   /** Terminate every event stream and viewer relay session a device owns. */
   disconnectDevice?: (deviceId: string) => void;
+  /** Revoke one fine-grained capability's streams and release held input for
+   * control without tearing down unrelated streams. */
+  revokeCapability?: (deviceId: string, capability: DeviceCapability) => void;
   /** Revoked, not merely changed: the harness ends the Live call that phone holds. */
   revoked?: (deviceId: string) => void;
   /** `PUT /routes` from the desktop app: which direct ways in are on, and the tailnet name it learned. */
@@ -53,6 +62,16 @@ export interface ControlOptions {
   setRelay?: (body: unknown) => boolean;
   /** SHA-256 fingerprint of the direct listener's self-signed TLS certificate, if enabled. */
   tlsFingerprint?: () => string | null;
+  /** True when TLS was requested: plaintext must never fall back silently. */
+  tlsRequired?: () => boolean;
+  /** Why TLS could not initialize, when required and unavailable. */
+  tlsError?: () => string | null;
+  /** True when the certificate changed since the last verified identity. */
+  tlsIdentityChanged?: () => boolean;
+  /** Records that the new certificate was verified and phones re-paired. */
+  acknowledgeTlsIdentity?: () => boolean;
+  /** Whether the device listener is actually bound. */
+  directListening?: () => boolean;
 }
 
 export interface E2EStatus {
@@ -176,6 +195,29 @@ const readSmallJson = (req: import("node:http").IncomingMessage): Promise<unknow
     });
   });
 
+const readContinuationJson = (req: import("node:http").IncomingMessage): Promise<unknown> =>
+  new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    req.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > 384 * 1024) {
+        reject(new Error("body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", reject);
+    req.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        reject(new Error("invalid JSON body"));
+      }
+    });
+  });
+
 const currentHostedUrl = (options: Pick<ControlOptions, "hostedUrl">): string | null =>
   options.hostedUrl?.() ?? null;
 
@@ -214,7 +256,13 @@ export function companionState(options: Omit<ControlOptions, "controlToken">) {
   const firewall = pairing && lead ? (options.hostFirewall ?? hostFirewall)(options.companionPort) : null;
   const secretPublicKey = options.secretPublicKey?.() ?? null;
   const tlsFingerprint = options.tlsFingerprint?.() ?? null;
-  const scheme = tlsFingerprint ? "https" : "http";
+  const tlsRequired = options.tlsRequired?.() === true;
+  const tlsError = options.tlsError?.() ?? null;
+  const directListening = options.directListening
+    ? options.directListening()
+    : !tlsRequired || Boolean(tlsFingerprint);
+  const protocol = !directListening ? "disabled" : tlsFingerprint ? "https" : "http";
+  const scheme = protocol === "https" ? "https" : "http";
   const routes = directRoutes();
   // A background phone may have no foreground SSE stream at all. Expose
   // only fresh, confirmed, direct-TLS identities; authorization continues to
@@ -228,32 +276,40 @@ export function companionState(options: Omit<ControlOptions, "controlToken">) {
     // Lets a parent tell this sidecar from an unrelated process on the control port.
     pid: process.pid,
     port: options.companionPort,
+    protocol,
+    listening: directListening,
     tls: Boolean(tlsFingerprint),
+    tlsRequired,
     ...(tlsFingerprint ? { tlsFingerprint } : {}),
-    addresses,
-    ...(tailscale ? { tailscale } : {}),
-    ...(tailscale && name ? { tailnetName: name } : {}),
+    ...(tlsError ? { tlsError } : {}),
+    ...(options.tlsIdentityChanged?.() ? { tlsIdentityChanged: true } : {}),
+    addresses: directListening ? addresses : [],
+    ...(directListening && tailscale ? { tailscale } : {}),
+    ...(directListening && tailscale && name ? { tailnetName: name } : {}),
     directRoutes: { wifi: routes.wifi, tailscale: routes.tailscale },
-    lan: lead?.address ?? null,
+    lan: directListening ? lead?.address ?? null : null,
     // Windows has this network as Public, so its firewall likely drops a phone.
-    ...(publicNetwork ? { publicNetwork } : {}),
+    ...(directListening && publicNetwork ? { publicNetwork } : {}),
     // ufw is on, its rules are readable, and none lets the device port in.
-    ...(firewall ? { hostFirewall: firewall } : {}),
-    hosts: hostCandidates(addresses, name),
-    endpoints: companionEndpointCandidates(
-      options.companionPort,
-      addresses,
-      name,
-      currentHostedUrl(options),
-      undefined,
-      scheme,
-    ),
+    ...(directListening && firewall ? { hostFirewall: firewall } : {}),
+    hosts: directListening ? hostCandidates(addresses, name) : [],
+    endpoints: directListening
+      ? companionEndpointCandidates(
+        options.companionPort,
+        addresses,
+        name,
+        currentHostedUrl(options),
+        undefined,
+        scheme,
+      )
+      : [],
     ...(secretPublicKey ? { secretPublicKey } : {}),
-    pairing: pairing ? { code: pairing.code, token: pairing.token, expiresAt: pairing.expiresAt } : null,
+    pairing: directListening && pairing ? { code: pairing.code, token: pairing.token, expiresAt: pairing.expiresAt } : null,
     pairingProgress: options.devices.pairingProgress(pairing),
     devices: devices.map((device) => ({
       ...device,
       pending: options.devices.isAwaitingConfirmation(device.id),
+      capabilitiesConfirmed: device.capabilitiesVersion >= CLIENT_CAPABILITIES_VERSION,
       route: options.liveRoutes?.()[device.id] ?? null,
     })),
     e2e: options.e2e?.() ?? { enabled: false, relay: "off", node: null, descriptor: null },
@@ -265,6 +321,73 @@ export function companionState(options: Omit<ControlOptions, "controlToken">) {
   };
 }
 
+/** Per-device capability endpoints. Every card lists exactly these grants. */
+const GRANT_ROUTES: ReadonlyArray<{
+  segment: string;
+  capability?: DeviceCapability;
+  set: (devices: DeviceRegistry, id: string, allowed: boolean) => boolean;
+  error: string;
+  needsFineGrainedClient?: boolean;
+  /** Legacy all-or-nothing desktop grant; revoking it closes every desktop
+   * stream and releases input through the fine-grained capabilities. */
+  legacyAll?: boolean;
+}> = [
+  {
+    segment: "cloud-desktop",
+    capability: "cloudDesktop",
+    set: (devices, id, allowed) => devices.setCloudDesktopAccess(id, allowed),
+    error: "could not save cloud desktop access",
+  },
+  {
+    segment: "browser-control",
+    capability: "browserControl",
+    set: (devices, id, allowed) => devices.setBrowserControlAccess(id, allowed),
+    error: "could not save browser control access",
+  },
+  {
+    segment: "desktop-view",
+    capability: "desktopView",
+    set: (devices, id, allowed) => devices.setDesktopViewAccess(id, allowed),
+    error: "could not save screen viewing access",
+    needsFineGrainedClient: true,
+  },
+  {
+    segment: "desktop-control",
+    capability: "desktopControl",
+    set: (devices, id, allowed) => devices.setDesktopControlAccess(id, allowed),
+    error: "could not save control input access",
+    needsFineGrainedClient: true,
+  },
+  {
+    segment: "desktop-file",
+    capability: "desktopFile",
+    set: (devices, id, allowed) => devices.setDesktopFileAccess(id, allowed),
+    error: "could not save file transfer access",
+    needsFineGrainedClient: true,
+  },
+  {
+    segment: "desktop-access",
+    set: (devices, id, allowed) => devices.setDesktopAccess(id, allowed),
+    error: "could not save desktop access",
+    needsFineGrainedClient: true,
+    legacyAll: true,
+  },
+  {
+    segment: "desktop-exec",
+    capability: "desktopExec",
+    set: (devices, id, allowed) => devices.setDesktopExecAccess(id, allowed),
+    error: "could not save command execution access",
+    needsFineGrainedClient: true,
+  },
+  {
+    segment: "continuation-handoff",
+    capability: "continuationHandoff",
+    set: (devices, id, allowed) => devices.setContinuationHandoffAccess(id, allowed),
+    error: "could not save continuation handoff access",
+    needsFineGrainedClient: true,
+  },
+];
+
 export function createControlServer(options: ControlOptions): Server {
   return createServer((req, res) => {
     let requestUrl: URL;
@@ -275,6 +398,10 @@ export function createControlServer(options: ControlOptions): Server {
     }
     const path = requestUrl.pathname;
     const method = req.method ?? "GET";
+    const directListening = () =>
+      options.directListening ? options.directListening() : !(options.tlsRequired?.() === true && !options.tlsFingerprint?.());
+    const listenRefusal = () =>
+      directListening() ? null : { error: "TLS is required but could not start; remote device access is disabled" };
 
     // The bind already makes a non-loopback Host impossible; refused anyway. An
     // absent Host (HTTP/1.0) passes; a present one that parses to nothing fails.
@@ -363,6 +490,53 @@ export function createControlServer(options: ControlOptions): Server {
       return json(res, 200, {snapshot: options.devices.list().some((entry) => entry.id === id)
         ? options.phoneWorkspaceSnapshot(id) : null});
     }
+    if (path === "/handoff/inbox" || path.startsWith("/handoff/")) {
+      const store = options.continuationHandoffs;
+      if (!store) return json(res, 404, { error: "continuation handoff unavailable" });
+      res.setHeader("cache-control", "no-store");
+      if (method === "GET" && path === "/handoff/inbox") {
+        const deviceId = requestUrl.searchParams.get("deviceId") || undefined;
+        return json(res, 200, { schemaVersion: 1, items: store.list(deviceId) });
+      }
+      if (method === "POST" && path === "/handoff/offer-to-phone") {
+        readContinuationJson(req).then((body) => {
+          const rec = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+          const deviceId = typeof rec?.deviceId === "string" ? rec.deviceId : "";
+          const device = options.devices.list().find((entry) => entry.id === deviceId);
+          if (!device) return json(res, 404, { error: "no such paired device", code: "handoff_device_missing" });
+          if (device.continuationHandoffAccess !== true) {
+            return json(res, 403, { error: "continuation handoff is off for this device", code: "handoff_revoked" });
+          }
+          const offered = store.offer(device.id, device.name, "macToPhone", rec);
+          if (!offered.ok) return json(res, offered.status, { error: offered.error, code: offered.code });
+          return json(res, offered.deduplicated ? 200 : 201, { handoff: offered.handoff, deduplicated: offered.deduplicated });
+        }, (error: Error) => json(res, 400, { error: error.message }));
+        return;
+      }
+      const statusMatch = /^\/handoff\/([A-Za-z0-9_.:-]{8,96})\/status$/.exec(path);
+      if (method === "GET" && statusMatch) {
+        const item = store.findReadOnlyById(statusMatch[1]!);
+        if (!item) return json(res, 404, { error: "handoff not found", code: "handoff_not_found" });
+        return json(res, 200, { handoff: item });
+      }
+      const respondMatch = /^\/handoff\/([A-Za-z0-9_.:-]{8,96})\/respond$/.exec(path);
+      if (method === "POST" && respondMatch) {
+        readSmallJson(req).then((body) => {
+          const decision = (body && typeof body === "object" ? (body as { decision?: unknown }).decision : undefined);
+          const resBody = store.respond(undefined, respondMatch[1]!, decision, "phoneToMac");
+          if (!resBody.ok) return json(res, resBody.status, { error: resBody.error, code: resBody.code });
+          return json(res, 200, { handoff: resBody.handoff });
+        }, (error: Error) => json(res, 400, { error: error.message }));
+        return;
+      }
+      const revokeMatch = /^\/handoff\/([A-Za-z0-9_.:-]{8,96})\/revoke$/.exec(path);
+      if (method === "POST" && revokeMatch) {
+        const resBody = store.revoke(undefined, revokeMatch[1]!, "macToPhone");
+        if (!resBody.ok) return json(res, resBody.status, { error: resBody.error, code: resBody.code, ...(resBody.handoff ? { handoff: resBody.handoff } : {}) });
+        return json(res, 200, { handoff: resBody.handoff });
+      }
+      return json(res, 404, { error: "unknown handoff route" });
+    }
 
     const setRoutes = options.setDirectRoutes;
     if (method === "PUT" && path === "/routes" && setRoutes) {
@@ -372,7 +546,15 @@ export function createControlServer(options: ControlOptions): Server {
       );
       return;
     }
+    if (method === "POST" && path === "/tls/reverify" && options.acknowledgeTlsIdentity) {
+      if (!options.acknowledgeTlsIdentity()) {
+        return json(res, 500, { error: "could not record the certificate verification" });
+      }
+      return json(res, 200, companionState(options));
+    }
     if (method === "POST" && path === "/pairing") {
+      const refused = listenRefusal();
+      if (refused) return json(res, 503, refused);
       const window = options.devices.openPairing();
       // Credentials at the top level too, for native clients that do not poll.
       return json(res, 201, {
@@ -390,6 +572,8 @@ export function createControlServer(options: ControlOptions): Server {
       return;
     }
     if (method === "POST" && path === "/pairing/renew") {
+      const refused = listenRefusal();
+      if (refused) return json(res, 503, refused);
       const window = options.devices.renewPairing();
       return json(res, 201, { ...companionState(options), code: window.code, token: window.token });
     }
@@ -414,30 +598,52 @@ export function createControlServer(options: ControlOptions): Server {
       );
       return;
     }
-    const cloudDesktop = path.match(/^\/devices\/([\w-]+)\/cloud-desktop$/);
-    if (cloudDesktop && (method === "POST" || method === "DELETE")) {
-      try {
-        if (!options.devices.setCloudDesktopAccess(cloudDesktop[1], method === "POST")) {
-          return json(res, 404, { error: "no such device" });
+    const grant = path.match(/^\/devices\/([\w-]+)\/([a-z-]+)$/);
+    if (grant && (method === "POST" || method === "DELETE")) {
+      const [, id, segment] = grant;
+      const route = GRANT_ROUTES.find((candidate) => candidate.segment === segment);
+      if (route) {
+        const device = options.devices.list().find((candidate) => candidate.id === id);
+        if (!device) return json(res, 404, { error: "no such device" });
+        const allowed = method === "POST";
+        // A phone that has not confirmed the fine-grained protocol cannot use
+        // the new desktop grants yet: do not silently store a grant it cannot
+        // reflect, and show the upgrade path instead. Existing assistant grants
+        // (cloud desktop, browser control) stay available to older phones.
+        if (route.needsFineGrainedClient && allowed && device.capabilitiesVersion < CLIENT_CAPABILITIES_VERSION) {
+          return json(res, 409, {
+            error: "Update Moze on your phone to use per-device Mac desktop permissions for this device.",
+            code: "client_upgrade_required",
+          });
         }
-      } catch {
-        return json(res, 500, { error: "could not save cloud desktop access" });
-      }
-      options.disconnectDevice?.(cloudDesktop[1]);
-      return json(res, 200, companionState(options));
-    }
-    const browserControl = path.match(/^\/devices\/([\w-]+)\/browser-control$/);
-    if (browserControl && (method === "POST" || method === "DELETE")) {
-      try {
-        if (!options.devices.setBrowserControlAccess(browserControl[1], method === "POST")) {
-          return json(res, 404, { error: "no such device" });
+        try {
+          if (!route.set(options.devices, id, allowed)) {
+            return json(res, 404, { error: "no such device" });
+          }
+        } catch {
+          return json(res, 500, { error: route.error });
         }
-      } catch {
-        return json(res, 500, { error: "could not save browser control access" });
+        if (route.legacyAll) {
+          if (!allowed) {
+            const revoke = options.revokeCapability;
+            if (revoke) {
+              revoke(id, "desktopView");
+              revoke(id, "desktopControl");
+              revoke(id, "desktopFile");
+            } else {
+              options.disconnectDevice?.(id);
+            }
+          }
+        } else if (route.capability === "cloudDesktop" || route.capability === "browserControl") {
+          // Existing assistant capabilities always closed existing streams on
+          // grant and revoke; keep that so stale live channels never linger.
+          options.disconnectDevice?.(id);
+        } else if (!allowed && route.capability) {
+          if (options.revokeCapability) options.revokeCapability(id, route.capability);
+          else options.disconnectDevice?.(id);
+        }
+        return json(res, 200, companionState(options));
       }
-      // Revoking must reach the streams this device already holds open.
-      options.disconnectDevice?.(browserControl[1]);
-      return json(res, 200, companionState(options));
     }
     const routes = path.match(/^\/devices\/([\w-]+)\/routes$/);
     if (routes && method === "PUT") {
@@ -500,6 +706,13 @@ function page(): string {
   li { display: flex; align-items: center; gap: .75rem; padding: .5rem 0; border-top: 1px solid var(--line); }
   li .grow { flex: 1; min-width: 0; }
   .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  li { align-items: flex-start; }
+  .caps { margin: .5rem 0 .35rem; display: grid; gap: .35rem; }
+  .cap { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+  .cap .capname { flex: 1 1 9rem; min-width: 0; }
+  .cap button { padding: .2rem .6rem; font-size: .85rem; }
+  .warn { background: var(--line); border-radius: 8px; padding: .45rem .6rem; font-size: .85rem; }
+  button[disabled] { opacity: .5; cursor: not-allowed; }
 </style>
 <main>
   <h1>OpenMausBot Companion</h1>
@@ -535,68 +748,122 @@ async function api(path, method) {
     document.querySelector("main").innerHTML = "<h1>OpenMausBot Companion</h1><p class=sub>Open this page from the link the companion printed when it started.</p>";
     throw new Error("control token required");
   }
-  return res.json();
+  const body = await res.json();
+  if (!res.ok) throw new Error(body && body.error ? body.error : "Request failed (" + res.status + ")");
+  return body;
+}
+
+/** One card per grant: label, current state, and the allow/revoke action. */
+const GRANTS = [
+  ["desktop-view", "View screen", "desktopViewAccess", true],
+  ["desktop-control", "Control input", "desktopControlAccess", true],
+  ["desktop-file", "File transfer", "desktopFileAccess", true],
+  ["cloud-desktop", "Assistant: Cloud desktop", "cloudDesktopAccess", false],
+  ["browser-control", "Assistant: Browser control", "browserControlAccess", false],
+  ["desktop-exec", "Assistant: Command execution", "desktopExecAccess", true],
+];
+let lastState = null;
+let notice = "";
+
+function grantRows(d, confirmed) {
+  return GRANTS.map(([segment, label, key, gated]) => {
+    const allowed = d[key] === true;
+    const locked = gated && !confirmed && !allowed;
+    return "<div class=cap><span class=capname>" + esc(label) + "</span>" +
+      "<span class=dim>" + (allowed ? "Authorized" : "Not authorized") + "</span>" +
+      "<button data-grant='" + segment + "' data-device='" + esc(d.id) + "' data-allowed='" + (allowed ? "1" : "0") + "'" +
+      (locked ? " disabled title='Update Moze on your phone first'" : "") + ">" +
+      (allowed ? "Revoke" : "Allow") + "</button></div>";
+  }).join("");
+}
+
+async function act(path, method) {
+  try {
+    const next = await api(path, method);
+    notice = "";
+    render(next);
+  } catch (e) {
+    notice = e instanceof Error ? e.message : String(e);
+    if (lastState && document.getElementById("devices")) render(lastState);
+  }
 }
 
 /** Redraw the whole page from one state object, listeners included. */
 function render(s) {
+  lastState = s;
   // The tailnet name beats the address: iOS refuses plain HTTP to 100.64/10,
   // which is CGNAT space rather than one of the ranges its local-networking
   // exemption covers, and ATS exceptions match by name rather than subnet.
   const reach = s.tailnetName ?? s.tailscale ?? s.addresses[0];
+  const unavailable = s.listening === false || s.protocol === "disabled";
+  const schemeLabel = s.protocol === "https" ? "https" : "http";
   el("where").innerHTML =
     "<h2>Where to connect</h2>" +
-    (reach
-      ? "<p>Enter <code>" + esc(reach) + ":" + s.port + "</code> on your phone." +
-        (s.tailnetName ? " That works from any network." : "") + "</p>"
-      : "<p class=dim>No network address yet.</p>") +
-    (s.tailnetName && s.lan ? "<p class=dim>On this network only: <code>" + esc(s.lan) + ":" + s.port + "</code></p>" : "") +
-    (s.tailscale && !s.tailnetName
-      ? "<p class=dim>On a tailnet, but this computer's MagicDNS name could not be read from Tailscale — either MagicDNS is off, or nobody gave it one. iPhones cannot connect to a bare tailnet address: turn Tailscale on in the desktop app, or set OMB_COMPANION_TAILNET_NAME.</p>"
-      : "") +
-    (!s.tailscale
-      ? "<p class=dim>Reachable on this network only. Install Tailscale on both this computer and your phone to reach it from anywhere — including networks that stop devices from seeing each other.</p>"
-      : "") +
-    (s.discovery.advertising
+    (unavailable
+      ? "<p><strong>Remote device access is disabled.</strong> " +
+        esc(s.tlsError || "The encrypted listener is not available.") +
+        " Local work on this computer still works; check the desktop app and restart the companion.</p>"
+      : "<p>Connection protocol: <code>" + esc(schemeLabel) + "</code>" +
+        (s.tlsFingerprint ? " · identity <code>" + esc(s.tlsFingerprint.slice(0, 16)) + "…</code>" : "") + "</p>" +
+        (s.tlsIdentityChanged
+          ? "<p><strong>The TLS certificate changed.</strong> Existing phones must verify the new identity or pair again. " +
+            "<button id=reverify>Mark verified / re-paired</button></p>"
+          : "")) +
+    (unavailable
+      ? ""
+      : reach
+        ? "<p>Enter <code>" + esc(schemeLabel) + "://" + esc(reach) + ":" + s.port + "</code> on your phone." +
+          (s.tailnetName ? " That works from any network." : "") + "</p>"
+        : "<p class=dim>No network address yet.</p>") +
+    (unavailable || !s.tailnetName || !s.lan ? "" : "<p class=dim>On this network only: <code>" + esc(s.lan) + ":" + s.port + "</code></p>") +
+    (unavailable || !s.tailscale || s.tailnetName
+      ? ""
+      : "<p class=dim>On a tailnet, but this computer's MagicDNS name could not be read from Tailscale — either MagicDNS is off, or nobody gave it one. iPhones cannot connect to a bare tailnet address: turn Tailscale on in the desktop app, or set OMB_COMPANION_TAILNET_NAME.</p>") +
+    (unavailable || s.tailscale
+      ? ""
+      : "<p class=dim>Reachable on this network only. Install Tailscale on both this computer and your phone to reach it from anywhere — including networks that stop devices from seeing each other.</p>") +
+    (!unavailable && s.discovery.advertising
       ? "<p class=dim>Your phone can also find this computer as \\u201c" + esc(s.discovery.name) + "\\u201d.</p>"
       : "");
 
-  el("pair").innerHTML = s.pairing
-    ? "<h2>Pair a phone</h2><div class=code>" + esc(s.pairing.code) + "</div>" +
-      "<p class=dim>Expires in <span id=left></span>s. Enter it on your phone.</p>" +
-      "<button id=cancel>Cancel</button>"
-    : "<h2>Pair a phone</h2><p class=dim>The code lasts two minutes.</p><button id=start>Start pairing</button>";
+  el("pair").innerHTML = unavailable
+    ? "<h2>Pair a phone</h2><p class=dim>Pairing is unavailable until the encrypted listener is running.</p>"
+    : s.pairing
+      ? "<h2>Pair a phone</h2><div class=code>" + esc(s.pairing.code) + "</div>" +
+        "<p class=dim>Expires in <span id=left></span>s. Enter it on your phone.</p>" +
+        "<button id=cancel>Cancel</button>"
+      : "<h2>Pair a phone</h2><p class=dim>The code lasts two minutes.</p><button id=start>Start pairing</button>";
 
   el("devices").innerHTML =
     "<h2>Paired devices</h2>" +
     (s.devices.length
-      ? "<ul>" + s.devices.map((d) =>
-          "<li><div class='grow'><div class=name>" + esc(d.name) + "</div>" +
-          "<div class=dim>Last seen " + ago(d.lastSeenAt) + "</div>" +
-          "<button data-cloud='" + esc(d.id) + "' data-allowed='" + (d.cloudDesktopAccess ? "1" : "0") + "'>" +
-          (d.cloudDesktopAccess ? "Cloud desktop on" : "Allow cloud desktop") + "</button>" +
-          "<button data-browser='" + esc(d.id) + "' data-browser-allowed='" + (d.browserControlAccess ? "1" : "0") + "'>" +
-          (d.browserControlAccess ? "Browser control on" : "Allow browser control") + "</button></div>" +
-          "<button data-revoke='" + esc(d.id) + "'>Remove</button></li>").join("") + "</ul>"
-      : "<p class=dim>No phones are paired yet.</p>");
+      ? (notice ? "<p class=warn role=status>" + esc(notice) + "</p>" : "") +
+        "<ul>" + s.devices.map((d) => {
+          const confirmed = d.capabilitiesConfirmed === true || (Number(d.capabilitiesVersion) || 0) >= 2;
+          return "<li><div class='grow'><div class=name>" + esc(d.name) + "</div>" +
+            "<div class=dim>Paired · Last seen " + ago(d.lastSeenAt) + "</div>" +
+            (confirmed
+              ? ""
+              : "<p class=warn>This phone has not confirmed fine-grained permissions. Update Moze on your phone; screen, input, file and command grants stay off until then. Assistant grants already allowed keep working.</p>") +
+            "<div class=caps>" + grantRows(d, confirmed) + "</div>" +
+            "<p class=dim>Revoking a permission keeps this phone paired and keeps projects and conversations.</p></div>" +
+            "<button data-revoke='" + esc(d.id) + "'>Remove pairing</button></li>";
+        }).join("") + "</ul>"
+      : (notice ? "<p class=warn role=status>" + esc(notice) + "</p>" : "") +
+        "<p class=dim>No phones are paired yet.</p>");
 
-  el("start")?.addEventListener("click", async () => render(await api("/pairing", "POST")));
-  el("cancel")?.addEventListener("click", async () => render(await api("/pairing", "DELETE")));
+  el("start")?.addEventListener("click", () => act("/pairing", "POST"));
+  el("cancel")?.addEventListener("click", () => act("/pairing", "DELETE"));
   for (const b of document.querySelectorAll("[data-revoke]")) {
-    b.addEventListener("click", async () => render(await api("/devices/" + b.dataset.revoke, "DELETE")));
+    b.addEventListener("click", () => act("/devices/" + b.dataset.revoke, "DELETE"));
   }
-  for (const b of document.querySelectorAll("[data-cloud]")) {
-    b.addEventListener("click", async () => render(await api(
-      "/devices/" + b.dataset.cloud + "/cloud-desktop",
+  for (const b of document.querySelectorAll("[data-grant]")) {
+    b.addEventListener("click", () => act(
+      "/devices/" + b.dataset.device + "/" + b.dataset.grant,
       b.dataset.allowed === "1" ? "DELETE" : "POST"
-    )));
+    ));
   }
-  for (const b of document.querySelectorAll("[data-browser]")) {
-    b.addEventListener("click", async () => render(await api(
-      "/devices/" + b.dataset.browser + "/browser-control",
-      b.dataset.browserAllowed === "1" ? "DELETE" : "POST"
-    )));
-  }
+  document.getElementById("reverify")?.addEventListener("click", () => act("/tls/reverify", "POST"));
   if (s.pairing) {
     const tick = () => {
       const left = Math.max(0, Math.round((s.pairing.expiresAt - Date.now()) / 1000));
@@ -619,9 +886,13 @@ render(await api("/state"));
 // Self-scheduling rather than setInterval: a slow reply cannot stack up
 // another poll behind it.
 const poll = async () => {
-  const s = await api("/state");
-  render(s);
-  setTimeout(poll, s.pairing ? 1000 : 10000);
+  try {
+    const s = await api("/state");
+    if (document.getElementById("devices")) render(s);
+    setTimeout(poll, s.pairing ? 1000 : 10000);
+  } catch {
+    setTimeout(poll, 10000);
+  }
 };
 setTimeout(poll, 1000);
 </script>

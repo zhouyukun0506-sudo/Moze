@@ -5,5 +5,8 @@
     <cache-path name="chat-camera" path="chat-camera/" />
     <files-path name="workspace" path="workspaces/" />
     <files-path name="logs" path="logs/" />
+    <files-path name="moze_exports" path="exports/" />
     <cache-path name="board-previews" path="board-previews/" />
+    <files-path name="v070_inbox" path="v070_inbox/" />
+    <files-path name="v070_delegate" path="v070_delegate/" />
 </paths>

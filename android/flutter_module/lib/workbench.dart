@@ -50,15 +50,17 @@ class _WorkMark extends StatelessWidget {
     final s = Theme.of(context).colorScheme;
     final (icon, color) = switch (state) {
       'waiting' || 'parked' => (
-        Icons.schedule_outlined, MozeStyle.color(context, MozeTone.attention),
-      ),
+          Icons.schedule_outlined,
+          MozeStyle.color(context, MozeTone.attention),
+        ),
       'running' => (Icons.play_circle_outline_rounded, s.primary),
       'failed' || 'interrupted' => (Icons.error_outline_rounded, s.error),
       'stopped' => (Icons.stop_circle_outlined, s.onSurfaceVariant),
       'done' => (Icons.check_circle_outline_rounded, s.onSurfaceVariant),
       _ => (Icons.chat_bubble_outline_rounded, s.onSurfaceVariant),
     };
-    return AppIcon(icon, color: color, semanticLabel: _stateName(context, state));
+    return AppIcon(icon,
+        color: color, semanticLabel: _stateName(context, state));
   }
 }
 
@@ -69,9 +71,24 @@ class WorkbenchPage extends StatefulWidget {
       required this.onChat,
       required this.onRoute,
       required this.onTemplate,
-      this.initialProject = false});
+      this.initialProject = false,
+      this.initialTarget,
+      this.onInitialTargetConsumed,
+      this.onChatAt});
   final bool active, initialProject;
+
+  /// Optional one-tap entry: {botId, threadId, runId?, turnId?, noticeId?,
+  /// legacyNotice?}. Notifications, attention rows, task cards, history and
+  /// search results all pass the same parsed target shape.
+  final Map<String, Object?>? initialTarget;
+
+  /// Called once after the target has been handed to the task detail so the
+  /// host can clear it (and acknowledge the launch event) exactly once.
+  final ValueChanged<Map<String, Object?>>? onInitialTargetConsumed;
   final Future<void> Function(String, String?) onChat;
+
+  /// Optional exact-message chat jump (used by a task notice's "Open chat").
+  final Future<void> Function(String, String?, String?)? onChatAt;
   final Future<void> Function(String) onRoute;
   final Future<void> Function(Map<String, Object?>) onTemplate;
   @override
@@ -102,6 +119,7 @@ class _WorkbenchPageState extends State<WorkbenchPage>
   String? _bot, _project;
   late bool _projects = widget.initialProject;
   bool _busy = false, _rerun = false, _visible = true, _inDetail = false;
+  String? _initialTargetKey;
   // Cache derived presentation values only. Requests and command validation
   // are unaffected, and a different immutable task snapshot invalidates them.
   (List<_WorkRow>, bool, String?, String?, String)? _viewInput;
@@ -126,8 +144,8 @@ class _WorkbenchPageState extends State<WorkbenchPage>
       _folders.where((f) => f['id'] == _project).firstOrNull;
   List<_WorkRow> get _scope => _projects
       ? _tasks
-            .where((r) => r['botId'] == _bot && r['projectId'] == _project)
-            .toList()
+          .where((r) => r['botId'] == _bot && r['projectId'] == _project)
+          .toList()
       : _tasks;
   bool get _active => mounted && widget.active && _visible && !_inDetail;
   String t(String en, String zh) => _text(context, en, zh);
@@ -152,7 +170,12 @@ class _WorkbenchPageState extends State<WorkbenchPage>
         _schedule(const Duration(milliseconds: 450));
       }
     });
-    if (widget.active) unawaited(_load());
+    if (widget.active) {
+      unawaited(_load());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_openInitialTarget());
+      });
+    }
   }
 
   @override
@@ -160,8 +183,74 @@ class _WorkbenchPageState extends State<WorkbenchPage>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.active != widget.active) {
       _refreshTimer?.cancel();
-      if (widget.active) unawaited(_load());
+      if (widget.active) {
+        unawaited(_load());
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_openInitialTarget());
+        });
+      }
+    } else if (oldWidget.initialTarget != widget.initialTarget) {
+      if (widget.initialTarget == null) _initialTargetKey = null;
+      if (widget.active) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_openInitialTarget());
+        });
+      }
     }
+  }
+
+  Future<void> _openInitialTarget() async {
+    final target = widget.initialTarget;
+    if (target == null || !widget.active || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    final botId = target['botId'];
+    final threadId = target['threadId'];
+    if (botId is! String ||
+        botId.isEmpty ||
+        threadId is! String ||
+        threadId.isEmpty) {
+      return;
+    }
+    final key = jsonEncode([
+      botId,
+      threadId,
+      target['runId'],
+      target['turnId'],
+      target['noticeId'],
+      target['legacyNotice'] == true,
+      target['fromNotice'] == true,
+      target['eventId'],
+      target['seq'],
+    ]);
+    if (_initialTargetKey == key) return;
+    _initialTargetKey = key;
+    final existing = _related
+        .where((row) => row['botId'] == botId && row['threadId'] == threadId)
+        .firstOrNull;
+    final noticeId = target['noticeId'];
+    final legacy = target['legacyNotice'] == true;
+    final row = <String, Object?>{
+      if (existing != null) ...existing,
+      ...target,
+      'botId': botId,
+      'threadId': threadId,
+      if (legacy) ...{
+        'runId': null,
+        'turnId': null,
+        'noticeId': null,
+        'fromNotice': false,
+        'legacyNotice': true,
+      } else if (noticeId is String && noticeId.isNotEmpty) ...{
+        'noticeId': noticeId,
+        'fromNotice': true,
+      },
+      'historyRef': null,
+    };
+    // Open the detail route/panel now; the host acknowledges the launch event
+    // once the target has actually been handed to the page (not when the
+    // person later pops back from it).
+    unawaited(_detail(row));
+    widget.onInitialTargetConsumed?.call(target);
   }
 
   @override
@@ -466,7 +555,7 @@ class _WorkbenchPageState extends State<WorkbenchPage>
       ..._maps(bot['projects']),
     ];
     final chosen = await showModalBottomSheet<String>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
@@ -506,7 +595,7 @@ class _WorkbenchPageState extends State<WorkbenchPage>
   Future<void> _files(List<_WorkRow> rows) async {
     await Navigator.push<void>(
       context,
-      MaterialPageRoute(
+      MozePageRoute(
         builder: (_) => FlutterDataPage(
           surface: 'files',
           fileThreads: rows.map((r) => r['threadId'] as String).toSet(),
@@ -522,7 +611,7 @@ class _WorkbenchPageState extends State<WorkbenchPage>
     if (bot == null) return;
     await Navigator.push<void>(
       context,
-      MaterialPageRoute(
+      MozePageRoute(
         builder: (_) => _NotesPage(
           bot: bot,
           project: _folder,
@@ -574,40 +663,46 @@ class _WorkbenchPageState extends State<WorkbenchPage>
   }
 
   _TaskDetail _page(_WorkRow row, {bool inline = false}) => _TaskDetail(
-    key: ValueKey((_taskId(row), row['noticeId'], row['fromNotice'])),
-    row: row,
-    closePane: inline ? (result) => _closePane(row, result) : null,
-    files: () => _files([row]),
-    notes: (seed) async {
-      final bot = _bots.where((b) => b['id'] == row['botId']).firstOrNull;
-      if (bot == null) return;
-      final project = _maps(bot['projects'])
-          .where((p) => p['id'] == row['projectId'])
-          .firstOrNull;
-      await Navigator.push<void>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => _NotesPage(
-            bot: bot,
-            project: project,
-            seed: seed,
-            source: row['threadId'] as String,
-            threads: _tasks.where((r) => r['botId'] == row['botId']).toList(),
-          ),
-        ),
+        key: ValueKey(
+            (_taskId(row), row['runId'], row['noticeId'], row['fromNotice'])),
+        row: row,
+        closePane: inline ? (result) => _closePane(row, result) : null,
+        onRoute: widget.onRoute,
+        files: () => _files([row]),
+        notes: (seed) async {
+          final bot = _bots.where((b) => b['id'] == row['botId']).firstOrNull;
+          if (bot == null) return;
+          final project = _maps(bot['projects'])
+              .where((p) => p['id'] == row['projectId'])
+              .firstOrNull;
+          await Navigator.push<void>(
+            context,
+            MozePageRoute(
+              builder: (_) => _NotesPage(
+                bot: bot,
+                project: project,
+                seed: seed,
+                source: row['threadId'] as String,
+                threads:
+                    _tasks.where((r) => r['botId'] == row['botId']).toList(),
+              ),
+            ),
+          );
+        },
       );
-    },
-  );
 
   bool _split(double width) =>
       Theme.of(context).platform == TargetPlatform.macOS && width >= 816;
 
   Future<void> _detail(_WorkRow row) async {
-    if (!_active || _panel.committing || ModalRoute.of(context)?.isCurrent != true) {
+    if (!_active ||
+        _panel.committing ||
+        ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
     if (_inline != null || _split(context.size?.width ?? 0)) {
-      if (!_closing && _inline != null &&
+      if (!_closing &&
+          _inline != null &&
           _taskId(_inline!) == _taskId(row) &&
           _inline!['noticeId'] == row['noticeId'] &&
           _inline!['fromNotice'] == row['fromNotice']) {
@@ -647,8 +742,17 @@ class _WorkbenchPageState extends State<WorkbenchPage>
   }
 
   Future<void> _handleResult(_WorkRow row, String? what) async {
-    if (what == 'chat') {
-      await widget.onChat(row['botId'] as String, row['threadId'] as String);
+    if (what == 'chat' || (what != null && what.startsWith('chat:'))) {
+      final messageId =
+          what != null && what.startsWith('chat:') ? what.substring(5) : null;
+      if (messageId != null &&
+          messageId.isNotEmpty &&
+          widget.onChatAt != null) {
+        await widget.onChatAt!(
+            row['botId'] as String, row['threadId'] as String, messageId);
+      } else {
+        await widget.onChat(row['botId'] as String, row['threadId'] as String);
+      }
     }
     if (what == 'move') await _move(row);
     if (what == 'usage') await widget.onRoute('usage');
@@ -699,7 +803,7 @@ class _WorkbenchPageState extends State<WorkbenchPage>
       ),
     ];
     final selected = await showModalBottomSheet<int>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       showDragHandle: true,
       builder: (ctx) => SafeArea(
@@ -864,15 +968,14 @@ class _WorkbenchPageState extends State<WorkbenchPage>
       ),
       'done': (t('Done', '已完成'), (r) => r['status'] == 'done'),
     };
-    Iterable<_WorkRow> matches(String query) => tasks
-        .where(filters[_filter]!.$2)
-        .where(
-          (r) =>
-              query.isEmpty ||
-              '${r['title']} ${r['botName']} ${r['model']}'
-                  .toLowerCase()
-                  .contains(query),
-        );
+    Iterable<_WorkRow> matches(String query) =>
+        tasks.where(filters[_filter]!.$2).where(
+              (r) =>
+                  query.isEmpty ||
+                  '${r['title']} ${r['botName']} ${r['model']}'
+                      .toLowerCase()
+                      .contains(query),
+            );
     final query = _query;
     // Filtering is a view change, not a new task snapshot. Count, normalize,
     // and bucket matching rows once per query; only index a bucket when shown.
@@ -884,7 +987,8 @@ class _WorkbenchPageState extends State<WorkbenchPage>
       for (final task in tasks) {
         if (query.isNotEmpty &&
             !'${task['title']} ${task['botName']} ${task['model']}'
-                .toLowerCase().contains(query)) {
+                .toLowerCase()
+                .contains(query)) {
           continue;
         }
         byStatus['all']!.add(task);
@@ -908,79 +1012,81 @@ class _WorkbenchPageState extends State<WorkbenchPage>
     if (_indexedFilter != _filter) {
       final rows = _statusRows[_filter]!;
       _visibleRows = rows;
-      _visibleIndex = _statusIndices.putIfAbsent(_filter, () => {
-        for (var i = 0; i < rows.length; i++)
-          ValueKey(_taskId(rows[i])): i + 1,
-      });
+      _visibleIndex = _statusIndices.putIfAbsent(
+          _filter,
+          () => {
+                for (var i = 0; i < rows.length; i++)
+                  ValueKey(_taskId(rows[i])): i + 1,
+              });
       _indexedFilter = _filter;
     }
     final visible = _visibleRows;
     final searchBorder = AppShape.input.copyWith(borderSide: BorderSide.none);
     final searchField = TextField(
-          key: const ValueKey('work-search'),
-          style: AppTextStyle.subheadline.of(context),
-          controller: _search,
-          focusNode: _searchFocus,
-          textInputAction: TextInputAction.search,
-          onSubmitted: (value) {
-            // Enter can arrive before the rebuild scheduled by onChanged.
-            final first = matches(value.trim().toLowerCase()).firstOrNull;
-            if (first != null) unawaited(_detail(first));
-          },
-          onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
-          decoration: InputDecoration(
-            prefixIcon: const AppIcon(Icons.search, size: MozeStyle.iconSize),
-            suffixIcon: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_search.text.isNotEmpty)
-                  IconButton(
-                    tooltip: t('Clear search', '清空搜索'),
-                    icon: const Icon(Icons.close, size: 18),
-                    onPressed: _clearSearch,
-                  ),
-                IconButton(
-                  key: const ValueKey('open-task-history'),
-                  tooltip: t('Task history', '任务历史'),
-                  icon: const Icon(Icons.history),
-                  onPressed: _projects && _bot == null ? null : _history,
-                ),
-              ],
+      key: const ValueKey('work-search'),
+      style: AppTextStyle.subheadline.of(context),
+      controller: _search,
+      focusNode: _searchFocus,
+      textInputAction: TextInputAction.search,
+      onSubmitted: (value) {
+        // Enter can arrive before the rebuild scheduled by onChanged.
+        final first = matches(value.trim().toLowerCase()).firstOrNull;
+        if (first != null) unawaited(_detail(first));
+      },
+      onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
+      decoration: InputDecoration(
+        prefixIcon: const AppIcon(Icons.search, size: MozeStyle.iconSize),
+        suffixIcon: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_search.text.isNotEmpty)
+              IconButton(
+                tooltip: t('Clear search', '清空搜索'),
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: _clearSearch,
+              ),
+            IconButton(
+              key: const ValueKey('open-task-history'),
+              tooltip: t('Task history', '任务历史'),
+              icon: const Icon(Icons.history),
+              onPressed: _projects && _bot == null ? null : _history,
             ),
-            hintText: MediaQuery.textScalerOf(context).scale(14) > 19
-                ? t('Search', '搜索')
-                : t('Search tasks', '搜索任务'),
-            isDense: true,
-            filled: true,
-            fillColor: SurfaceLevel.card.colorOf(scheme),
-            border: searchBorder,
-            enabledBorder: searchBorder,
-            focusedBorder: searchBorder.copyWith(
-              borderSide: BorderSide(color: scheme.primary, width: 2),
-            ),
-            hintMaxLines: 1,
-          ),
-        );
+          ],
+        ),
+        hintText: MediaQuery.textScalerOf(context).scale(14) > 19
+            ? t('Search', '搜索')
+            : t('Search tasks', '搜索任务'),
+        isDense: true,
+        filled: true,
+        fillColor: SurfaceLevel.card.colorOf(scheme),
+        border: searchBorder,
+        enabledBorder: searchBorder,
+        focusedBorder: searchBorder.copyWith(
+          borderSide: BorderSide(color: scheme.primary, width: 2),
+        ),
+        hintMaxLines: 1,
+      ),
+    );
     final filterBar = CallbackShortcuts(
-          bindings: {
-            const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
-                FocusManager.instance.primaryFocus?.previousFocus(),
-            const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
-                FocusManager.instance.primaryFocus?.nextFocus(),
-          },
-          child: SegmentedControl<String>(
-            key: const PageStorageKey('work-filters'),
-            scrollbarKey: const ValueKey('work-filter-scrollbar'),
-            controller: _filterScroll,
-            keyFor: (id) => ValueKey('work-filter-$id'),
-            segments: [
-              for (final entry in filters.entries)
-                (entry.key, '${entry.value.$1}  ${_visibleCounts[entry.key]!}'),
-            ],
-            value: _filter,
-            onChanged: (id) => setState(() => _filter = id),
-          ),
-        );
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+            FocusManager.instance.primaryFocus?.previousFocus(),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+            FocusManager.instance.primaryFocus?.nextFocus(),
+      },
+      child: SegmentedControl<String>(
+        key: const PageStorageKey('work-filters'),
+        scrollbarKey: const ValueKey('work-filter-scrollbar'),
+        controller: _filterScroll,
+        keyFor: (id) => ValueKey('work-filter-$id'),
+        segments: [
+          for (final entry in filters.entries)
+            (entry.key, '${entry.value.$1}  ${_visibleCounts[entry.key]!}'),
+        ],
+        value: _filter,
+        onChanged: (id) => setState(() => _filter = id),
+      ),
+    );
     final header = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -993,7 +1099,11 @@ class _WorkbenchPageState extends State<WorkbenchPage>
           }),
           filters: [
             for (final entry in filters.entries)
-              (id: entry.key, label: entry.value.$1, count: _visibleCounts[entry.key]!),
+              (
+                id: entry.key,
+                label: entry.value.$1,
+                count: _visibleCounts[entry.key]!
+              ),
           ],
           selected: _filter,
           onFilter: (value) => setState(() => _filter = value),
@@ -1002,25 +1112,28 @@ class _WorkbenchPageState extends State<WorkbenchPage>
           onBrief: !_projects && _bots.isNotEmpty ? _template : null,
           onSchedules: () => widget.onRoute('tasks'),
           onInbox: () => widget.onRoute('inbox'),
+          onMySchedule: () => unawaited(widget.onRoute('my-schedule')),
+          onFollowUps: () => unawaited(widget.onRoute('followups')),
+          onDelegations: () => unawaited(widget.onRoute('delegations')),
+          onPreferences: () => unawaited(widget.onRoute('preferences')),
+          onAssistant: () => unawaited(widget.onRoute('assistant-center')),
         ),
         if (_projects) _projectPicker(),
         if (_data.containsKey('notices'))
-                TaskNoticesButton(
-                  exactTurn: _workMap(_data['capabilities'])['noticeTurn'] == 1,
-                  notices: _data['notices'] == null
-                      ? null
-                      : _maps(_data['notices']),
-                  tasks: related,
-                  time: (ms) => _workTime(context, ms),
-                  open: _detail,
-                  markRead: (scope) async {
-                    final result = await _workRequest('readNotice', scope);
-                    if (result['read'] != true || result['id'] != scope['id']) {
-                      throw StateError('Unconfirmed task notice');
-                    }
-                    if (mounted) await _load();
-                  },
-                ),
+          TaskNoticesButton(
+            exactTurn: _workMap(_data['capabilities'])['noticeTurn'] == 1,
+            notices: _data['notices'] == null ? null : _maps(_data['notices']),
+            tasks: related,
+            time: (ms) => _workTime(context, ms),
+            open: _detail,
+            markRead: (scope) async {
+              final result = await _workRequest('readNotice', scope);
+              if (result['read'] != true || result['id'] != scope['id']) {
+                throw StateError('Unconfirmed task notice');
+              }
+              if (mounted) await _load();
+            },
+          ),
         if (_data['noticeGap'] == true)
           ListTile(
             contentPadding: EdgeInsets.zero,
@@ -1033,6 +1146,42 @@ class _WorkbenchPageState extends State<WorkbenchPage>
             ),
             onTap: _history,
           ),
+        MozeRecentHandoffShortcut(
+          workspace: WorkspaceScope.pinnedScope ?? 'local',
+          onOpenTask: (record) async {
+            final tasks = _maps(_data['tasks']);
+            final match = tasks.where((row) {
+              final title = '${row['title'] ?? ''}';
+              if (record.sourceTask != null &&
+                  record.sourceTask!.isNotEmpty &&
+                  title == record.sourceTask) {
+                return true;
+              }
+              final tid = '${row['threadId'] ?? ''}';
+              if (record.artifactRef != null &&
+                  tid.isNotEmpty &&
+                  record.artifactRef!.contains(tid)) {
+                return true;
+              }
+              return false;
+            }).firstOrNull;
+            if (match != null) {
+              _detail(match);
+              return;
+            }
+            if (!mounted) return;
+            ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+              content: Text(t(
+                  'Original task is not in the current list.', '当前列表中找不到原任务。')),
+            ));
+          },
+          onOpenDevice: (record) => showMozeHandoffHistory(
+            context,
+            deviceId: record.deviceId,
+            deviceLabel: record.deviceLabel,
+            workspace: record.workspace,
+          ),
+        ),
         for (final review in _maps(_data['reviews']))
           if (related
                   .where(
@@ -1055,6 +1204,28 @@ class _WorkbenchPageState extends State<WorkbenchPage>
             ),
         const SizedBox(height: MozeStyle.gap),
         if (_error != null) _TaskProblem(message: _error!, retry: _load),
+        if (_error != null &&
+            (WorkspaceScope.pinnedScope ?? '').startsWith('mac:'))
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              key: const ValueKey('workbench-check-connection'),
+              onPressed: () {
+                final scope = WorkspaceScope.pinnedScope ?? '';
+                final deviceId =
+                    scope.startsWith('mac:') ? scope.substring(4) : '';
+                unawaited(runMozeConnectionCheck(
+                  context,
+                  deviceId: deviceId,
+                  isStillCurrent: () =>
+                      mounted && (WorkspaceScope.pinnedScope ?? '') == scope,
+                  onRecovered: () => _load(),
+                ));
+              },
+              icon: const AppIcon(Icons.network_check, size: 18),
+              label: Text(t('Check connection', '检查连接')),
+            ),
+          ),
         if (_data.isEmpty && _error == null)
           LinearProgressIndicator(semanticsLabel: t('Loading tasks', '加载任务')),
         if (visible.isEmpty && _data.isNotEmpty && _error == null)
@@ -1063,14 +1234,22 @@ class _WorkbenchPageState extends State<WorkbenchPage>
             title: _query.isNotEmpty || _filter != 'all'
                 ? t('No matching tasks', '暂无匹配任务')
                 : t('No tasks yet', '暂无任务'),
-            message: _projects && _project != null && _query.isEmpty && _filter == 'all'
+            message: _projects &&
+                    _project != null &&
+                    _query.isEmpty &&
+                    _filter == 'all'
                 ? t('Create a chat or move one here from its details.',
                     '可以新建对话，或在任务详情中将对话移到这里。')
                 : null,
             actionLabel: _query.isNotEmpty || _filter != 'all'
-                ? t('Clear filters', '清除筛选') : null,
+                ? t('Clear filters', '清除筛选')
+                : null,
             onAction: _query.isNotEmpty || _filter != 'all'
-                ? () { _filter = 'all'; _clearSearch(); } : null,
+                ? () {
+                    _filter = 'all';
+                    _clearSearch();
+                  }
+                : null,
           ),
       ],
     );
@@ -1125,17 +1304,17 @@ class _WorkbenchPageState extends State<WorkbenchPage>
           return KeyedSubtree(
             key: ValueKey(_taskId(row)),
             child: WorkbenchGroupRow(
-              index: i - 1,
-              count: visible.length,
-              indent: 44,
-              selected: selected,
-              child: _TaskTile(
-              key: selected ? _selectedTile : null,
-              row: row,
-              selected: selected,
-              open: () => _detail(row),
-              move: () => _move(row),
-            )),
+                index: i - 1,
+                count: visible.length,
+                indent: 44,
+                selected: selected,
+                child: _TaskTile(
+                  key: selected ? _selectedTile : null,
+                  row: row,
+                  selected: selected,
+                  open: () => _detail(row),
+                  move: () => _move(row),
+                )),
           );
         },
       ),
@@ -1188,26 +1367,32 @@ class _WorkbenchPageState extends State<WorkbenchPage>
                         child: row != null
                             ? null
                             : Builder(builder: (context) {
-                                final suggested = visible.where((task) =>
-                                    task['status'] == 'waiting').firstOrNull;
+                                final suggested = visible
+                                    .where(
+                                        (task) => task['status'] == 'waiting')
+                                    .firstOrNull;
                                 return WorkbenchDesktopOverview(
                                   title: suggested == null
-                                    ? t('Task overview', '任务概览')
-                                    : t('Needs your attention', '待你确认'),
+                                      ? t('Task overview', '任务概览')
+                                      : t('Needs your attention', '待你确认'),
                                   hint: t(
                                     'Select a task to see details',
                                     '选择任务查看详情',
                                   ),
                                   taskTitle: suggested == null
                                       ? null
-                                      : _localizeThreadTitle(context, suggested['title']),
+                                      : _localizeThreadTitle(
+                                          context, suggested['title']),
                                   taskMeta: suggested == null
                                       ? null
                                       : [
-                                          _stateName(context, suggested['status']),
+                                          _stateName(
+                                              context, suggested['status']),
                                           suggested['botName'],
                                         ].whereType<String>().join(' · '),
-                                  onOpen: suggested == null ? null : () => _detail(suggested),
+                                  onOpen: suggested == null
+                                      ? null
+                                      : () => _detail(suggested),
                                   onSearch: _focusSearch,
                                 );
                               }),
@@ -1308,7 +1493,9 @@ class _TaskHistoryState extends State<_TaskHistoryPage> {
           ...widget.scope,
           'query': query,
           'status': _status,
-          if (widget.canCheck && const {'older','failed','issues'}.contains(_status)) 'verify':true,
+          if (widget.canCheck &&
+              const {'older', 'failed', 'issues'}.contains(_status))
+            'verify': true,
           if (_cursor != null) 'cursor': _cursor,
         });
         if (!mounted || generation != _generation) return;
@@ -1348,7 +1535,8 @@ class _TaskHistoryState extends State<_TaskHistoryPage> {
         'threadId': row['threadId'],
         'historyRef': row['historyRef'],
       });
-      if (!mounted || generation != _generation ||
+      if (!mounted ||
+          generation != _generation ||
           ModalRoute.of(context)?.isCurrent != true) {
         return;
       }
@@ -1380,21 +1568,34 @@ class _TaskHistoryState extends State<_TaskHistoryPage> {
       if (widget.canCheck) 'older': t('Check branch', '核实分支')
     };
     return Scaffold(
-      appBar: AppBar(title: Text(t('Task history', '任务历史')),
-        bottom: PreferredSize(preferredSize: Size.fromHeight(50 + MediaQuery.textScalerOf(context).scale(12)),
-          child: SingleChildScrollView(scrollDirection: Axis.horizontal,padding:const EdgeInsets.symmetric(horizontal:16,vertical:4),
-            child: Row(children:[
-              for (final item in filters.entries)
-                Padding(padding:const EdgeInsets.only(right:6),child:ChoiceChip(
-                  label: Text(item.value), selected: _status == item.key,showCheckmark:false,
-                  onSelected: (_){ _status=item.key; unawaited(_fetch(reset:true));})),
-            ]))),
-        actions: [
-        IconButton(
-            onPressed: () => _fetch(reset: true),
-            tooltip: t('Refresh', '刷新'),
-            icon: const Icon(Icons.refresh)),
-      ]),
+      appBar: AppBar(
+          title: Text(t('Task history', '任务历史')),
+          bottom: PreferredSize(
+              preferredSize: Size.fromHeight(
+                  50 + MediaQuery.textScalerOf(context).scale(12)),
+              child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Row(children: [
+                    for (final item in filters.entries)
+                      Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                              label: Text(item.value),
+                              selected: _status == item.key,
+                              showCheckmark: false,
+                              onSelected: (_) {
+                                _status = item.key;
+                                unawaited(_fetch(reset: true));
+                              })),
+                  ]))),
+          actions: [
+            IconButton(
+                onPressed: () => _fetch(reset: true),
+                tooltip: t('Refresh', '刷新'),
+                icon: const Icon(Icons.refresh)),
+          ]),
       body: SafeArea(
           child: Center(
               child: ConstrainedBox(
@@ -1419,18 +1620,31 @@ class _TaskHistoryState extends State<_TaskHistoryPage> {
                                     onSubmitted: (_) => _fetch(reset: true),
                                     textInputAction: TextInputAction.search,
                                     decoration: InputDecoration(
-                                        prefixIcon: const AppIcon(Icons.search, size: MozeStyle.iconSize),
+                                        prefixIcon: const AppIcon(Icons.search,
+                                            size: MozeStyle.iconSize),
                                         counterText: '',
                                         hintText: t(
                                             'Task, project, assistant or model',
                                             '任务、项目、助手或模型'))),
                                 const SizedBox(height: 8),
-                                if (_unresolved > 0 && widget.canCheck && _status!='older')
-                                  TextButton.icon(icon: const Icon(Icons.fact_check_outlined),onPressed: (){
-                                    _status='older'; unawaited(_fetch(reset:true));
-                                  },label:Text(t('Check $_unresolved unresolved tasks', '核实 $_unresolved 项未确定状态'))),
-                                if (_unresolved > 0 && (!widget.canCheck || _status == 'older'))
-                                  Text(t('$_unresolved tasks need a check in the original chat.', '$_unresolved 项请打开原对话核实。')),
+                                if (_unresolved > 0 &&
+                                    widget.canCheck &&
+                                    _status != 'older')
+                                  TextButton.icon(
+                                      icon:
+                                          const Icon(Icons.fact_check_outlined),
+                                      onPressed: () {
+                                        _status = 'older';
+                                        unawaited(_fetch(reset: true));
+                                      },
+                                      label: Text(t(
+                                          'Check $_unresolved unresolved tasks',
+                                          '核实 $_unresolved 项未确定状态'))),
+                                if (_unresolved > 0 &&
+                                    (!widget.canCheck || _status == 'older'))
+                                  Text(t(
+                                      '$_unresolved tasks need a check in the original chat.',
+                                      '$_unresolved 项请打开原对话核实。')),
                               ]);
                         }
                         if (index > rows.length) {
@@ -1446,8 +1660,11 @@ class _TaskHistoryState extends State<_TaskHistoryPage> {
                                               .colorScheme
                                               .error)),
                                   TextButton(
-                                      onPressed: () => _fetch(reset: _cursor == null),
-                                      child: Text(_cursor == null ? t('Refresh history', '刷新历史记录') : t('Retry this page', '重试本页')))
+                                      onPressed: () =>
+                                          _fetch(reset: _cursor == null),
+                                      child: Text(_cursor == null
+                                          ? t('Refresh history', '刷新历史记录')
+                                          : t('Retry this page', '重试本页')))
                                 ] else if (_cursor != null)
                                   OutlinedButton(
                                       onPressed: () => _fetch(),
@@ -1487,8 +1704,14 @@ bool _workActive(_WorkRow? row) =>
 
 class _TaskDetail extends StatefulWidget {
   const _TaskDetail(
-      {super.key, required this.row, required this.files, required this.notes, this.closePane});
+      {super.key,
+      required this.row,
+      required this.files,
+      required this.notes,
+      this.closePane,
+      this.onRoute});
   final ValueChanged<String?>? closePane;
+  final Future<void> Function(String)? onRoute;
   final _WorkRow row;
   final Future<void> Function() files;
   final Future<void> Function(String) notes;
@@ -1499,7 +1722,8 @@ class _TaskDetail extends StatefulWidget {
 class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
   bool _leaving = false;
   void _finish([String? result]) {
-    if (_leaving || !mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (_leaving || !mounted || ModalRoute.of(context)?.isCurrent != true)
+      return;
     _leaving = true;
     if (widget.closePane != null) {
       widget.closePane!(result);
@@ -1508,14 +1732,51 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     }
   }
 
+  void _finishChat() =>
+      _finish(_noticeMessageId == null ? 'chat' : 'chat:$_noticeMessageId');
+
   _WorkRow? _detail;
-  final _copies = <String,String>{};
+  final _copies = <String, String>{};
   int _clockOffset = 0;
   bool _saving = false, _loading = false, _foreground = true;
   String? _error;
   Timer? _timer;
+  List<_WorkRow> _olderEvents = const [];
+  List<_WorkRow> _pagedRuns = const [];
+  bool _olderEarlier = false, _locatingRun = false, _runTargetMissing = false;
+  bool _locateStopRequested = false, _olderLoading = false;
+  String? _olderLoadError;
+  String? _runTargetId, _runLocateError, _selectedRunId, _sourceChecking;
+  MozeRunHistoryScope _runScope = MozeRunHistoryScope.all;
+  String? _runAnchorId;
+  String? _runMissingReason, _runTargetIssue;
+  String? _noticeMessageId;
+  final _runOverrides = <String, _WorkRow>{};
+  final _seenPageBefore = <String>{};
+  bool _retryBusy = false;
+  int _retrySeq = 0;
   _WorkRow get _ids =>
       {'botId': widget.row['botId'], 'threadId': widget.row['threadId']};
+  bool get _legacyNotice => widget.row['legacyNotice'] == true;
+  bool get _hasConflictingIds {
+    final run = widget.row['runId'];
+    final turn = widget.row['turnId'];
+    return run is String &&
+        run.trim().isNotEmpty &&
+        turn is String &&
+        turn.trim().isNotEmpty &&
+        run.trim() != turn.trim();
+  }
+
+  String? get _targetRunRef {
+    if (_legacyNotice) return null;
+    final run = widget.row['runId'];
+    final turn = widget.row['turnId'];
+    if (run is String && run.trim().isNotEmpty) return run.trim();
+    if (turn is String && turn.trim().isNotEmpty) return turn.trim();
+    return null;
+  }
+
   String t(String en, String zh) => _text(context, en, zh);
   @override
   void initState() {
@@ -1541,30 +1802,44 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
   Future<void> _noteFrom(_WorkRow row) async {
     final ref = row['noteRef'];
     if (ref is! String) {
-      if (row['clipped'] == true || ('${row['text'] ?? ''}').length >= 600 && row['clipped'] == null) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t('Select the full text in the original chat.', '请在原对话选择完整内容。'))));
+      if (row['clipped'] == true ||
+          ('${row['text'] ?? ''}').length >= 600 && row['clipped'] == null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(t('Select the full text in the original chat.',
+                '请在原对话选择完整内容。'))));
         return;
       }
       return widget.notes('${row['text']}');
     }
     try {
-      final result = await _workRequest('noteSource',{..._ids,'message':row['id'],'ref':ref});
+      final result = await _workRequest(
+          'noteSource', {..._ids, 'message': row['id'], 'ref': ref});
       if (!mounted) return;
-      if (result['ref'] != ref || result['message'] != row['id'] ||
-          result['botId'] != _ids['botId'] || result['threadId'] != _ids['threadId'] ||
+      if (result['ref'] != ref ||
+          result['message'] != row['id'] ||
+          result['botId'] != _ids['botId'] ||
+          result['threadId'] != _ids['threadId'] ||
           result['text'] is! String) {
         throw StateError(t('Refresh the message.', '请刷新原消息。'));
       }
       await widget.notes(result['text'] as String);
-    } catch(e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(_workError(e))));
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(_workError(e))));
     }
   }
 
   Future<_WorkRow> _snapshot() async {
-    final value = await _workRequest('detail', {..._ids, if (widget.row['noticeId'] != null) 'noticeId': widget.row['noticeId']});
+    final runRef = _targetRunRef;
+    final value = await _workRequest('detail', {
+      ..._ids,
+      if (widget.row['noticeId'] != null) 'noticeId': widget.row['noticeId'],
+      if (runRef != null) 'runId': runRef,
+    });
     final serverNow = _workMap(value['draftHandoff'])['now'];
-    if (serverNow is int) _clockOffset = serverNow - DateTime.now().millisecondsSinceEpoch;
+    if (serverNow is int)
+      _clockOffset = serverNow - DateTime.now().millisecondsSinceEpoch;
     final source = _workMap(value['handoffSource']);
     final previous = _workMap(_detail?['handoffSource']);
     if (previous.isNotEmpty &&
@@ -1584,27 +1859,158 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
   Future<void> _load({bool probe = false}) async {
     if (!mounted || !_foreground || _loading || _saving) return;
     _timer?.cancel();
+    if (_hasConflictingIds) {
+      // initState calls _load before the first build; yield so Localizations
+      // can be read safely, then report the conflict without any host read.
+      await Future<void>.value();
+      if (!mounted) return;
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
+      setState(() {
+        _error = mozeTaskOpenIssueText(MozeTaskOpenIssue.conflict, zh: zh);
+        _runTargetIssue = null;
+        _runMissingReason = MozeTaskOpenIssue.conflict.name;
+        _selectedRunId = null;
+        _runTargetMissing = false;
+        _runLocateError = null;
+        _locatingRun = false;
+      });
+      _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+          issue: MozeOpenIssue.historyConflict, finish: true);
+      return;
+    }
     _loading = true;
     try {
-      if (probe && _detail?['pulse'] is String && _error == null && !_workActive(_detail)) {
-        final pulse = await _workRequest('taskPulse',_ids);
+      if (probe &&
+          _detail?['pulse'] is String &&
+          _error == null &&
+          !_workActive(_detail)) {
+        final pulse = await _workRequest('taskPulse', _ids);
         if (!mounted || !_foreground) return;
         if (pulse['pulse'] == _detail?['pulse']) {
-          if (_maps(_workMap(_detail?['draftHandoff'])['drafts']).any((d)=>d['proposal']!=null)) {
-            setState(() { if (pulse['now'] is int) _clockOffset = (pulse['now'] as int) - DateTime.now().millisecondsSinceEpoch; });
+          if (_maps(_workMap(_detail?['draftHandoff'])['drafts'])
+              .any((d) => d['proposal'] != null)) {
+            setState(() {
+              if (pulse['now'] is int)
+                _clockOffset = (pulse['now'] as int) -
+                    DateTime.now().millisecondsSinceEpoch;
+            });
           }
           return;
         }
       }
       final value = await _snapshot();
       if (mounted && _foreground) {
+        final explicitRun = widget.row['runId'];
+        final explicitTurn = widget.row['turnId'];
+        final explicit = explicitRun is String && explicitRun.isNotEmpty
+            ? explicitRun
+            : (explicitTurn is String && explicitTurn.isNotEmpty
+                ? explicitTurn
+                : null);
+        final noticeTurn = _workMap(value['noticeTurn']);
+        final noticeTurnId = noticeTurn['turnId'];
+        final noticeTarget = widget.row['noticeId'] != null &&
+                noticeTurn['id'] == widget.row['noticeId'] &&
+                noticeTurnId is String &&
+                noticeTurnId.isNotEmpty
+            ? noticeTurnId
+            : null;
+        final idConflict = explicit != null &&
+            noticeTarget != null &&
+            explicit != noticeTarget;
+        // A notice id that did not resolve to its recorded turn cannot fall
+        // back to the newest (possibly successful) run.
+        final noticeUnresolved = explicit == null &&
+            widget.row['noticeId'] != null &&
+            noticeTarget == null;
+        final legacy = _legacyNotice;
+        final noticeMessage = widget.row['noticeId'] != null &&
+                noticeTurn['id'] == widget.row['noticeId'] &&
+                noticeTurn['message'] is String &&
+                (noticeTurn['message'] as String).isNotEmpty
+            ? noticeTurn['message'] as String
+            : null;
+        final target =
+            legacy ? null : (explicit ?? noticeTarget ?? _runTargetId);
+        final hasRunList = value['runs'] is List;
+        final fullRuns = hasRunList ? _maps(value['runs']) : const <_WorkRow>[];
+        _olderEvents = const [];
+        _pagedRuns = const [];
+        _olderEarlier = value['earlier'] == true;
+        _olderLoadError = null;
+        _seenPageBefore.clear();
+        _runOverrides.clear();
+        final runs = _mergedRuns(fullRuns);
+        var selected = _selectedRunId;
+        var targetFound = false;
+        if (legacy || idConflict || noticeUnresolved) {
+          // An old notification without a run id must never pick the latest
+          // (often successful) run and present it as the hit. Conflicting or
+          // unresolved identifiers open no run instead of choosing one side.
+          selected = null;
+        } else if (hasRunList && target != null && target.isNotEmpty) {
+          targetFound = runs.any((r) => r['id'] == target);
+          if (targetFound) {
+            selected = target;
+          } else {
+            selected = null;
+          }
+        } else if (selected == null || !runs.any((r) => r['id'] == selected)) {
+          selected = runs.isNotEmpty ? runs.first['id'] as String? : null;
+        }
         setState(() {
           _detail = value;
           _error = null;
+          _runTargetId = target;
+          _selectedRunId = selected;
+          if (_runAnchorId == null ||
+              !runs.any((run) => run['id'] == _runAnchorId)) {
+            _runAnchorId = selected;
+            _runScope = MozeRunHistoryScope.all;
+          }
+          _runTargetMissing = idConflict || noticeUnresolved;
+          _runMissingReason =
+              idConflict ? MozeTaskOpenIssue.conflict.name : null;
+          _runTargetIssue = idConflict ? MozeTaskOpenIssue.conflict.name : null;
+          _runLocateError = null;
+          _locatingRun = false;
+          _locateStopRequested = false;
+          _noticeMessageId = noticeMessage;
         });
+        if (idConflict) {
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+              issue: MozeOpenIssue.historyConflict, finish: true);
+        } else if (noticeUnresolved) {
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+              issue: MozeOpenIssue.historyRunMissing, finish: true);
+        } else if (!legacy &&
+            !noticeUnresolved &&
+            hasRunList &&
+            target != null &&
+            target.isNotEmpty) {
+          if (targetFound) {
+            _traceOpenStage(
+                MozeOpenStage.history, MozeOpenStageOutcome.completed,
+                finish: true);
+          } else {
+            unawaited(_locateTargetRun());
+          }
+        } else if (hasRunList && selected != null) {
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.completed,
+              finish: true);
+        }
       }
     } catch (e) {
-      if (mounted) setState(() => _error = _workError(e));
+      if (mounted) {
+        final issue = mozeClassifyTaskOpenIssue(e);
+        setState(() {
+          _runTargetIssue = issue.name;
+          _runMissingReason = issue.name;
+          _error = _workError(e);
+        });
+        _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+            issue: MozeOpenIssue.historyOffline, finish: true);
+      }
     } finally {
       _loading = false;
       final draft = _workMap(_detail?['draftHandoff']);
@@ -1614,11 +2020,538 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
       if (mounted &&
           _foreground &&
           (_workActive(_detail) || reviewing || _error != null)) {
-        final lite = _detail?['pulse'] is String && !_workActive(_detail) && _error == null;
-        _timer = Timer(lite ? const Duration(milliseconds: 1600) : Duration(seconds: _error == null ? 4 : 20),
-            () => unawaited(_load(probe:lite)));
+        final lite = _detail?['pulse'] is String &&
+            !_workActive(_detail) &&
+            _error == null;
+        _timer = Timer(
+            lite
+                ? const Duration(milliseconds: 1600)
+                : Duration(seconds: _error == null ? 4 : 20),
+            () => unawaited(_load(probe: lite)));
       }
     }
+  }
+
+  List<_WorkRow> _mergedRuns(Iterable<_WorkRow> base) {
+    final out = <String, _WorkRow>{};
+    void add(_WorkRow run) {
+      final id = run['id'];
+      if (id is! String || id.isEmpty) return;
+      out.putIfAbsent(id, () => Map<String, Object?>.from(run));
+    }
+
+    for (final run in base) {
+      add(run);
+    }
+    for (final run in _pagedRuns) {
+      add(run);
+    }
+    for (final entry in _runOverrides.entries) {
+      final current = out[entry.key];
+      out[entry.key] = current == null
+          ? Map<String, Object?>.from(entry.value)
+          : {...current, ...entry.value};
+    }
+    return out.values.toList(growable: false);
+  }
+
+  List<_WorkRow> get _allRuns =>
+      _detail == null ? const [] : _mergedRuns(_maps(_detail!['runs']));
+
+  void _stopLocateTargetRun() {
+    if (!_locatingRun) return;
+    _locateStopRequested = true;
+    if (mounted) {
+      setState(() {
+        _locatingRun = false;
+        _runLocateError = null;
+      });
+    }
+  }
+
+  Future<Map<String, Object?>?> _fetchOlderEventsPage() async {
+    final history = [..._olderEvents, ..._maps(_detail?['events'])];
+    final oldest = history.isNotEmpty ? history.first['id'] : null;
+    if (oldest is! String || oldest.isEmpty) {
+      throw StateError(
+          t('Earlier records have no locating cursor.', '更早记录缺少定位标识。'));
+    }
+    if (_seenPageBefore.contains(oldest)) {
+      throw StateError(
+          t('History did not advance. Try again.', '历史记录没有继续向前，请重试。'));
+    }
+    final runRef = _targetRunRef;
+    final page = await _workRequest('detailEvents', {
+      ..._ids,
+      'before': oldest,
+      if (widget.row['noticeId'] != null) 'noticeId': widget.row['noticeId'],
+      if (runRef != null) 'runId': runRef,
+    });
+    if (!mounted) return null;
+    if ((page.containsKey('botId') && page['botId'] != _ids['botId']) ||
+        (page.containsKey('threadId') &&
+            page['threadId'] != _ids['threadId']) ||
+        page['events'] is! List ||
+        page['runs'] is! List) {
+      throw StateError(t('Refresh the task history.', '请刷新任务历史。'));
+    }
+    _seenPageBefore.add(oldest);
+    final events = _maps(page['events']);
+    final runs = _maps(page['runs']);
+    _olderEvents = [...events, ..._olderEvents];
+    _pagedRuns = [..._pagedRuns, ...runs];
+    _olderEarlier = page['earlier'] == true;
+    return page;
+  }
+
+  Future<void> _loadOlderEvents() async {
+    if (_olderLoading || _locatingRun || !mounted || !_olderEarlier) return;
+    setState(() {
+      _olderLoading = true;
+      _olderLoadError = null;
+    });
+    try {
+      final page = await _fetchOlderEventsPage();
+      if (!mounted || page == null) return;
+      setState(() {});
+    } catch (e) {
+      if (mounted) setState(() => _olderLoadError = _workError(e));
+    } finally {
+      if (mounted) setState(() => _olderLoading = false);
+    }
+  }
+
+  Future<void> _locateTargetRun() async {
+    final target = _runTargetId;
+    if (_locatingRun || !mounted || target == null || target.isEmpty) return;
+    if (_detail?['runs'] is! List) return;
+    setState(() {
+      _locatingRun = true;
+      _locateStopRequested = false;
+      _runLocateError = null;
+      _runTargetMissing = false;
+      _runMissingReason = null;
+    });
+    try {
+      for (var attempt = 0; attempt < 100; attempt++) {
+        if (!mounted) return;
+        if (_locateStopRequested) return;
+        if (_allRuns.any((run) => run['id'] == target)) {
+          setState(() {
+            _selectedRunId = target;
+            _runAnchorId = target;
+            _runLocateError = null;
+            _runTargetMissing = false;
+            _runMissingReason = null;
+          });
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.completed,
+              finish: true);
+          return;
+        }
+        if (!_olderEarlier) {
+          setState(() {
+            _selectedRunId = null;
+            _runTargetMissing = true;
+            _runMissingReason = null;
+            _runLocateError = null;
+          });
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+              issue: MozeOpenIssue.historyRunMissing, finish: true);
+          return;
+        }
+        final page = await _fetchOlderEventsPage();
+        if (!mounted || _locateStopRequested) return;
+        if (page == null) return;
+        final events = _maps(page['events']);
+        final runs = _maps(page['runs']);
+        if (events.isEmpty && runs.isEmpty) {
+          setState(() {
+            _selectedRunId = null;
+            _runTargetMissing = true;
+            _runMissingReason = null;
+          });
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+              issue: MozeOpenIssue.historyRunMissing, finish: true);
+          return;
+        }
+        final found = _allRuns.any((run) => run['id'] == target);
+        setState(() {
+          if (found) {
+            _selectedRunId = target;
+            _runAnchorId = target;
+            _runLocateError = null;
+            _runTargetMissing = false;
+            _runMissingReason = null;
+          }
+        });
+        if (found) {
+          _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.completed,
+              finish: true);
+          return;
+        }
+      }
+      if (mounted && !_locateStopRequested) {
+        setState(() => _runLocateError = t(
+            'History is too long to scan. Open the original chat.',
+            '历史记录过长，请打开原对话定位。'));
+        _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+            issue: MozeOpenIssue.historyRunMissing, finish: true);
+      }
+    } catch (e) {
+      if (mounted && !_locateStopRequested) {
+        final issue = mozeClassifyTaskOpenIssue(e);
+        setState(() {
+          _runLocateError = _workError(e);
+          _runMissingReason = issue.name;
+        });
+        _traceOpenStage(MozeOpenStage.history, MozeOpenStageOutcome.failed,
+            issue: MozeOpenIssue.historyOffline, finish: true);
+      }
+    } finally {
+      if (mounted) setState(() => _locatingRun = false);
+    }
+  }
+
+  Future<void> _openFailureRoute(String route) async {
+    final navigate = widget.onRoute;
+    if (navigate != null) await navigate(route);
+  }
+
+  Future<void> _reloadRunResult(_WorkRow run) async {
+    final runId = run['id'];
+    if (runId is! String || runId.isEmpty || _retryBusy || _saving || !mounted)
+      return;
+    setState(() => _retryBusy = true);
+    try {
+      final requestId =
+          'reload-${DateTime.now().microsecondsSinceEpoch}-${++_retrySeq}';
+      final result = await _workRequest('retryRun', {
+        ..._ids,
+        'runId': runId,
+        'mode': 'reread',
+        'requestId': requestId,
+      });
+      if (!mounted) return;
+      final freshRun = _workMap(result['run']);
+      if (result['mode'] != 'reread' ||
+          result['runId'] != runId ||
+          freshRun['id'] != runId) {
+        throw StateError(t('Refresh the result.', '请刷新结果。'));
+      }
+      setState(() {
+        _runOverrides[runId] = freshRun;
+        if (_selectedRunId == null) _selectedRunId = runId;
+      });
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(
+            content: Text(result['verified'] == true
+                ? t('Result reloaded and verified.', '已重新读取并核对结果。')
+                : t('Result reloaded. Verification is still unavailable.',
+                    '已重新读取结果，但暂时无法核对。'))));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(SnackBar(content: Text(_workError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => _retryBusy = false);
+    }
+  }
+
+  Future<void> _retryRun(_WorkRow run, String mode) async {
+    final runId = run['id'];
+    if (runId is! String ||
+        runId.isEmpty ||
+        _retryBusy ||
+        _saving ||
+        !mounted ||
+        !_foreground) {
+      return;
+    }
+    setState(() => _retryBusy = true);
+    var dispatched = false;
+    try {
+      final requestId =
+          'retry-${DateTime.now().microsecondsSinceEpoch}-${++_retrySeq}';
+      final result = await _workRequest('retryRun', {
+        ..._ids,
+        'runId': runId,
+        'mode': mode,
+        'requestId': requestId,
+      });
+      if (!mounted) return;
+      if (result['accepted'] != true ||
+          result['mode'] != mode ||
+          result['runId'] != runId) {
+        throw StateError(t('Retry was not accepted. Reload the result first.',
+            '重试未被接受，请先重新读取结果。'));
+      }
+      final guard = _workMap(result['continue']);
+      final sendId = guard['sendId'];
+      final leaf = guard['expectedActiveLeafId'];
+      final approval = guard['expectedApprovalMode'];
+      if (sendId is! String ||
+          sendId.isEmpty ||
+          leaf is! String ||
+          leaf.isEmpty ||
+          approval is! String ||
+          !const {'ask', 'full'}.contains(approval)) {
+        throw StateError(t(
+            'Retry could not be started safely. Open the original chat.',
+            '无法安全开始重试，请打开原对话。'));
+      }
+      final live = await _snapshot();
+      if (!mounted) return;
+      if (_workActive(live) || live['lastEvent'] != leaf) {
+        throw StateError(t(
+            'The conversation changed. Check the latest result first.',
+            '对话有新内容，请先查看最新结果。'));
+      }
+      final current = _workMap(live['resume']);
+      if (current['sendId'] != sendId ||
+          current['expectedActiveLeafId'] != leaf ||
+          current['expectedApprovalMode'] != approval) {
+        throw StateError(t(
+            'The conversation changed. Check the latest result first.',
+            '对话有新内容，请先查看最新结果。'));
+      }
+      if (!mounted || !_foreground) return;
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
+      final text = mode == 'step'
+          ? (zh
+              ? '仅重试上次失败的那一步。先核对已有结果，不要重复已成功的步骤，也不要重复已经生效的写入、发送、发布或付款；如果结果已经成功，请直接说明，不要再次执行。'
+              : 'Retry only the failed step. Verify existing results first and do not repeat steps that already succeeded, wrote files, sent messages, published, or paid. If the result already succeeded, report it without running it again.')
+          : (zh
+              ? '从头重新执行这个任务。保留之前已生成的全部结果，不要覆盖或删除。'
+              : 'Run this task again from the start. Keep all previously produced results and do not overwrite or delete them.');
+      final accepted = await _native.invokeMethod<bool>('mozeContinueRun', {
+        ..._ids,
+        'text': text,
+        'sendId': sendId,
+        'expectedActiveLeafId': leaf,
+        'expectedApprovalMode': approval,
+      });
+      if (!mounted) return;
+      if (accepted != true) {
+        throw StateError(t(
+            'The retry could not start. Check the latest result.',
+            '重试未能开始，请查看最新结果。'));
+      }
+      dispatched = true;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(
+            content: Text(t(
+                'New run started. The original run record and its artifacts are kept.',
+                '已开始新的执行，原运行记录与产物仍保留。'))));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(SnackBar(content: Text(_workError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => _retryBusy = false);
+      if (dispatched && mounted) unawaited(_load());
+    }
+  }
+
+  Future<void> _copyRunDiagnostics(_WorkRow run) async {
+    var appVersion = '0.5.6';
+    var buildNumber = '506';
+    try {
+      final about =
+          await _native.invokeMapMethod<String, Object?>('getAboutInfo');
+      if (about?['appVersion'] is String)
+        appVersion = about!['appVersion'] as String;
+      final code = about?['versionCode'];
+      if (code != null) buildNumber = '$code';
+    } catch (e, st) {
+          // Older hosts may not expose About info; the reviewed release fallback stays.
+          mozeLog.warn('workbench', 'caught exception in workbench._copyRunDiagnostics', e, st);
+        }
+    if (!mounted) return;
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
+    final text = buildTaskRunDiagnostics(
+      run,
+      appVersion: appVersion,
+      buildNumber: buildNumber,
+      serverVersion: _workMap(run['diagnostics'])['serverVersion'] is String
+          ? _workMap(run['diagnostics'])['serverVersion'] as String
+          : 'unknown',
+      zh: zh,
+    );
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(t('Diagnostics copied.', '已复制诊断信息。'))));
+  }
+
+  String _sourceIssue(BuildContext context, String en, String zh) =>
+      Localizations.localeOf(context).languageCode == 'zh' ? zh : en;
+
+  Future<void> _viewArtifactSource(_WorkRow run, _WorkRow artifact) async {
+    if (_sourceChecking != null || _saving || _retryBusy || !mounted) return;
+    final messageId = artifact['messageId'];
+    final ordinal = artifact['ordinal'];
+    final artifactId = artifact['id'];
+    if (messageId is! String ||
+        messageId.isEmpty ||
+        ordinal is! int ||
+        artifactId is! String) {
+      return;
+    }
+    final pinned = _workMap(_detail?['handoffSource']);
+    final origin = pinned['origin'];
+    final workspace = pinned['workspaceId'];
+    final target = pinned['targetId'];
+    if (!const {'host', 'companion', 'local'}.contains(origin) ||
+        workspace is! String ||
+        workspace.isEmpty ||
+        target is! String ||
+        target.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(t(
+              'Workspace identity unavailable. Check the activity below.',
+              '工作区标识缺失，请查看下方执行记录。'))));
+      return;
+    }
+    setState(() => _sourceChecking = artifactId);
+    _WorkRow? fresh;
+    Object? failure;
+    try {
+      fresh = await _snapshot().timeout(const Duration(seconds: 10));
+    } catch (e) {
+      failure = e;
+    }
+    if (!mounted) return;
+    setState(() => _sourceChecking = null);
+    if (failure != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+              t('Could not verify the source. Try again.', '无法核对来源，请重试。'))));
+      return;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    final next = _workMap(fresh?['handoffSource']);
+    String? issue;
+    if (!const {'host', 'companion', 'local'}.contains(next['origin']) ||
+        next['workspaceId'] is! String ||
+        next['targetId'] is! String) {
+      issue = _sourceIssue(
+          context,
+          'Workspace identity unavailable. Check the activity below.',
+          '工作区标识缺失，请查看下方执行记录。');
+    } else if (next['origin'] != origin ||
+        next['workspaceId'] != workspace ||
+        next['targetId'] != target) {
+      issue = _sourceIssue(
+          context, 'Workspace changed. Reopen the task.', '工作区已切换，请重新打开任务。');
+    } else if (fresh?['botId'] != _ids['botId'] ||
+        fresh?['threadId'] != _ids['threadId']) {
+      issue = _sourceIssue(
+          context, 'Task changed. Reopen the task.', '任务已切换，请重新打开任务。');
+    }
+    _WorkRow? row;
+    if (issue == null) {
+      final rows = <_WorkRow>[
+        ..._maps(fresh?['events']),
+        ..._olderEvents,
+      ].where((event) => event['id'] == messageId).toList();
+      if (rows.isEmpty) {
+        issue = _sourceIssue(
+            context,
+            'Source is outside recent activity. Check the original chat.',
+            '近期记录中找不到这条消息，请查看原对话。');
+      } else if (rows.length > 1) {
+        issue = _sourceIssue(context,
+            'Duplicate message ID. Check the original chat.', '消息编号重复，请查看原对话。');
+      } else {
+        row = rows.single;
+        final files = row['files'];
+        final file = files is List && ordinal < files.length && ordinal >= 0
+            ? files[ordinal]
+            : null;
+        if (file is! Map) {
+          issue = _sourceIssue(context,
+              'Attachment changed. Refresh this task.', '附件已变化，请刷新任务。');
+        } else {
+          final fileRef = file['ref'];
+          final artifactRef = artifact['ref'];
+          final fileKind = file['kind'];
+          if (artifactRef is String && artifactRef.isNotEmpty) {
+            if (fileRef != artifactRef) {
+              issue = _sourceIssue(context,
+                  'Attachment changed. Refresh this task.', '附件已变化，请刷新任务。');
+            }
+          } else if (fileKind != artifact['kind']) {
+            issue = _sourceIssue(context,
+                'Attachment changed. Refresh this task.', '附件已变化，请刷新任务。');
+          }
+        }
+      }
+    }
+    if (issue != null || row == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(issue ?? '')));
+      return;
+    }
+    final sourceRow = row;
+    final at = sourceRow['at'];
+    final when = _workTime(context, at);
+    final who = '${widget.row['botName'] ?? ''}'.trim();
+    final text =
+        sourceRow['text'] is String ? (sourceRow['text'] as String).trim() : '';
+    final name = '${artifact['name'] ?? ''}';
+    final label = t('Artifact #${ordinal + 1}', '产物 #${ordinal + 1}');
+    final title = t('Source message', '来源消息');
+    final note = t(
+        'Message excerpt and attachment identity checked against this task.',
+        '已在本任务中核对来源消息摘录与附件版本。');
+    await showModalBottomSheet<void>(
+      context: context,
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheet) {
+        final style = Theme.of(sheet).textTheme;
+        return SafeArea(
+            child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              Expanded(
+                  child: Text(title,
+                      style: AppTextStyle.title3.of(sheet, emphasized: true))),
+              IconButton(
+                  onPressed: () => Navigator.pop(sheet),
+                  tooltip: MaterialLocalizations.of(sheet).closeButtonTooltip,
+                  icon: const Icon(Icons.close)),
+            ]),
+            Text(
+                [who, when, messageId]
+                    .where((value) => value.isNotEmpty)
+                    .join(' · '),
+                style: MozeStyle.metadata(sheet)),
+            const SizedBox(height: 12),
+            if (text.isNotEmpty) MozeSelectableText(text),
+            const Divider(height: 24),
+            Text(label, style: style.labelMedium),
+            MozeSelectableText(name, style: style.titleMedium),
+            const SizedBox(height: 8),
+            Text(note, style: style.bodySmall),
+          ]),
+        ));
+      },
+    );
   }
 
   Future<void> _action(Future<void> Function() run) async {
@@ -1688,7 +2621,14 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     };
     final device = '${binding['device'] ?? ''}';
     final shortId = device.substring(0, math.min(device.length, 8));
-    final copyKey = jsonEncode([binding['workspaceId'],binding['device'],binding['botId'],binding['threadId'],binding['boardId'],binding['blockId']]);
+    final copyKey = jsonEncode([
+      binding['workspaceId'],
+      binding['device'],
+      binding['botId'],
+      binding['threadId'],
+      binding['boardId'],
+      binding['blockId']
+    ]);
     var text = _copies[copyKey] ?? '';
     final decision = await showDialog<bool>(
       context: context,
@@ -1706,7 +2646,7 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
                   '手机 $shortId · 请核对双端编号')),
               const SizedBox(height: 12),
               if (review)
-                SelectableText('${row['text']}')
+                MozeSelectableText('${row['text']}')
               else
                 TextFormField(
                     initialValue: text,
@@ -1767,34 +2707,64 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
 
   Future<void> _resolveDraft(_WorkRow check) async {
     final saved = check['observed'] == 'saved';
-    final ok = await showDialog<bool>(context: context,builder:(ctx)=>AlertDialog(
-      scrollable:true,title:Text(saved ? t('Confirm it was saved?', '确认已写入？') : t('Confirm it was not written?', '确认未写入？')),
-      content:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
-        Text('${check['title']} · v${check['version']}'),
-        const SizedBox(height:12),SelectableText('${check['excerpt'] ?? ''}'),
-        const SizedBox(height:12),Text(t('Only the receipt changes. The draft stays as shown.',
-          '仅更新回执，草稿原文保持不变。'))]),
-      actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:Text(t('Cancel','取消'))),
-        FilledButton(key: const ValueKey('draft-resolve-confirm'),onPressed:()=>Navigator.pop(ctx,true),
-          child:Text(t('Confirm receipt','确认回执')))]));
-    if(ok != true || !mounted || !_foreground) return;
+    final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+                scrollable: true,
+                title: Text(saved
+                    ? t('Confirm it was saved?', '确认已写入？')
+                    : t('Confirm it was not written?', '确认未写入？')),
+                content: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text('${check['title']} · v${check['version']}'),
+                      const SizedBox(height: 12),
+                      MozeSelectableText('${check['excerpt'] ?? ''}'),
+                      const SizedBox(height: 12),
+                      Text(t(
+                          'Only the receipt changes. The draft stays as shown.',
+                          '仅更新回执，草稿原文保持不变。'))
+                    ]),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: Text(t('Cancel', '取消'))),
+                  FilledButton(
+                      key: const ValueKey('draft-resolve-confirm'),
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: Text(t('Confirm receipt', '确认回执')))
+                ]));
+    if (ok != true || !mounted || !_foreground) return;
     await _action(() async {
       final now = await _snapshot();
       final fresh = _workMap(_workMap(now['draftHandoff'])['reconcile']);
-      if (!mounted || !_foreground || fresh['proof']!=check['proof'] || _workMap(now['handoffSource'])['origin']!='host') {
-        throw StateError(t('Draft changed. Review it again.','草稿已变化，请重新核对。'));
+      if (!mounted ||
+          !_foreground ||
+          fresh['proof'] != check['proof'] ||
+          _workMap(now['handoffSource'])['origin'] != 'host') {
+        throw StateError(t('Draft changed. Review it again.', '草稿已变化，请重新核对。'));
       }
-      final answer = await _workRequest('draftReconcile',{..._ids,'receipt':check['receipt'],'proof':check['proof'],'observed':check['observed']});
-      if(answer['receipt']!=check['receipt'] || answer['outcome']!=check['observed']) throw StateError(t('Receipt not confirmed.','回执未确认。'));
+      final answer = await _workRequest('draftReconcile', {
+        ..._ids,
+        'receipt': check['receipt'],
+        'proof': check['proof'],
+        'observed': check['observed']
+      });
+      if (answer['receipt'] != check['receipt'] ||
+          answer['outcome'] != check['observed'])
+        throw StateError(t('Receipt not confirmed.', '回执未确认。'));
     });
   }
 
   String _remaining(_WorkRow row) {
     final end = row['expires'];
     if (end is! int) return '';
-    final seconds = ((end-DateTime.now().millisecondsSinceEpoch-_clockOffset)/1000).ceil();
-    if (seconds<=0) return t(' · Expired', ' · 已过期');
-    return ' · ${seconds~/60}:${(seconds%60).toString().padLeft(2,'0')}';
+    final seconds =
+        ((end - DateTime.now().millisecondsSinceEpoch - _clockOffset) / 1000)
+            .ceil();
+    if (seconds <= 0) return t(' · Expired', ' · 已过期');
+    return ' · ${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
   }
 
   List<Widget> _draftPanel(_WorkRow data, bool enabled) {
@@ -1825,10 +2795,13 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
         Text(t('Result unknown. Verify the draft on Mac before proceeding.',
             '写入结果未知，请回 Mac 核实草稿。')),
       if (unknown && host && check['proof'] is String)
-        OutlinedButton(key:const ValueKey('draft-resolve'), onPressed: enabled ? ()=>_resolveDraft(check) : null,
-          child:Text(t('Compare draft and receipt', '核对原稿与回执'))),
+        OutlinedButton(
+            key: const ValueKey('draft-resolve'),
+            onPressed: enabled ? () => _resolveDraft(check) : null,
+            child: Text(t('Compare draft and receipt', '核对原稿与回执'))),
       if (!unknown && outcome == 'notWritten')
-        Text(t('Confirmed not written. You can propose again.', '已核对未写入，可重新提议。')),
+        Text(t(
+            'Confirmed not written. You can propose again.', '已核对未写入，可重新提议。')),
       if (!unknown && outcome == 'saved')
         Text(t('Draft saved on Mac', '草稿已保存到 Mac')),
       if (!unknown && outcome == 'declined')
@@ -1847,7 +2820,8 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
               subtitle: Text(host
                   ? t('Review phone addition', '审核手机补写内容') + _remaining(row)
                   : row['proposal'] != null
-                      ? t('Awaiting Mac approval','等待 Mac 确认') + _remaining(row)
+                      ? t('Awaiting Mac approval', '等待 Mac 确认') +
+                          _remaining(row)
                       : t('Add to draft · confirm on Mac', '补写草稿 · 在 Mac 上确认')),
               onTap: enabled && (host || row['proposal'] == null)
                   ? () => _draftAction(row, review: host)
@@ -1855,10 +2829,130 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     ];
   }
 
+  Widget _costBreakdownCard(Map<String, Object?> data) {
+    final traces = <Map<String, Object?>>[];
+    final rawTraces = data['traces'];
+    if (rawTraces is List) {
+      for (final t in rawTraces) {
+        if (t is Map) traces.add(Map<String, Object?>.from(t));
+      }
+    } else {
+      final runs = data['runs'] is List ? data['runs'] as List : const [];
+      for (final r in runs) {
+        if (r is! Map) continue;
+        final u = _workMap(r['usage']);
+        final cost = u['costUsd'] ?? r['costUsd'];
+        traces.add({
+          'taskId': '${r['id'] ?? widget.row['threadId'] ?? 'task'}',
+          'kind': 'model',
+          'durationMs': (r['durationMs'] as num?)?.toInt() ?? 0,
+          'cachedTokens': (u['cachedTokens'] as num?)?.toInt() ?? 0,
+          if (cost is num) 'costUsd': cost,
+          if (r['estimatedCostUsd'] is num)
+            'estimatedCostUsd': r['estimatedCostUsd'],
+          if (r['costBasis'] is String) 'costBasis': r['costBasis'],
+          if ((r['attempt'] as num?)?.toInt() != null &&
+              (r['attempt'] as num).toInt() > 1)
+            'isRetry': true,
+        });
+      }
+    }
+    final summaries = summarizeMozeTaskCosts(traces);
+    var modelCalls = 0, toolCalls = 0, retries = 0, cached = 0, unknown = 0;
+    double known = 0, est = 0;
+    for (final s in summaries.values) {
+      modelCalls += s.modelCalls;
+      toolCalls += s.toolCalls;
+      retries += s.retries;
+      cached += s.cachedTokens;
+      unknown += s.unknownCostCount;
+      known += s.knownBillUsd;
+      est += s.estimatedCostUsd;
+    }
+    final settings = MozeAssistant700Store.shared
+        .assistantSettingsFor(WorkspaceScope.pinnedScope ?? 'local');
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 4),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(
+            '开销明细：模型调用 $modelCalls 次 · 工具 $toolCalls 次 · 重试 $retries 次 · 缓存 token $cached',
+            style: MozeStyle.metadata(context)),
+        Text(
+            unknown == 0 && modelCalls > 0
+                ? '费用：已知/估算合计 USD ${(known + est).toStringAsFixed(4)}（已知 $known）'
+                : '费用：已知账单 USD ${known.toStringAsFixed(4)} · 估算 ${est.toStringAsFixed(4)} · 未知 $unknown 项',
+            style: MozeStyle.metadata(context)),
+        Text(
+            '预算：单次 ${(settings['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0} / 每日 ${(settings['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0} · 超限先交付已有结果，重试不切收费模型',
+            style: MozeStyle.metadata(context)),
+      ]),
+    );
+  }
+
   Future<void> _continue() async {
     final resume = _workMap(_detail?['resume']);
     final leaf = resume['expectedActiveLeafId'];
     if (leaf is! String || leaf.isEmpty || leaf != _detail?['lastEvent']) {
+      return;
+    }
+    final wsScope = WorkspaceScope.pinnedScope ?? 'local';
+    final policySettings =
+        MozeAssistant700Store.shared.assistantSettingsFor(wsScope);
+    final usage0 = _workMap(_detail?['usage']);
+    final costRaw = usage0['costUsd'];
+    final knownCost = costRaw is num ? costRaw.toDouble() : 0.0;
+    final nextEst =
+        costRaw is num ? (knownCost * 0.2).clamp(0.01, 5.0).toDouble() : 0.05;
+    final budgetPolicy = MozeModelBudgetPolicy(
+      perTaskUsd:
+          (policySettings['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0,
+      dailyUsd: (policySettings['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0,
+      allowPaidOrExternalRetrySwitch:
+          policySettings['allowPaidRetrySwitch'] == true,
+    );
+    final gate = evaluateMozeBudgetGate(
+      task: MozeTaskCostSummary(
+        taskId: '${widget.row['threadId'] ?? 'task'}',
+        modelCalls: 1,
+        toolCalls: 0,
+        toolDurationMs: 0,
+        retries: 0,
+        cachedTokens: (usage0['cachedTokens'] as num?)?.toInt() ?? 0,
+        knownBillUsd: knownCost,
+        estimatedCostUsd: 0,
+        unknownCostCount: costRaw is num ? 0 : 1,
+      ),
+      todayKnownPlusEstimatedUsd:
+          (policySettings['todayModelSpendUsd'] as num?)?.toDouble() ??
+              knownCost,
+      nextCallEstimatedUsd: nextEst,
+      policy: budgetPolicy,
+    );
+    if (!gate.canRun && mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (d) => AlertDialog(
+          title: const Text('已达预算上限 · 先交付已有结果'),
+          content: Text(
+              '${gate.reason}\n\n本次继续不会发起新模型调用，已有成果保留在本页。下次调用费用按估算预留 $nextEst 美元。'),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.pop(d);
+                Navigator.of(context).push<void>(MozePageRoute<void>(
+                  builder: (_) =>
+                      MozeQualityControlsPage(workspaceScope: wsScope),
+                ));
+              },
+              child: const Text('调整预算'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(d),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
+      );
       return;
     }
     var text = t(
@@ -1927,7 +3021,7 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     int calls = before['calls'] as int? ?? 4,
         rounds = before['rounds'] as int? ?? 2;
     final result = await showModalBottomSheet<bool>(
-      sheetAnimationStyle: MozeMotion.style(context),
+        sheetAnimationStyle: MozeMotion.sheetStyle(context),
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
@@ -2018,12 +3112,52 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     }
   }
 
+  Widget _runPanel(BuildContext context) => TaskRunPanel(
+        runs: _allRuns,
+        selectedRunId: _selectedRunId,
+        runScope: _runScope,
+        anchorRunId: _runAnchorId,
+        onSelectScope: (scope, run) {
+          final id = run?['id'];
+          setState(() {
+            _runScope = scope;
+            if (id is String && id.isNotEmpty) _selectedRunId = id;
+          });
+        },
+        targetId: _runTargetId,
+        locating: _locatingRun,
+        locateError: _runLocateError,
+        targetMissing: _runTargetMissing,
+        missingReason: _runMissingReason ?? _runTargetIssue,
+        legacyNotice: _legacyNotice,
+        onStopLocate: _locatingRun ? _stopLocateTargetRun : null,
+        onRetryLocate: () => unawaited(_locateTargetRun()),
+        busy: _retryBusy || _saving,
+        onSelectRun: (run) {
+          final id = run['id'];
+          if (id is String && id.isNotEmpty) {
+            setState(() {
+              _selectedRunId = id;
+              _runAnchorId = id;
+              _runScope = MozeRunHistoryScope.all;
+            });
+          }
+        },
+        onAction: _openFailureRoute,
+        onOpenFiles: widget.files,
+        onViewSource: _viewArtifactSource,
+        onReloadResult: _reloadRunResult,
+        onRetryStep: (run) => _retryRun(run, 'step'),
+        onRetryTask: (run) => _retryRun(run, 'task'),
+        onCopyDiagnostics: _copyRunDiagnostics,
+      );
+
   @override
   Widget build(BuildContext context) {
     final data = _detail ?? widget.row;
     final status = data['status'];
     final busy = _workActive(data);
-    final history = _maps(data['events']);
+    final history = [..._olderEvents, ..._maps(data['events'])];
     final turn = _workMap(data['noticeTurn']);
     final usage = _workMap(data['usage']);
     final policy = _workMap(data['policy']);
@@ -2042,7 +3176,8 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
             : t('Open chat', '打开对话');
     final canContinue = status != 'done' &&
         data['resume'] is Map &&
-        const {'local', 'host'}.contains(_workMap(data['handoffSource'])['origin']) &&
+        const {'local', 'host'}
+            .contains(_workMap(data['handoffSource'])['origin']) &&
         _workMap(data['draftHandoff'])['unknown'] != true;
     final Widget? secondary = busy && data['turnId'] is String
         ? TextButton(
@@ -2058,64 +3193,210 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
     final heading = <Widget>[
       if (_saving || _detail == null && _error == null)
         const LinearProgressIndicator(),
+      if (_error != null && _runTargetIssue != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(
+            mozeTaskOpenIssueText(
+              MozeTaskOpenIssue.values.firstWhere(
+                (issue) => issue.name == _runTargetIssue,
+                orElse: () => MozeTaskOpenIssue.offline,
+              ),
+              zh: Localizations.localeOf(context).languageCode == 'zh',
+            ),
+            key: const ValueKey('task-open-issue'),
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: Theme.of(context).colorScheme.error),
+          ),
+        ),
       if (_error != null) _TaskProblem(message: _error!, retry: _load),
-                  Text(_localizeThreadTitle(context, data['title']),
-                      style: AppTextStyle.title2.of(context, emphasized: true)),
-                  const SizedBox(height: 8),
-                  MozeStatusLabel(
-                    _stateName(context, status),
-                    tone: switch (status) {
-                      'waiting' || 'parked' => MozeTone.attention,
-                      'running' => MozeTone.active,
-                      'failed' || 'interrupted' => MozeTone.error,
-                      _ => MozeTone.neutral,
-                    },
-                    icon: switch (status) {
-                      'waiting' || 'parked' => Icons.schedule_outlined,
-                      'running' => Icons.play_circle_outline,
-                      'failed' || 'interrupted' => Icons.error_outline,
-                      'stopped' => Icons.stop_circle_outlined,
-                      'done' => Icons.check_circle_outline,
-                      _ => Icons.chat_bubble_outline,
-                    },
-                    detail: widget.row['botName'] as String?,
-                  ),
-                  const SizedBox(height: 12),
-                  if (_detail != null) ..._draftPanel(data, canAct && !busy),
-                  if ((data['model'] is String && (data['model'] as String).trim().isNotEmpty) ||
-                      (data['instance'] is String && (data['instance'] as String).trim().isNotEmpty))
-                    Wrap(spacing: 12, runSpacing: 4, children: [
-                      if (data['model'] is String && (data['model'] as String).trim().isNotEmpty)
-                        Text('${t('Model: ', '模型：')}${data['model']}', style: MozeStyle.metadata(context)),
-                      if (data['instance'] is String && (data['instance'] as String).trim().isNotEmpty)
-                        Text('${t('Runtime: ', '环境：')}${data['instance']}', style: MozeStyle.metadata(context)),
-                    ]),
-                  if (data['step'] != null)
-                    Text('${data['step']}', style: AppTextStyle.subheadline.of(context, emphasized: true).copyWith(color: scheme.primary)),
+      if (_error != null &&
+          (WorkspaceScope.pinnedScope ?? '').startsWith('mac:'))
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            key: const ValueKey('task-check-connection'),
+            onPressed: () {
+              final scope = WorkspaceScope.pinnedScope ?? '';
+              final deviceId =
+                  scope.startsWith('mac:') ? scope.substring(4) : '';
+              final pinnedThread = _ids['threadId'];
+              unawaited(runMozeConnectionCheck(
+                context,
+                deviceId: deviceId,
+                isStillCurrent: () =>
+                    mounted &&
+                    (WorkspaceScope.pinnedScope ?? '') == scope &&
+                    _ids['threadId'] == pinnedThread,
+                onRecovered: () => _load(),
+              ));
+            },
+            icon: const AppIcon(Icons.network_check, size: 18),
+            label: Text(t('Check connection', '检查连接')),
+          ),
+        ),
+      Text(_localizeThreadTitle(context, data['title']),
+          style: AppTextStyle.title2.of(context, emphasized: true)),
+      const SizedBox(height: 8),
+      MozeStatusLabel(
+        _stateName(context, status),
+        tone: switch (status) {
+          'waiting' || 'parked' => MozeTone.attention,
+          'running' => MozeTone.active,
+          'failed' || 'interrupted' => MozeTone.error,
+          _ => MozeTone.neutral,
+        },
+        icon: switch (status) {
+          'waiting' || 'parked' => Icons.schedule_outlined,
+          'running' => Icons.play_circle_outline,
+          'failed' || 'interrupted' => Icons.error_outline,
+          'stopped' => Icons.stop_circle_outlined,
+          'done' => Icons.check_circle_outline,
+          _ => Icons.chat_bubble_outline,
+        },
+        detail: widget.row['botName'] as String?,
+      ),
+      const SizedBox(height: 12),
+      if (_detail != null) ..._draftPanel(data, canAct && !busy),
+      if ((data['model'] is String &&
+              (data['model'] as String).trim().isNotEmpty) ||
+          (data['instance'] is String &&
+              (data['instance'] as String).trim().isNotEmpty))
+        Wrap(spacing: 12, runSpacing: 4, children: [
+          if (data['model'] is String &&
+              (data['model'] as String).trim().isNotEmpty)
+            Text('${t('Model: ', '模型：')}${data['model']}',
+                style: MozeStyle.metadata(context)),
+          if (data['instance'] is String &&
+              (data['instance'] as String).trim().isNotEmpty)
+            Text('${t('Runtime: ', '环境：')}${data['instance']}',
+                style: MozeStyle.metadata(context)),
+        ]),
+      if (data['step'] != null)
+        Text('${data['step']}',
+            style: AppTextStyle.subheadline
+                .of(context, emphasized: true)
+                .copyWith(color: scheme.primary)),
     ];
     final entries = <Widget>[
-                  if (_detail != null && widget.row['fromNotice']==true)
-                    Padding(padding: const EdgeInsets.only(bottom:14),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-                      if (turn['id']!=null && turn['id']==widget.row['noticeId']) ...[
-                        Text(turn['success']==true ? t('Notified turn · Finished','通知对应轮次 · 已结束') : t('Notified turn · Failed','通知对应轮次 · 失败'),
-                          key: const ValueKey('notice-exact-turn'),style:Theme.of(context).textTheme.titleMedium),
-                        SelectableText('${turn['text'] ?? ''}'),
-                      ] else Text(t('Original turn unavailable.', '原轮次暂不可用。')),
-                      Text(t('Current task status: ', '任务当前状态：')+_stateName(context,status)),
-                    ])),
-                  TaskOutputs(
-                      detail: data,
-                      assistant: '${widget.row['botName'] ?? ''}',
-                      time: (ms) => _workTime(context, ms),
-                      reload: () => _workRequest('detail', _ids)),
-                  const SizedBox(height: 12),
-                  MozeSectionHeader(t('Activity · latest first', '执行记录 · 最新在前')), 
-                  if (data['earlier'] == true)
-                    Text(t('Last 100 messages. Open the chat for more.',
-                        '仅展示最近 100 条消息，完整记录请打开原对话。')),
-                  for (final row in history.reversed)
-                    _activityRow(context, row),
-
+      MozeV070DelegationIsland(
+        workspaceScope: WorkspaceScope.pinnedScope ?? 'local',
+        margin: const EdgeInsets.only(bottom: 10),
+        onOpenPage: () => unawaited(
+          Navigator.of(context).push<void>(
+            MozePageRoute(
+              builder: (_) => MozeV070DelegationPage(
+                workspaceScope: WorkspaceScope.pinnedScope ?? 'local',
+              ),
+            ),
+          ),
+        ),
+      ),
+      if (_detail != null && data['runs'] is List) _runPanel(context),
+      if (_detail != null && widget.row['fromNotice'] == true)
+        Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              if (turn['id'] != null &&
+                  turn['id'] == widget.row['noticeId']) ...[
+                Text(
+                    turn['success'] == true
+                        ? t('Notified turn · Finished', '通知对应轮次 · 已结束')
+                        : t('Notified turn · Failed', '通知对应轮次 · 失败'),
+                    key: const ValueKey('notice-exact-turn'),
+                    style: Theme.of(context).textTheme.titleMedium),
+                MozeSelectableText('${turn['text'] ?? ''}'),
+              ] else
+                Text(t('Original turn unavailable.', '原轮次暂不可用。')),
+              Text(t('Current task status: ', '任务当前状态：') +
+                  _stateName(context, status)),
+            ])),
+      TaskOutputs(
+          detail: data,
+          assistant: '${widget.row['botName'] ?? ''}',
+          time: (ms) => _workTime(context, ms),
+          reload: () => _workRequest('detail', _ids),
+          loadHandoffTargets: defaultTargetPlatform == TargetPlatform.android
+              ? () async {
+                  final rows = await _native
+                      .invokeListMethod<Object?>('getComputerConnections');
+                  if (rows == null) return const [];
+                  return rows
+                      .whereType<Map>()
+                      .map((row) => Map<String, Object?>.from(row))
+                      .toList(growable: false);
+                }
+              : null,
+          onTransferArtifact: defaultTargetPlatform == TargetPlatform.android
+              ? (request) async {
+                  final sourceTask =
+                      '${data['title'] ?? widget.row['title'] ?? ''}'.trim();
+                  final sourceDevice =
+                      (WorkspaceScope.pinnedScope ?? 'local').startsWith('mac:')
+                          ? 'Mac'
+                          : t('This device', '本机');
+                  await pickDesktopFiles(
+                    context,
+                    request.targetId,
+                    request.targetLabel,
+                    artifactRef: request.artifactRef,
+                    sourceTask: sourceTask.isEmpty ? null : sourceTask,
+                    sourceDevice: sourceDevice,
+                  );
+                }
+              : null),
+      const SizedBox(height: 12),
+      MozeSectionHeader(t('Activity · latest first', '执行记录 · 最新在前')),
+      if (_olderEarlier || _olderEvents.isNotEmpty)
+        Text(_olderEvents.isEmpty
+            ? t('Last 100 messages. Open the chat for more.',
+                '仅展示最近 100 条消息，完整记录请打开原对话。')
+            : _olderEarlier
+                ? t('Older messages loaded. More remain in the original chat.',
+                    '已加载更早消息，更多记录仍在原对话中。')
+                : t('Older messages loaded.', '已加载更早消息。')),
+      if (_olderEarlier && !_locatingRun)
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: OutlinedButton.icon(
+            key: const ValueKey('load-older-activity'),
+            onPressed:
+                _olderLoading ? null : () => unawaited(_loadOlderEvents()),
+            icon: _olderLoading
+                ? const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.expand_more, size: 18),
+            label: Text(_olderLoading
+                ? t('Loading earlier records…', '正在加载更早记录…')
+                : t('Load earlier activity', '继续加载更早记录')),
+          ),
+        ),
+      if (_olderLoadError != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Row(children: [
+            Expanded(
+              child: Text(_olderLoadError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            ),
+            TextButton(
+              key: const ValueKey('retry-older-activity'),
+              onPressed:
+                  _olderLoading ? null : () => unawaited(_loadOlderEvents()),
+              child: Text(t('Retry', '重试')),
+            ),
+          ]),
+        ),
+      for (final (index, row) in history.reversed.indexed)
+        _activityRow(
+          context,
+          row,
+          isCurrent: index == 0 && (busy || status == 'waiting'),
+        ),
     ];
     final tools = <Widget>[
       const SizedBox(height: 12),
@@ -2124,169 +3405,197 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
           contentPadding: EdgeInsets.zero,
           leading: const AppIcon(Icons.file_download_outlined),
           title: Text(t('Export latest result', '导出最新结果')),
-          enabled: canAct && !busy && history.any((e) =>
-              const {'bot', 'assistant'}.contains(e['role']) &&
-              e['kind'] == 'text' && e['tool'] == null && e['card'] == null &&
-              e['text'] is String && (e['text'] as String).trim().isNotEmpty),
+          enabled: canAct &&
+              !busy &&
+              history.any((e) =>
+                  const {'bot', 'assistant'}.contains(e['role']) &&
+                  e['kind'] == 'text' &&
+                  e['tool'] == null &&
+                  e['card'] == null &&
+                  e['text'] is String &&
+                  (e['text'] as String).trim().isNotEmpty),
           onTap: () {
             final zh = Localizations.localeOf(context).languageCode == 'zh';
             final source = _workMap(data['handoffSource']);
             bool same() {
               final live = _workMap(_detail?['handoffSource']);
-              return mounted && !_leaving && _foreground && _error == null &&
-                  _detail?['botId'] == data['botId'] && _detail?['threadId'] == data['threadId'] &&
+              return mounted &&
+                  !_leaving &&
+                  _foreground &&
+                  _error == null &&
+                  _detail?['botId'] == data['botId'] &&
+                  _detail?['threadId'] == data['threadId'] &&
                   _detail?['lastEvent'] == data['lastEvent'] &&
-                  const ['workspaceId', 'targetId', 'origin'].every((k) => live[k] == source[k]);
+                  const ['workspaceId', 'targetId', 'origin']
+                      .every((k) => live[k] == source[k]);
             }
-            unawaited(showMozeDocumentExport(context, title: '${data['title'] ?? ''}',
-                current: same,
-                task: () async {
-                  final fresh = await _snapshot();
-                  if (!same() || fresh['lastEvent'] != data['lastEvent'] ||
-                      _workMap(fresh['handoffSource'])['targetId'] != source['targetId'] ||
-                      _workActive(fresh)) {
-                    throw const FormatException('task_changed');
-                  }
-                  return mozeTaskResult(fresh, chinese: zh,
-                      fetchFull: (request) => _workRequest('noteSource', request));
-                }));
+
+            unawaited(showMozeDocumentExport(context,
+                title: '${data['title'] ?? ''}', current: same, task: () async {
+              final fresh = await _snapshot();
+              if (!same() ||
+                  fresh['lastEvent'] != data['lastEvent'] ||
+                  _workMap(fresh['handoffSource'])['targetId'] !=
+                      source['targetId'] ||
+                  _workActive(fresh)) {
+                throw const FormatException('task_changed');
+              }
+              return mozeTaskResult(fresh,
+                  chinese: zh,
+                  fetchFull: (request) => _workRequest('noteSource', request));
+            }));
           }),
-                  if (usage.isNotEmpty)
-                    ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.data_usage),
-                        title: Text(
-                            '${usage['input'] ?? 0} ↓   ${usage['output'] ?? 0} ↑   tokens'),
-                        subtitle: Text(usage['costUsd'] is num
-                            ? 'USD ${(usage['costUsd'] as num).toStringAsFixed(4)}'
-                            : t('Cost unavailable', '未返回费用')),
-                        onTap: () => _finish('usage')),
-                  ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.hub_outlined),
-                      title: Text(t('Model review', '模型评审')),
-                      subtitle: Text([
-                        mode,
-                        if (['team', 'review'].contains(policy['mode']))
-                          t("Up to ${policy['calls']} extra calls",
-                              "最多 ${policy['calls']} 次额外调用")
-                      ].join(' · ')),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: canAct && !busy ? _policy : null),
-                  if (data['canWatch'] == true &&
-                      data['pairedWatchBinding'] is String)
-                    SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: data['watched'] == true,
-                        title: Text(t('Follow on this device', '在这台设备上关注')),
-                        subtitle: Text(t(
-                            'Check Task updates after reconnecting. Turning this off clears this device’s updates for this task.',
-                            '重连后在「任务更新」查看结果。关闭后清除此设备上该任务的通知。')),
-                        onChanged: !canAct
-                            ? null
-                            : (v) => _action(() async {
-                                  final result = await _workRequest('pairedWatch', {
-                                    ..._ids,
-                                    'enabled': v,
-                                    'binding': data['pairedWatchBinding'],
-                                  });
-                                  if (result['watched'] != v) {
-                                    throw StateError(t(
-                                        'Refresh to check this watch.',
-                                        '请刷新查看关注状态。'));
-                                  }
-                                }))
-                  else if (data['canWatch'] == true &&
-                      _workMap(data['handoffSource'])['origin'] != 'companion')
-                    SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: data['watched'] == true,
-                        title: Text(t('Notify when turns finish', '每轮结束时通知我')),
-                        subtitle: Text(t(
-                            'Uses Android notification permissions.',
-                            '需要系统允许 Moze 发送通知。')),
-                        onChanged: !canAct
-                            ? null
-                            : (v) => _action(() async {
-                                  await _workRequest('watch', {
-                                    ..._ids,
-                                    'enabled': v,
-                                    'revision': data['revision']
-                                  });
-                                })),
-                  Wrap(spacing: 8, runSpacing: 8, children: [
-                    ActionChip(
-                        avatar: const Icon(Icons.folder_outlined, size: 18),
-                        label: Text(t('Files', '任务文件')),
-                        onPressed: widget.files),
-                    ActionChip(
-                        avatar: const Icon(Icons.memory, size: 18),
-                        label: Text(t('Local model', '本地模型')),
-                        onPressed: () => _finish('local')),
-                  ]),
+      if (usage.isNotEmpty)
+        ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.data_usage),
+            title: Text(
+                '${usage['input'] ?? 0} ↓   ${usage['output'] ?? 0} ↑   tokens'),
+            subtitle: Text(usage['costUsd'] is num
+                ? 'USD ${(usage['costUsd'] as num).toStringAsFixed(4)}'
+                : t('Cost unavailable', '未返回费用')),
+            onTap: () => _finish('usage')),
+      if (_detail != null) _costBreakdownCard(data),
+      ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.hub_outlined),
+          title: Text(t('Model review', '模型评审')),
+          subtitle: Text([
+            mode,
+            if (['team', 'review'].contains(policy['mode']))
+              t("Up to ${policy['calls']} extra calls",
+                  "最多 ${policy['calls']} 次额外调用")
+          ].join(' · ')),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: canAct && !busy ? _policy : null),
+      if (data['canWatch'] == true && data['pairedWatchBinding'] is String)
+        SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: data['watched'] == true,
+            title: Text(t('Follow on this device', '在这台设备上关注')),
+            subtitle: Text(t(
+                'Check Task updates after reconnecting. Turning this off clears this device’s updates for this task.',
+                '重连后在「任务更新」查看结果。关闭后清除此设备上该任务的通知。')),
+            onChanged: !canAct
+                ? null
+                : (v) => _action(() async {
+                      final result = await _workRequest('pairedWatch', {
+                        ..._ids,
+                        'enabled': v,
+                        'binding': data['pairedWatchBinding'],
+                      });
+                      if (result['watched'] != v) {
+                        throw StateError(
+                            t('Refresh to check this watch.', '请刷新查看关注状态。'));
+                      }
+                    }))
+      else if (data['canWatch'] == true &&
+          _workMap(data['handoffSource'])['origin'] != 'companion')
+        SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: data['watched'] == true,
+            title: Text(t('Notify when turns finish', '每轮结束时通知我')),
+            subtitle: Text(t(
+                'Uses Android notification permissions.', '需要系统允许 Moze 发送通知。')),
+            onChanged: !canAct
+                ? null
+                : (v) => _action(() async {
+                      await _workRequest('watch', {
+                        ..._ids,
+                        'enabled': v,
+                        'revision': data['revision']
+                      });
+                    })),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        ActionChip(
+            avatar: const Icon(Icons.folder_outlined, size: 18),
+            label: Text(t('Files', '任务文件')),
+            onPressed: widget.files),
+        ActionChip(
+            avatar: const Icon(Icons.memory, size: 18),
+            label: Text(t('Local model', '本地模型')),
+            onPressed: () => _finish('local')),
+      ]),
     ];
-    return Scaffold(
-        appBar: AppBar(
-          automaticallyImplyLeading: widget.closePane == null,
-          leading: widget.closePane == null ? null : IconButton(
-            tooltip: t('Close details', '关闭详情'),
-            icon: const Icon(Icons.close),
-            onPressed: () => _finish(),
-          ),
-          title: Text(t('Task details', '任务详情'), maxLines: 1,
-              overflow: TextOverflow.ellipsis), actions: [
-          IconButton(
-              tooltip: t('Refresh task', '刷新任务'),
-              onPressed: _load,
-              icon: const Icon(Icons.refresh)),
-          IconButton(
-              tooltip: t('Move to project', '移至项目'),
-              onPressed:
-                  !canAct || busy ? null : () => _finish('move'),
-              icon: const Icon(Icons.drive_file_move_outline)),
-        ]),
-        bottomNavigationBar: desktop
-            ? WorkbenchDesktopFooter(
-                label: qaLabel, onPressed: () => _finish('chat'), secondary: secondary)
-            : DecoratedBox(
-                decoration: BoxDecoration(
-                  color: SurfaceLevel.page.colorOf(scheme),
-                  border: Border(top: BorderSide(color: scheme.onSurface.withValues(alpha: .11), width: 0)),
-                ),
-                child: SafeArea(
-                top: false,
-                minimum: const EdgeInsets.fromLTRB(12, 5, 12, 8),
-                child: MozeActionRow(
-                  alignment: WrapAlignment.end,
-                  children: [
-                    if (secondary != null) secondary,
-                    FilledButton(
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+    return KeyedSubtree(
+        key: ValueKey('task-detail-loaded-${_detail != null}'),
+        child: Scaffold(
+            appBar: AppBar(
+                automaticallyImplyLeading: widget.closePane == null,
+                leading: widget.closePane == null
+                    ? null
+                    : IconButton(
+                        tooltip: t('Close details', '关闭详情'),
+                        icon: const Icon(Icons.close),
+                        onPressed: () => _finish(),
                       ),
-                      onPressed: () => _finish('chat'),
-                      child: Text(qaLabel),
+                title: Text(t('Task details', '任务详情'),
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                actions: [
+                  IconButton(
+                      tooltip: t('Refresh task', '刷新任务'),
+                      onPressed: _load,
+                      icon: const Icon(Icons.refresh)),
+                  IconButton(
+                      tooltip: t('Move to project', '移至项目'),
+                      onPressed: !canAct || busy ? null : () => _finish('move'),
+                      icon: const Icon(Icons.drive_file_move_outline)),
+                ]),
+            bottomNavigationBar: desktop
+                ? WorkbenchDesktopFooter(
+                    label: qaLabel,
+                    onPressed: _finishChat,
+                    secondary: secondary)
+                : DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: SurfaceLevel.page.colorOf(scheme),
+                      border: Border(
+                          top: BorderSide(
+                              color: scheme.onSurface.withValues(alpha: .11),
+                              width: 0)),
                     ),
-                  ],
-                ))),
-        body: RefreshIndicator(
-            onRefresh: _load,
-            child: desktop
-                ? WorkbenchDesktopBody(header: heading, content: entries, tools: tools)
-                : ListView(
-                    key: const PageStorageKey('task-detail-content'),
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-                    children: [...heading, ...entries, ...tools],
-                  )));
+                    child: SafeArea(
+                        top: false,
+                        minimum: const EdgeInsets.fromLTRB(12, 5, 12, 8),
+                        child: MozeActionRow(
+                          alignment: WrapAlignment.end,
+                          children: [
+                            if (secondary != null) secondary,
+                            FilledButton(
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(48, 48),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 18, vertical: 10),
+                              ),
+                              onPressed: _finishChat,
+                              child: Text(qaLabel),
+                            ),
+                          ],
+                        ))),
+            body: RefreshIndicator(
+                onRefresh: _load,
+                child: desktop
+                    ? WorkbenchDesktopBody(
+                        header: heading, content: entries, tools: tools)
+                    : ListView(
+                        key: const PageStorageKey('task-detail-content'),
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                        children: [...heading, ...entries, ...tools],
+                      ))));
   }
-  Widget _activityRow(BuildContext context, _WorkRow row) {
+
+  Widget _activityRow(
+    BuildContext context,
+    _WorkRow row, {
+    bool isCurrent = false,
+  }) {
     final colors = Theme.of(context).colorScheme;
     final at = row['at'];
     final time = at is num && at > 0 ? _workTime(context, at) : '';
     final author = [
-      row['tool'] ?? (row['role'] == 'user' ? t('You', '你') : widget.row['botName']),
+      row['tool'] ??
+          (row['role'] == 'user' ? t('You', '你') : widget.row['botName']),
       if (row['clipped'] == true) t('Excerpt', '摘录'),
     ].whereType<String>().join(' · ');
     final message = [
@@ -2294,47 +3603,98 @@ class _TaskDetailState extends State<_TaskDetail> with WidgetsBindingObserver {
       for (final r in _maps(row['reviews']))
         "${r['ok'] == true ? '✓' : '×'} ${r['role']} · ${r['model']}",
     ].where((text) => text.isNotEmpty).join('\n');
+    final meta = [
+      author,
+      if (time.isNotEmpty) time,
+      if (isCurrent) t('Current step', '当前步骤'),
+    ].join(' · ');
+    final icon = AppIcon(
+      row['tool'] != null
+          ? Icons.build_outlined
+          : row['role'] == 'user'
+              ? Icons.person_outline
+              : Icons.auto_awesome_outlined,
+      color: row['ok'] == false || row['outcome'] == false
+          ? colors.error
+          : isCurrent
+              ? colors.primary
+              : colors.onSurfaceVariant,
+      size: 20,
+    );
     final note = row['kind'] == 'text' && '${row['text'] ?? ''}'.isNotEmpty
         ? IconButton(
             icon: const Icon(Icons.bookmark_add_outlined),
             tooltip: t('Save as note', '存为记忆'),
             onPressed: () => _noteFrom(row))
         : null;
+    // Long or multi-line records keep the timeline calm by default and expand
+    // in place. Short rows stay single-line for fast history scanning.
+    if (message.trim().length > 120 ||
+        message.contains('\n') ||
+        _maps(row['reviews']).isNotEmpty) {
+      final firstLine = message.split('\n').first.trim();
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Card(
+          elevation: 0,
+          margin: EdgeInsets.zero,
+          color: isCurrent
+              ? colors.primaryContainer.withValues(alpha: 0.35)
+              : SurfaceLevel.card.colorOf(colors),
+          child: ExpansionTile(
+            key: ValueKey(
+              'task-activity-${at ?? ''}-${row['tool'] ?? row['role'] ?? ''}',
+            ),
+            dense: true,
+            leading: icon,
+            title: Text(meta, maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              firstLine,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: MozeStyle.metadata(context),
+            ),
+            childrenPadding: const EdgeInsets.fromLTRB(16, 0, 12, 12),
+            children: [
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: MozeSelectableText(message),
+              ),
+              if (note != null)
+                Align(alignment: AlignmentDirectional.centerEnd, child: note),
+            ],
+          ),
+        ),
+      );
+    }
     if (MediaQuery.textScalerOf(context).scale(14) > 19) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Expanded(child: Wrap(spacing: 8, runSpacing: 2, children: [
-              Text(author, style: Theme.of(context).textTheme.titleSmall),
-              if (time.isNotEmpty) Text(time, style: MozeStyle.time(context)),
+            Expanded(
+                child: Wrap(spacing: 8, runSpacing: 2, children: [
+              Text(meta, style: Theme.of(context).textTheme.titleSmall),
             ])),
             if (note != null) note,
           ]),
-          if (message.isNotEmpty) Text(message, style: Theme.of(context).textTheme.bodyMedium),
+          if (message.isNotEmpty)
+            Text(message, style: Theme.of(context).textTheme.bodyMedium),
         ]),
       );
     }
     return ListTile(
       contentPadding: EdgeInsets.zero,
       titleTextStyle: MozeStyle.metadata(context),
-      subtitleTextStyle: AppTextStyle.subheadline.of(context).copyWith(color: colors.onSurface),
-      leading: AppIcon(
-        row['tool'] != null
-            ? Icons.build_outlined
-            : row['role'] == 'user'
-                ? Icons.person_outline : Icons.auto_awesome_outlined,
-        color: row['ok'] == false || row['outcome'] == false
-            ? colors.error : colors.onSurfaceVariant,
-        size: 20,
-      ),
-      title: Text([author, if (time.isNotEmpty) time].join(' · '),
-          maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitleTextStyle: AppTextStyle.subheadline
+          .of(context)
+          .copyWith(color: colors.onSurface),
+      leading: icon,
+      title: Text(meta, maxLines: 2, overflow: TextOverflow.ellipsis),
       subtitle: Text(message, maxLines: 5, overflow: TextOverflow.ellipsis),
       trailing: note,
     );
   }
-
 }
 
 class _NotesPage extends StatefulWidget {
@@ -2443,8 +3803,9 @@ class _NotesPageState extends State<_NotesPage> {
                                         })),
                             const SizedBox(height: 12),
                             if (seed != null)
-                              Text(t('Source excerpt · keep the passage to save. Limit: 1,400.',
-                                '原文摘录 · 留下要保存的片段，最多 1,400 字。')),
+                              Text(t(
+                                  'Source excerpt · keep the passage to save. Limit: 1,400.',
+                                  '原文摘录 · 留下要保存的片段，最多 1,400 字。')),
                             TextFormField(
                                 initialValue: text,
                                 minLines: 3,
@@ -2515,7 +3876,9 @@ class _NotesPageState extends State<_NotesPage> {
                                 ? null
                                 : () async {
                                     if (text.trim().length > 1400) {
-                                      update(() => failure = t('Shorten the excerpt to 1,400 before saving.', '选段超长，请裁到 1,400 字内再保存。'));
+                                      update(() => failure = t(
+                                          'Shorten the excerpt to 1,400 before saving.',
+                                          '选段超长，请裁到 1,400 字内再保存。'));
                                       return;
                                     }
                                     if (text.trim().isEmpty ||
@@ -2617,13 +3980,71 @@ class _NotesPageState extends State<_NotesPage> {
                   ? t('These notes apply across this assistant’s projects.',
                       '这些记忆适用于此助手下的所有项目。')
                   : t('Only used in this project.', '只在该项目中使用。')),
+              const SizedBox(height: 10),
+              MozeV070IslandSurface(
+                tone: MozeV070IslandTone.subtle,
+                padding: EdgeInsets.zero,
+                child: Column(
+                  children: [
+                    ListTile(
+                      key: const ValueKey('v070-notes-preferences'),
+                      leading: const Icon(Icons.tune_rounded, size: 20),
+                      title:
+                          Text(t('Personal preferences', '个人偏好（影响安排、设备与文件）')),
+                      subtitle: Text(t(
+                        'Explicit rules and suggestions with source, scope and expiry. Stored separately from assistant notes.',
+                        '明确设置与待确认建议，保留来源、范围和到期；与助手/项目记忆分开保存。',
+                      )),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => unawaited(Navigator.of(context).push<void>(
+                        MozePageRoute(
+                          builder: (_) => MozeV070PreferenceRoutePage(
+                            workspaceScope:
+                                WorkspaceScope.pinnedScope ?? 'local',
+                          ),
+                        ),
+                      )),
+                    ),
+                    Divider(
+                      height: 1,
+                      indent: 52,
+                      color: Theme.of(context)
+                          .colorScheme
+                          .outlineVariant
+                          .withValues(alpha: 0.45),
+                    ),
+                    ListTile(
+                      key: const ValueKey('v070-notes-assistant'),
+                      leading:
+                          const Icon(Icons.auto_awesome_outlined, size: 20),
+                      title: Text(
+                          t('Proactive assistant & watch rules', '主动助手与监控规则')),
+                      subtitle: Text(t(
+                        'Today changes, reminder categories, quiet hours and event/folder watchers.',
+                        '今日变化、提醒分类、安静时段，以及任务事件或共享目录监控规则。',
+                      )),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => unawaited(Navigator.of(context).push<void>(
+                        MozePageRoute(
+                          builder: (_) => MozeV070AssistantPage(
+                            workspaceScope:
+                                WorkspaceScope.pinnedScope ?? 'local',
+                          ),
+                        ),
+                      )),
+                    ),
+                  ],
+                ),
+              ),
               const SizedBox(height: 16),
               TextField(
                   decoration: InputDecoration(
-                      prefixIcon: const AppIcon(Icons.search, size: MozeStyle.iconSize),
+                      prefixIcon:
+                          const AppIcon(Icons.search, size: MozeStyle.iconSize),
                       hintText: t('Search saved notes', '搜索手动保存的记忆'),
                       filled: true,
-                      fillColor: context.raisedSurfaceLevel.colorOf(Theme.of(context).colorScheme),
+                      fillColor: context.raisedSurfaceLevel
+                          .colorOf(Theme.of(context).colorScheme),
                       border: AppShape.input),
                   onChanged: (v) => setState(() => _query = v.toLowerCase())),
               if (_error != null)

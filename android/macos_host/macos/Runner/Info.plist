@@ -42,5 +42,13 @@
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Moze captures this Mac's screen only while a paired phone has remote desktop open.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Moze 读取和写入你选择的系统日历，以便把确认后的个人安排同步到设备日历。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Moze 需要完整日历访问权限来读取忙闲并在写入后回读校验。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Moze 在你主动开始连续语音时使用麦克风，默认不保存原始录音。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Moze 用系统语音识别把你说的内容转成可编辑候选，优先使用离线识别。</string>
 </dict>
 </plist>

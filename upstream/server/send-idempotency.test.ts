@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { acceptedSendMatch, parseSendId, parseStopId, sendFingerprint, SendSequencer, StopReceipts } from "./send-idempotency.ts";
+import { acceptedSendMatch, parseSendId, parseStopId, resolveSendStatus, sendFingerprint, SendSequencer, StopReceipts } from "./send-idempotency.ts";
 import type { Message } from "./store.ts";
 
 function userMessage(overrides: Partial<Message> = {}): Message {
@@ -108,6 +108,59 @@ describe("send idempotency", () => {
     expect(secondWork).not.toHaveBeenCalled();
 
     await expect(sequencer.run("same-error", "one", secondWork)).resolves.toBe(2);
+  });
+});
+
+describe("pre-retry send status", () => {
+  const sendId = "send_1234567890123456";
+  it("reports a confirmed receipt for a matching accepted line, including goal mode", () => {
+    const message = userMessage({ replyToId: "reply-1" });
+    expect(resolveSendStatus({ messages: [message], sendId, text: "ship it", replyToId: "reply-1", mode: "chat" })).toEqual({
+      state: "confirmed",
+      messageId: "message-1",
+    });
+    const goal = userMessage({ channelMode: "goal", id: "message-2" });
+    expect(resolveSendStatus({ messages: [goal], sendId, text: "ship it", mode: "goal" })).toEqual({
+      state: "confirmed",
+      messageId: "message-2",
+    });
+  });
+
+  it("distinguishes absent, conflict, cancelled and queued receipts", () => {
+    expect(resolveSendStatus({ messages: [], sendId, text: "ship it", mode: "chat" })).toEqual({ state: "absent" });
+    expect(resolveSendStatus({
+      messages: [userMessage()],
+      sendId,
+      text: "different words",
+      mode: "chat",
+    })).toEqual({ state: "conflict" });
+    expect(resolveSendStatus({
+      messages: [userMessage()],
+      sendId,
+      text: "ship it",
+      mode: "goal",
+    })).toEqual({ state: "conflict" });
+    expect(resolveSendStatus({
+      messages: [],
+      sendId,
+      text: "ship it",
+      mode: "chat",
+      cancelled: true,
+    })).toEqual({ state: "cancelled" });
+    expect(resolveSendStatus({
+      messages: [],
+      sendId,
+      text: "ship it",
+      mode: "chat",
+      queued: { id: "queue-1", text: "ship it" },
+    })).toEqual({ state: "confirmed", messageId: "queue-1", queued: true });
+    expect(resolveSendStatus({
+      messages: [],
+      sendId,
+      text: "ship it",
+      mode: "chat",
+      queued: { id: "queue-1", text: "other" },
+    })).toEqual({ state: "conflict" });
   });
 });
 

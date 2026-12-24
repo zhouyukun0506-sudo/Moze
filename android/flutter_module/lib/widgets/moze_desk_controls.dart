@@ -82,14 +82,16 @@ class _DeskTab extends StatelessWidget {
         tab.isPhone ? phone?.unread == true : n == true || (n is num && n > 0);
     final localLabel = local?['title']?.toString().trim() ?? '';
     final title = phone?.title ?? (localLabel.isEmpty ? tab.title : localLabel);
-    final shape = AppShape.all(10);
+    final shape = AppShape.all(17);
     final foreground = active ? colors.onSurface : colors.onSurfaceVariant;
     final tag = mozeT(context, 'Unread', '未读');
     return Padding(
         padding: const EdgeInsetsDirectional.only(end: 4),
         child: Material(
             color: active
-                ? colors.primary.withValues(alpha: .10)
+                ? colors.brightness == Brightness.dark
+                    ? colors.surfaceContainerHigh
+                    : colors.surfaceContainerLowest
                 : Colors.transparent,
             shape: shape,
             animationDuration: MediaQuery.disableAnimationsOf(context)
@@ -125,7 +127,7 @@ class _DeskTab extends StatelessWidget {
                                         ],
                                         ConstrainedBox(
                                             constraints: BoxConstraints(
-                                                maxWidth: compact ? 120 : 178),
+                                                maxWidth: compact ? 120 : 242),
                                             child: Text(title,
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,

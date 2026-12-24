@@ -26,7 +26,7 @@ export const ENGINE_VERSIONS: Readonly<Record<string, EngineVersionPin>> = {
   claudeAgent: { target: LATEST, minimum: "2.1.267" },
   codex: { target: "0.167.0", minimum: "0.146.0" },
   geminiAgent: { target: "0.67.0", minimum: "0.67.0", acp: ["--acp"] },
-  kimiAgent: { target: "2.5.2", minimum: "2.4.1", acp: ["acp"] },
+  kimiAgent: { target: LATEST, minimum: "2.4.1", acp: ["acp"] },
   clineAgent: { target: "3.0.74", minimum: "3.0.70", acp: ["--acp", "--auto-approve", "false"] },
   copilotAgent: { target: "1.0.106", minimum: "1.0.103", acp: ["--acp", "--stdio"] },
   commandCodeAgent: { target: "1.88.4", minimum: "1.88.4", acp: ["acp"] },

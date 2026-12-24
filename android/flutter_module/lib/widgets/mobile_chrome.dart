@@ -4,6 +4,7 @@ import 'package:fl_clash/ui/surface.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icon.dart';
+import 'moze_liquid_surface.dart';
 import 'moze_primitives.dart';
 
 /// Keep the system status icons clear. The rest of Scaffold's measured
@@ -19,12 +20,72 @@ class MozeMobileViewport extends StatelessWidget {
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final status = statusInset.clamp(0.0, media.padding.top);
+    // The body extends behind the transparent AppBar and floating dock. Keep
+    // the page content padded below them, and fade anything that scrolls under
+    // their footprints so text never collides with the floating controls.
+    // These layers ignore pointers; they never take taps from the page.
+    final toolbar = (media.padding.top - status).clamp(0.0, double.infinity);
+    final bottomInset = media.padding.bottom.clamp(0.0, double.infinity);
+    final page = SurfaceLevel.page.colorOf(Theme.of(context).colorScheme);
     return Padding(
       padding: EdgeInsets.only(top: status),
       child: MediaQuery(
         data: media.copyWith(
             padding: media.padding.copyWith(top: media.padding.top - status)),
-        child: SafeArea(top: false, bottom: false, child: child),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            SafeArea(top: false, bottom: false, child: child),
+            if (toolbar > 0)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                height: toolbar + 18,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    key: const ValueKey('mobile-top-scrim'),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          page,
+                          page.withValues(alpha: .92),
+                          page.withValues(alpha: 0),
+                        ],
+                        stops: const [0, .62, 1],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            if (bottomInset > 0)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: bottomInset + 12,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    key: const ValueKey('mobile-bottom-scrim'),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          page,
+                          page.withValues(alpha: .86),
+                          page.withValues(alpha: 0),
+                        ],
+                        stops: const [0, .6, 1],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -60,7 +121,7 @@ class MozeMobileControl extends StatelessWidget {
         blurRadius: 5);
     if (glass) {
       return LiquidGlass(
-          style: LiquidGlassStyle.regular(scheme),
+          style: mozeGlassStyle(scheme),
           shadows: [shadow],
           child: button);
     }

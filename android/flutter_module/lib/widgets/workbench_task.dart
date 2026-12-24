@@ -4,7 +4,7 @@ typedef _TaskId = (Object?, Object?);
 _TaskId _taskId(_WorkRow row) => (row['botId'], row['threadId']);
 
 /// Retain the host's Material predictive-back gesture (including ColorOS).
-class _WorkbenchRoute<T> extends MaterialPageRoute<T> {
+class _WorkbenchRoute<T> extends MozePageRoute<T> {
   _WorkbenchRoute({required this.reduceMotion, required super.builder});
   final bool reduceMotion;
   @override

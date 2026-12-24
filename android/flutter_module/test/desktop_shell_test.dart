@@ -117,6 +117,9 @@ void main() {
     final original = tester.state(page);
     final field =
         find.descendant(of: page, matching: find.byType(EditableText)).first;
+    await chord(tester, LogicalKeyboardKey.keyL);
+    await tester.pump();
+    expect(tester.widget<EditableText>(field).focusNode.hasFocus, isTrue);
     await tester.enterText(field, 'Keep my draft');
     await tester.pump();
     final focus = FocusManager.instance.primaryFocus;

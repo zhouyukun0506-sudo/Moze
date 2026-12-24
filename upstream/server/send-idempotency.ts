@@ -37,6 +37,44 @@ export function acceptedSendMatch(
   return { kind: "match", message };
 }
 
+export type SendStatusAnswer =
+  | { state: "confirmed"; messageId?: string; queued?: boolean }
+  | { state: "absent" }
+  | { state: "conflict" }
+  | { state: "cancelled" };
+
+export interface QueuedSendLike {
+  id: string;
+  text: string;
+  replyToId?: string;
+  mode?: "chat" | "goal";
+}
+
+/** Answer a client's pre-retry verification from the same ledger that guards sends. */
+export function resolveSendStatus(input: {
+  messages: Message[];
+  sendId: string;
+  text: string;
+  replyToId?: string;
+  mode: "chat" | "goal";
+  cancelled?: boolean;
+  queued?: QueuedSendLike | null;
+}): SendStatusAnswer {
+  if (input.cancelled) return { state: "cancelled" };
+  const accepted = acceptedSendMatch(input.messages, input.sendId, input.text, input.replyToId, input.mode);
+  if (accepted.kind === "match") return { state: "confirmed", messageId: accepted.message.id };
+  if (accepted.kind === "conflict") return { state: "conflict" };
+  if (input.queued) {
+    if (input.queued.text !== input.text ||
+        input.queued.replyToId !== input.replyToId ||
+        (input.queued.mode ?? "chat") !== input.mode) {
+      return { state: "conflict" };
+    }
+    return { state: "confirmed", messageId: input.queued.id, queued: true };
+  }
+  return { state: "absent" };
+}
+
 export class SendSequencer {
   private readonly inFlight = new Map<string, { fingerprint: string; result: Promise<unknown> }>();
 

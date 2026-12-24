@@ -121,7 +121,9 @@ class _MozeDesktopChatSplitState extends State<MozeDesktopChatSplit>
                 SizedBox(
                     width: visible,
                     child: ColoredBox(
-                        color: blur ? Colors.transparent : scheme.chromeSurface,
+                        color: blur
+                            ? Colors.transparent
+                            : SurfaceLevel.page.colorOf(scheme),
                         child: ClipRect(
                             child: OverflowBox(
                                 alignment: AlignmentDirectional.centerStart,
@@ -130,7 +132,9 @@ class _MozeDesktopChatSplitState extends State<MozeDesktopChatSplit>
                                 child: sidebar)))),
                 Expanded(
                     key: const ValueKey('desktop-center-pane'),
-                    child: Material(color:Theme.of(context).scaffoldBackgroundColor, child:widget.content)),
+                    child: Material(
+                        color: SurfaceLevel.page.colorOf(scheme),
+                        child: widget.content)),
               ]),
               if (widget.expanded)
                 PositionedDirectional(

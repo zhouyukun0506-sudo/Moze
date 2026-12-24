@@ -13,7 +13,7 @@ const event = (fields: Record<string, unknown>): RuntimeEvent =>
 let currentTurn = "turn-1";
 const started = (turnId = "turn-1", threadId = THREAD) => { currentTurn = turnId; return event({ type: "turn.started", turnId, threadId }); };
 
-function harness(options: { quiet?: boolean; speaker?: { botId: string; name: string; color: string }; live?: () => boolean; leftOpen?: Message[] } = {}) {
+function harness(options: { quiet?: boolean | (() => boolean); speaker?: { botId: string; name: string; color: string }; live?: () => boolean; leftOpen?: Message[] } = {}) {
   const rows = new Map<string, Message[]>();
   const append = vi.fn((threadId: string, message: Omit<Message, "id" | "at">) => {
     const row = { ...message, id: `m-${(rows.get(threadId)?.length ?? 0) + 1}`, at: Date.now() } as Message;
@@ -39,7 +39,7 @@ function harness(options: { quiet?: boolean; speaker?: { botId: string; name: st
     speaker: () => options.speaker,
     runningEngine: () => "opencodeGo",
     engineName: (instanceId) => (instanceId === "opencodeGo" ? "OpenCode" : instanceId),
-    quiet: () => options.quiet === true,
+    quiet: () => typeof options.quiet === "function" ? options.quiet() : options.quiet === true,
     live: (_threadId, _turnId) => options.live?.() ?? true,
     leftOpen: () => (options.leftOpen ?? []).map((message) => ({ threadId: THREAD, message })),
     requests: { get: () => ({ messageId: `request-of-${currentTurn}`, turnId: currentTurn }) },
@@ -258,5 +258,60 @@ describe("first-reply rescue", () => {
     rescue.onEvent(started());
     vi.advanceTimersByTime(20_000);
     expect(rows()[0]).toMatchObject({ from: speaker, tool: { rescue: { botId: "bot-1", groupId: "room-1" } } });
+  });
+});
+
+describe("first reply rescue guards against cross-talk", () => {
+  it("never pauses, settles or closes a watch on events with no turnId or another turn's turnId", () => {
+    const { rescue, rows } = harness();
+    rescue.onEvent(started());
+
+    // Untagged noise arriving during the 20s wait must not pause or close the watch.
+    rescue.onEvent(event({ type: "turn.wait_started" }));
+    rescue.onEvent(event({ type: "turn.wait_ended" }));
+    rescue.onEvent(event({ type: "runtime.error", message: "untagged error" }));
+    rescue.onEvent(event({ type: "turn.completed", ok: true }));
+    rescue.onEvent(event({ type: "turn.completed", turnId: "someone-else", ok: true }));
+    vi.advanceTimersByTime(20_000);
+
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.tool?.name).toBe("notice: Maus hasn't heard back from OpenCode yet.");
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
+
+    // Once posted, an untagged or foreign delta must not mark it settled early.
+    rescue.onEvent(event({ type: "content.delta", text: "untagged output" }));
+    rescue.onEvent(event({ type: "item.started", turnId: "someone-else", itemId: "i-other" }));
+    expect(rows()[0]!.tool?.rescue?.settled).toBeUndefined();
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
+
+    // The watched turn's own completion still closes it cleanly.
+    rescue.onEvent(event({ type: "turn.completed", turnId: "turn-1", ok: true }));
+    expect(rows()[0]!.tool?.rescue?.over).toBe(true);
+  });
+
+  it("does not let a quiet upkeep or routine turn steal the watch from a running user turn", () => {
+    let upkeep = false;
+    const { rescue, rows } = harness({ quiet: () => upkeep });
+    rescue.onEvent(started());
+    vi.advanceTimersByTime(20_000);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
+
+    // An internal upkeep / routine turn starts on the same thread behind the user's watched turn.
+    upkeep = true;
+    rescue.onEvent(event({ type: "turn.started", turnId: "quiet-turn" }));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
+
+    // The quiet turn ending must not close the watched turn's notice either.
+    rescue.onEvent(event({ type: "turn.completed", turnId: "quiet-turn", ok: true }));
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
+
+    // When the user's own turn finally answers, its notice still settles for that turn.
+    upkeep = false;
+    rescue.onEvent(event({ type: "content.delta", turnId: "turn-1", text: "hello back" }));
+    expect(rows()[0]!.tool?.name).toBe("notice: OpenCode answered after a slow start.");
+    expect(rows()[0]!.tool?.rescue?.settled).toBe(true);
+    expect(rows()[0]!.tool?.rescue?.over).toBeUndefined();
   });
 });

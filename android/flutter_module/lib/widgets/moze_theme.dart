@@ -5,6 +5,7 @@ import 'package:fl_clash/ui/shape.dart';
 import 'package:fl_clash/ui/surface.dart';
 import 'package:fl_clash/ui/typography.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_icon.dart';
@@ -14,6 +15,24 @@ import '../predictive_back.dart';
 import 'moze_appearance.dart';
 
 export 'moze_scroll_behavior.dart';
+
+/// Status/navigation bars stay transparent and follow the actual page
+/// brightness, so light pages never show pale status text on a pale surface.
+SystemUiOverlayStyle mozeSystemOverlayStyle(Brightness brightness) {
+  final base =
+      brightness == Brightness.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark;
+  return base.copyWith(
+    statusBarColor: Colors.transparent,
+    systemNavigationBarColor: Colors.transparent,
+    systemNavigationBarDividerColor: Colors.transparent,
+    systemNavigationBarIconBrightness:
+        brightness == Brightness.dark ? Brightness.light : Brightness.dark,
+    statusBarIconBrightness:
+        brightness == Brightness.dark ? Brightness.light : Brightness.dark,
+    statusBarBrightness:
+        brightness == Brightness.dark ? Brightness.dark : Brightness.light,
+  );
+}
 
 // The seed, fonts and typography here are independent of the selected language.
 // Theme.of(context) still performs the framework's normal locale resolution.
@@ -174,6 +193,7 @@ ThemeData _build(TargetPlatform target, Brightness brightness, bool amoled, Moze
       foregroundColor: body,
       elevation: 0,
       scrolledUnderElevation: 0,
+      systemOverlayStyle: mozeSystemOverlayStyle(brightness),
       centerTitle: false,
       titleTextStyle: text.titleLarge?.copyWith(
         fontSize: AppTextStyle.pageTitle.size,

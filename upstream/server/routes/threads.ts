@@ -26,6 +26,11 @@ import {
 } from "../message-file.ts";
 import { resolveRequestAuth, type RequestAuth, type ResolveOptions } from "../request-auth.ts";
 import type { queuedSteerSnapshot } from "../steer-queue.ts";
+import { parseSendId } from "../send-idempotency.ts";
+import {
+  parseContinueId, recoveryCapabilities, resolveAnswerStatus,
+  type AnswerTarget, type ContinueReceiptLedger, type LiveAnswerView,
+} from "../answer-recovery.ts";
 import type { BotRecord, GroupRecord, Message, Store } from "../store.ts";
 import { answerAsleep, backgroundWhileAsleep } from "../cloud-power.ts";
 import { heldTail } from "../host/snapshot-tail.ts";
@@ -36,6 +41,24 @@ import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 const UPLOADED_NAME = /^[A-Za-z0-9-]+\.[A-Za-z0-9]{1,10}$/;
 
 export type MessagePage = { messages: Array<Message | Record<string, unknown>>; hasMore?: boolean; activeLeafId: string | null };
+
+/** Answer recovery dependencies (506 items 20-23). Absent means read-only/unsupported. */
+export interface AnswerRecoveryDeps {
+  /** In-memory live partial answer for a thread, if any. Read-only. */
+  live?(threadId: string): LiveAnswerView | null;
+  /** Whether the person pressed Stop on the live turn. */
+  stopped?(threadId: string, turnId?: string): boolean;
+  /** Durable single-flight ledger for explicit continuation; absent disables safe continue. */
+  ledger?: Pick<ContinueReceiptLedger, "reliable" | "run">;
+  /** Starts a server-authored continuation turn. Never called by read endpoints. */
+  continueAnswer?(input: {
+    threadId: string;
+    sourceTurnId: string;
+    requestMessageId: string;
+    partialText: string;
+    continueId: string;
+  }): Promise<{ turnId: string | null; requestMessageId?: string | null }>;
+}
 
 export interface ThreadRouteDeps {
   store: Pick<Store,
@@ -71,6 +94,15 @@ export interface ThreadRouteDeps {
   groupFor?(auth: RequestAuth, group: WireGroup): WireGroup;
   /** The bots in this person's own order (a Team Cloud's User); the team's order anywhere else. */
   botOrderFor?(auth: RequestAuth, bots: readonly BotRecord[]): readonly BotRecord[];
+  /** Separate answer verification/recovery (the 505 sendStatus above only verifies the user's send). */
+  answerRecovery?: AnswerRecoveryDeps;
+  /** Server sendId ledger lookup used by clients before retrying an unconfirmed send. */
+  sendStatus?(threadId: string, input: {
+    sendId: string;
+    text: string;
+    replyToId?: string;
+    mode: "chat" | "goal";
+  }): { state: "confirmed" | "absent" | "conflict" | "cancelled"; messageId?: string; queued?: boolean } | null;
   visibleTo(viewer: Viewer): VisibleSet;
   /** A Team Cloud: gives a member their own MausBot once, before their first list of bots. */
   memberDefaultBot?(email: string): unknown;
@@ -100,6 +132,44 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
     return { ...shown, ...(tail !== undefined && limit !== undefined && tail < limit ? heldTail((size) => messagePage(threadId, size), tail, limit, cursor) : messagePage(threadId, limit)) };
   };
   const jobs = createJobRoutes({ store, coordinator: deps.coordinator, groupThreadIsWorking: deps.groupThreadIsWorking, viewerFor, visibleTo, sessions, ...(deps.stopRefusal ? { stopRefusal: deps.stopRefusal } : {}) });
+  const recoveryDeps = deps.answerRecovery;
+  const readRecoveryCapabilities = () => recoveryCapabilities({
+    safeContinue: typeof recoveryDeps?.continueAnswer === "function" && recoveryDeps?.ledger !== undefined,
+    idempotentContinue: recoveryDeps?.ledger?.reliable === true,
+  });
+  const readAnswerStatus = (threadId: string, target: AnswerTarget) => {
+    const live = recoveryDeps?.live?.(threadId) ?? null;
+    const bot = store.botByThread(threadId);
+    const group = bot ? undefined : store.groupByThread(threadId);
+    const threadBusy = bot
+      ? store.taskByThread(bot.id, threadId)?.busy === true
+      : group
+        ? deps.groupThreadIsWorking(group.id, threadId)
+        : false;
+    const personStopped = recoveryDeps?.stopped?.(threadId, live?.turnId ?? undefined) === true;
+    const caps = readRecoveryCapabilities();
+    return resolveAnswerStatus({
+      messages: store.messagesFor(threadId),
+      target,
+      live,
+      threadBusy,
+      personStopped,
+      capabilities: { safeContinue: caps.safeContinue, idempotentContinue: caps.idempotentContinue },
+    });
+  };
+  const parseRecoveryTarget = (source: URLSearchParams | Record<string, unknown>): AnswerTarget | string => {
+    const out: AnswerTarget = {};
+    const names: Array<[keyof AnswerTarget, number]> = [["sendId", 120], ["messageId", 200], ["turnId", 200]];
+    for (const [name, max] of names) {
+      const raw = source instanceof URLSearchParams
+        ? source.get(name) ?? undefined
+        : typeof source[name] === "string" ? source[name] as string : undefined;
+      if (raw === undefined || raw === "") continue;
+      if (raw.length > max || !/^[A-Za-z0-9_.:-]+$/.test(raw)) return `${name} is invalid`;
+      out[name] = raw;
+    }
+    return out;
+  };
   const handle = async ({ req, res, url, path, method, auth, json, readBody }: RouteContext): Promise<unknown> => {
     let m: RegExpMatchArray | null = null;
     const member = auth.kind === "session" && auth.session.membershipAuthority === "team" ? auth.session.email : undefined;
@@ -180,6 +250,231 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
         return page ? json(res, 200, page) : json(res, 404, { error: "no such message" });
       }
       return json(res, 200, messagePage(threadId, limit ?? DEFAULT_PAGE));
+    }
+
+    m = path.match(/^\/api\/threads\/([\w-]+)\/send-status$/);
+    if (m && method === "POST") {
+      const threadId = m[1]!;
+      if ((!store.botByThread(threadId) && !store.groupByThread(threadId)) ||
+          !visible.thread(threadId)) {
+        return json(res, 404, { error: "no such conversation" });
+      }
+      const body = await readBody(req);
+      let sendId: string | undefined;
+      try {
+        sendId = parseSendId(typeof body?.sendId === "string" ? body.sendId : undefined);
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : "sendId must be a client-generated id" });
+      }
+      if (!sendId) return json(res, 400, { error: "sendId is required" });
+      const text = typeof body?.text === "string" ? body.text : "";
+      if (!text) return json(res, 400, { error: "text is required" });
+      if (body?.mode !== undefined && body.mode !== "chat" && body.mode !== "goal") {
+        return json(res, 400, { error: "mode must be chat or goal" });
+      }
+      const replyToId = typeof body?.replyToId === "string" && body.replyToId ? body.replyToId : undefined;
+      const mode = body?.mode === "goal" ? "goal" : "chat";
+      const status = deps.sendStatus?.(threadId, { sendId, text, replyToId, mode });
+      if (!status) {
+        // An older host without the ledger cannot verify anything; the client
+        // must keep the message pending instead of resending blindly.
+        return json(res, 503, { verified: false, error: "send status is unavailable" });
+      }
+      return json(res, 200, {
+        verified: true,
+        state: status.state,
+        ...(status.state === "confirmed" ? {
+          ...(status.messageId ? { messageId: status.messageId } : {}),
+          ...(status.queued ? { queued: true } : {}),
+        } : {}),
+      });
+    }
+
+    m = path.match(/^\/api\/threads\/([\w-]+)\/answer-status$/);
+    if (m && method === "GET") {
+      const threadId = m[1]!;
+      if ((!store.botByThread(threadId) && !store.groupByThread(threadId)) || !visible.thread(threadId)) {
+        return json(res, 404, { error: "no such conversation" });
+      }
+      if (!recoveryDeps) {
+        return json(res, 501, { verified: false, unsupported: true, code: "answer_recovery_unavailable", error: "answer status is unavailable" });
+      }
+      const target = parseRecoveryTarget(url.searchParams);
+      if (typeof target === "string") return json(res, 400, { error: target });
+      const status = readAnswerStatus(threadId, target);
+      return json(res, 200, { verified: true, threadId, ...status });
+    }
+
+    m = path.match(/^\/api\/threads\/([\w-]+)\/answer-recovery$/);
+    if (m && method === "GET") {
+      const threadId = m[1]!;
+      if ((!store.botByThread(threadId) && !store.groupByThread(threadId)) || !visible.thread(threadId)) {
+        return json(res, 404, { error: "no such conversation" });
+      }
+      if (!recoveryDeps) {
+        return json(res, 501, { verified: false, unsupported: true, code: "answer_recovery_unavailable", error: "answer recovery is unavailable" });
+      }
+      const target = parseRecoveryTarget(url.searchParams);
+      if (typeof target === "string") return json(res, 400, { error: target });
+      const limit = pageSize(url.searchParams.get("limit"));
+      if (limit === null) return json(res, 400, { error: "limit must be a non-negative whole number" });
+      const status = readAnswerStatus(threadId, target);
+      const page = messagePage(threadId, limit ?? deps.defaultPage);
+      // A read: no inference request, no queue drain, no continuation.
+      return json(res, 200, {
+        verified: true,
+        threadId,
+        ...status,
+        snapshot: { messages: page.messages, hasMore: page.hasMore === true, activeLeafId: page.activeLeafId },
+      });
+    }
+
+    m = path.match(/^\/api\/threads\/([\w-]+)\/continue-answer$/);
+    if (m && method === "POST") {
+      const threadId = m[1]!;
+      if ((!store.botByThread(threadId) && !store.groupByThread(threadId)) || !visible.thread(threadId)) {
+        return json(res, 404, { error: "no such conversation" });
+      }
+      const rawBody = await readBody(req);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return json(res, 400, { error: "body must be a JSON object" });
+      }
+      const body = rawBody as Record<string, unknown>;
+      let continueId: string;
+      try {
+        continueId = parseContinueId(body.continueId);
+      } catch (error) {
+        return json(res, 400, { error: error instanceof Error ? error.message : "continueId must be a client-generated id" });
+      }
+      const target = parseRecoveryTarget(body);
+      if (typeof target === "string") return json(res, 400, { error: target });
+      if (!target.sendId && !target.messageId && !target.turnId) {
+        return json(res, 400, { error: "sendId, messageId or turnId is required" });
+      }
+      if (body.confirmCost !== true) {
+        return json(res, 400, { error: "confirmCost must be true", code: "cost_confirmation_required" });
+      }
+      const capabilities = readRecoveryCapabilities();
+      const continueAnswer = recoveryDeps?.continueAnswer;
+      const ledger = recoveryDeps?.ledger;
+      if (!continueAnswer || !ledger || !capabilities.safeContinue || !capabilities.idempotentContinue) {
+        return json(res, 501, {
+          error: "safe continue is unavailable on this server",
+          code: "continue_unsupported",
+          fallback: "read_only",
+          capabilities,
+        });
+      }
+      const status = readAnswerStatus(threadId, target);
+      const refuse = (code: string, error: string, extra: Record<string, unknown> = {}) => json(res, 409, {
+        error, code, state: status.state, runId: status.runId, capabilities, ...extra,
+      });
+      if (status.state === "generating") {
+        return refuse("answer_still_generating", "the answer is still generating; re-sync to follow it", { resubscribe: true });
+      }
+      if (status.state === "completed") return refuse("answer_completed", "the answer already completed");
+      if (status.state === "stopped") return refuse("answer_stopped", "a stopped answer is not continued");
+      if (status.state === "unknown") return refuse("answer_unknown", "the answer state is unknown; re-sync first");
+      if (status.state !== "interrupted" || !status.runId || !status.requestMessageId) {
+        return json(res, 501, {
+          error: "safe continue is unavailable for this answer",
+          code: "continue_unsupported",
+          fallback: "read_only",
+          capabilities,
+        });
+      }
+      const sourceTurnId = status.runId;
+      const requestMessageId = status.requestMessageId;
+      try {
+        const outcome = await ledger.run({
+          continueId,
+          threadId,
+          sourceTurnId,
+          requestMessageId,
+          start: async () => {
+            const started = await continueAnswer({
+              threadId, sourceTurnId, requestMessageId, partialText: status.partialText, continueId,
+            });
+            return { turnId: started.turnId ?? null };
+          },
+        });
+        if (!visibleTo(viewerFor(auth)).thread(threadId)) {
+          return json(res, 404, { error: "no such conversation" });
+        }
+        switch (outcome.status) {
+          case "started":
+          case "replayed": {
+            const replayed = outcome.status === "replayed";
+            return json(res, 200, {
+              ok: true,
+              verified: true,
+              kind: "new_turn",
+              continuedFromTurnId: sourceTurnId,
+              turnId: outcome.receipt.turnId,
+              requestMessageId,
+              replayed,
+              newRequest: !replayed,
+              idempotent: true,
+              mayHaveCost: true,
+              capabilities,
+            });
+          }
+          case "already":
+            return json(res, 409, {
+              error: "another device already continued this answer",
+              code: "already_continued",
+              kind: "new_turn",
+              continuedFromTurnId: sourceTurnId,
+              turnId: outcome.receipt.turnId,
+              requestMessageId,
+              replayed: true,
+              newRequest: false,
+              mayHaveCost: true,
+              capabilities,
+            });
+          case "in_progress":
+            return json(res, 409, {
+              error: "a continuation for this answer is already in progress",
+              code: "continue_in_progress",
+              kind: "new_turn",
+              continuedFromTurnId: sourceTurnId,
+              turnId: outcome.receipt.turnId,
+              requestMessageId,
+              replayed: true,
+              newRequest: false,
+              capabilities,
+            });
+          case "conflict":
+            return json(res, 409, { error: "continueId already belongs to another answer", code: "continue_conflict" });
+          case "unknown":
+            return json(res, 503, {
+              error: "continue outcome is unknown; re-sync before retrying",
+              code: "continue_unconfirmed",
+              fallback: "read_only",
+              continuedFromTurnId: sourceTurnId,
+              capabilities,
+            });
+          case "unavailable":
+            return json(res, 501, {
+              error: "safe continue is unavailable on this server",
+              code: "continue_unsupported",
+              fallback: "read_only",
+              capabilities,
+            });
+        }
+      } catch (error) {
+        const statusCode = typeof (error as { status?: unknown } | null)?.status === "number"
+          ? (error as { status: number }).status
+          : 500;
+        const code = typeof (error as { code?: unknown } | null)?.code === "string"
+          ? (error as { code: string }).code
+          : undefined;
+        return json(res, statusCode, {
+          error: error instanceof Error ? error.message : "the continuation could not be started",
+          ...(code ? { code } : {}),
+          ...(statusCode === 409 || statusCode === 501 ? { fallback: "read_only" } : {}),
+        });
+      }
     }
 
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/image$/);

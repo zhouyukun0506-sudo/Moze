@@ -15,7 +15,9 @@ class _Chat extends Harness {
   String? foreign;
   final sent = <Map>[];
   final steers = <Map>[];
+  final verified = <Map>[];
   FutureOr<Object?> steerReply;
+  Object? verifyReply = const {'ok': true, 'state': 'absent'};
   final replies = <FutureOr<Object?>>[];
 
   @override
@@ -39,6 +41,12 @@ class _Chat extends Harness {
       case 'steerQueuedChatMessage':
         steers.add(args);
         return steerReply;
+      case 'verifyChatSend':
+        verified.add(args);
+        final reply = verifyReply;
+        if (reply is PlatformException) throw reply;
+        if (reply is MissingPluginException) throw reply;
+        return reply;
       case 'sendChatMessage':
         sent.add(args);
         return replies.isEmpty
@@ -82,6 +90,7 @@ class _Chat extends Harness {
 }
 
 void main() {
+  setUp(resetMozeDeliveryStateForTesting);
   testWidgets('card refuses workspace drift and does not touch the draft', (t) async {
     final h = _Chat('workspace');
     await h.mount(t);

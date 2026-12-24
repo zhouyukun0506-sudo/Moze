@@ -33,8 +33,7 @@ final class MozeFileReceiver {
   private let directory: URL
   private var transfers: [UUID: Transfer] = [:]
 
-  init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Downloads/Moze", isDirectory: true)) {
+  init(directory: URL = MozeInstanceScope.downloadsDirectory()) {
     self.directory = directory
   }
 

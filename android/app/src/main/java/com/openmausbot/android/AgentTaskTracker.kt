@@ -44,15 +44,6 @@ object AgentTaskTracker {
         val threadId: String = "",       // active server thread, for notification Stop
     ) {
         val active: Boolean get() = state.active()
-
-        fun shortPill(): String = when {
-            progress in 0..100 -> "$progress%"
-            state == State.THINKING -> "AI"
-            state == State.OPERATING_PHONE -> "Moze"
-            state == State.ORGANIZING_FILES -> "Files"
-            state == State.PAUSED -> "Paused"
-            else -> "Moze"
-        }
     }
 
     @Volatile private var current = Task()
@@ -331,64 +322,135 @@ object TaskNotifications {
         }
     }
 
+    // A display-only snapshot from the existing local index. Never use it
+    // for routing, control, or persistent task state.
+    private data class Summary(
+        val botId: String, val threadId: String, val count: Int,
+        val name: String, val activity: String, val sampledAt: Long,
+    )
+    @Volatile private var summary: Summary? = null
+
+    fun observeIndex(bots: org.json.JSONArray, turns: List<Pair<String, String>>, truncated: Boolean) {
+        if (truncated || turns.isEmpty()) {
+            summary = null
+            return
+        }
+        val (botId, threadId) = turns.singleOrNull() ?: ("" to "")
+        val bot = if (botId.isEmpty()) null else (0 until bots.length())
+            .asSequence().mapNotNull(bots::optJSONObject).firstOrNull { it.optString("id") == botId }
+        val tasks = bot?.optJSONArray("tasks")
+        val row = tasks?.let { list ->
+            (0 until list.length()).asSequence().mapNotNull(list::optJSONObject)
+                .firstOrNull { it.optString("threadId") == threadId &&
+                    MozeLocalNotificationRules.working(it.optBoolean("busy"), it.optString("activity")) }
+        } ?: bot
+        val hidden = listOfNotNull(bot, row).any {
+            it.optBoolean("private") || it.optBoolean("hidden") || it.optBoolean("sidebarHidden")
+        }
+        val name = if (hidden) "" else bot?.optString("name").orEmpty()
+            .filterNot { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }
+            .trim().take(28)
+        summary = Summary(botId, threadId, turns.size, name, row?.optString("activity").orEmpty(),
+            SystemClock.elapsedRealtime())
+    }
+
+    private data class Copy(val short: String, val title: String, val line: String, val sub: String)
+
+    private fun display(context: Context, task: AgentTaskTracker.Task): Copy {
+        val zh = context.resources.configuration.locales[0].language == "zh"
+        fun t(en: String, cn: String) = if (zh) cn else en
+        val chat = summary?.takeIf {
+            task.state == AgentTaskTracker.State.THINKING && it.botId == task.botId &&
+                it.threadId == task.threadId && SystemClock.elapsedRealtime() - it.sampledAt in 0..20_000L
+        }
+        val count = chat?.count ?: 0
+        val paused = task.state == AgentTaskTracker.State.PAUSED
+        val percent = task.progress.takeIf { it in 0..100 }?.let { "$it%" }
+        val stage = when {
+            paused -> t("Phone actions paused", "手机操作已暂停")
+            task.state == AgentTaskTracker.State.OPERATING_PHONE -> t("Controlling phone", "正在操作手机")
+            task.state == AgentTaskTracker.State.ORGANIZING_FILES -> t("Organizing files", "正在整理文件")
+            count > 1 -> t("$count active sessions", "$count 个会话进行中")
+            chat?.activity == "streaming" -> t("Writing a reply", "正在回复")
+            chat?.activity == "thinking" -> t("Thinking", "正在思考")
+            else -> t("Working", "正在处理")
+        }
+        val short = when {
+            paused -> t("Pause", "已暂停")
+            percent != null -> percent
+            count > 1 -> t("$count live", "$count 个会话")
+            task.state == AgentTaskTracker.State.OPERATING_PHONE -> t("Phone", "操作中")
+            task.state == AgentTaskTracker.State.ORGANIZING_FILES -> t("Files", "整理中")
+            chat?.activity == "streaming" -> t("Reply", "回复中")
+            chat?.activity == "thinking" -> t("Think", "思考中")
+            else -> t("Busy", "处理中")
+        }
+        val title = task.title.trim().takeUnless { it in setOf("Operating the phone", "Organizing files", "AI task") }
+            .orEmpty().take(60).ifBlank { chat?.name.orEmpty() }.ifBlank { stage }
+        val line = listOfNotNull(
+            stage.takeIf { it != title },
+            percent,
+            if (paused) t("Server work may continue", "服务端任务可能仍在运行")
+            else task.detail.trim().take(80).takeIf { it.isNotBlank() && it != title && it != task.state.wire },
+        ).distinct().joinToString(" · ").ifBlank {
+            t("On this phone · Tap to open Moze", "本机任务 · 点按查看")
+        }
+        return Copy(short, title, line, if (paused) t("Paused", "本机已暂停") else t("On device", "本机任务"))
+    }
+
+    private fun base(context: Context, task: AgentTaskTracker.Task, copy: Copy): Notification.Builder {
+        val paused = task.state == AgentTaskTracker.State.PAUSED
+        val builder = Notification.Builder(context, LIVE_UPDATE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_harness)
+            .setColor(if (paused) 0xFFD48A22.toInt() else 0xFF1676D9.toInt())
+            .setContentTitle(copy.title)
+            .setContentText(copy.line)
+            .setSubText(copy.sub)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_PROGRESS)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(NotificationHelper.openIntent(context, 77, null, null))
+        if (task.startedAt > 0L) {
+            builder.setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - task.startedAt))
+                .setShowWhen(true).setUsesChronometer(!paused)
+        }
+        addActions(context, task, builder)
+        return builder
+    }
+
     /** API 36+: the real Live Update (流体云) card. */
     private fun buildLiveUpdate(context: Context, task: AgentTaskTracker.Task, promote: Boolean): android.app.Notification {
-        val pill = task.shortPill()
+        val copy = display(context, task)
         val style = android.app.Notification.ProgressStyle()
             .setProgressTrackerIcon(Icon.createWithResource(context, R.drawable.ic_stat_harness))
         if (task.progress in 0..100) {
             style.setProgress(task.progress)
             if (task.progress > 0) {
-                style.addProgressSegment(android.app.Notification.ProgressStyle.Segment(task.progress).setColor(0xFF7C6AFF.toInt()))
+                style.addProgressSegment(android.app.Notification.ProgressStyle.Segment(task.progress).setColor(0xFF278CFF.toInt()))
             }
             if (task.progress < 100) {
                 style.addProgressSegment(
-                    android.app.Notification.ProgressStyle.Segment(100 - task.progress).setColor(0x22FFFFFF),
+                    android.app.Notification.ProgressStyle.Segment(100 - task.progress).setColor(0x405B96CB),
                 )
             }
             style.setProgressIndeterminate(false)
         } else {
             style.setProgressIndeterminate(true)
         }
-        val builder = android.app.Notification.Builder(context, LIVE_UPDATE_CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat_harness)
-            .setContentTitle(task.title.ifBlank { "AI task" })
-            .setContentText(task.detail.ifBlank { task.state.wire })
+        val builder = base(context, task, copy)
             .setStyle(style)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setUsesChronometer(task.startedAt > 0)
-            .setShortCriticalText(pill)
-            .setCategory(android.app.Notification.CATEGORY_PROGRESS)
-            .setVisibility(android.app.Notification.VISIBILITY_PRIVATE)
-            .setContentIntent(NotificationHelper.openIntent(context, 77, null, null))
+            .setShortCriticalText(copy.short)
         // Android 36's installed SDK doesn't expose the newer Builder method.
         // Use the documented extras request before build, never set the OS result flag.
         if (promote) builder.extras.putBoolean("android.requestPromotedOngoing", true)
-        addActions(context, task, builder)
-        if (task.startedAt > 0) {
-            builder.setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - task.startedAt))
-            builder.setShowWhen(true)
-        }
         return builder.build()
     }
 
     private fun buildFallback(context: Context, task: AgentTaskTracker.Task): android.app.Notification {
-        val builder = android.app.Notification.Builder(context, LIVE_UPDATE_CHANNEL)
-            .setSmallIcon(R.drawable.ic_stat_harness)
-            .setContentTitle(task.title.ifBlank { "AI task" })
-            .setContentText(task.detail.ifBlank { task.state.wire })
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setUsesChronometer(task.startedAt > 0)
-            .setContentIntent(NotificationHelper.openIntent(context, 77, null, null))
+        val builder = base(context, task, display(context, task))
         if (task.progress in 0..100) builder.setProgress(100, task.progress, false)
         else builder.setProgress(0, 0, task.active)
-        addActions(context, task, builder)
-        if (task.startedAt > 0) {
-            builder.setWhen(System.currentTimeMillis() - (SystemClock.elapsedRealtime() - task.startedAt))
-            builder.setShowWhen(true)
-        }
         return builder.build()
     }
 
@@ -411,7 +473,7 @@ object TaskNotifications {
         )
         builder.addAction(
             android.app.Notification.Action.Builder(
-                Icon.createWithResource(context, android.R.drawable.ic_media_pause),
+                Icon.createWithResource(context, if (task.state == AgentTaskTracker.State.PAUSED) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause),
                 pauseLabel,
                 toggle,
             ).build(),

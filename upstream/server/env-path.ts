@@ -1,7 +1,7 @@
 // A macOS app launched from Finder inherits a bare PATH (no ~/.local/bin, /opt/homebrew/bin or nvm/volta/asdf shims),
 // so every agent CLI spawn goes through augmentedPath().
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, readdirSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, join } from "node:path";
 import { homeProgramsDistrusted, serverMayRunFrom } from "./bot-box/program-trust.ts";
@@ -20,9 +20,14 @@ function nvmBinDirs(home: string): string[] {
   }
 }
 
+/** QA isolation mode: never probe host CLIs, local LLM daemons, container runtimes, or keychain. */
+export function qaIsolated(env: Record<string, string | undefined> = process.env): boolean {
+  return env.OMB_QA_ISOLATED === "1";
+}
+
 /** A sealed test fixture sees only its own PATH, OMB_EXTRA_PATH, app-managed dirs and its temporary home, never this machine's CLIs or keychain. */
 export function sealedFixture(): boolean {
-  return process.env.OMB_TEST_SEALED_PATH === "1";
+  return process.env.OMB_TEST_SEALED_PATH === "1" || qaIsolated();
 }
 
 function knownDirs(home: string = homedir()): string[] {
@@ -450,10 +455,50 @@ function parseNodeShebang(file: string, env?: NodeJS.ProcessEnv): ResolvedSpawn 
 }
 
 /** One command word's platform spawn rules: identity except on win32, since POSIX resolves PATH and #! itself. */
+function resolveAndroidNodeScript(cli: string, args: string[], env?: NodeJS.ProcessEnv): ResolvedSpawn | undefined {
+  const e = env ?? process.env;
+  if (process.platform !== "android" && e.OMB_ANDROID !== "1" && e.OMB_ANDROID_APP !== "1") return undefined;
+  if (!cli || /[\n\r\0]/.test(cli)) return undefined;
+  let file: string | undefined;
+  if (/[/\\]/.test(cli)) {
+    if (existsSync(cli)) file = cli;
+  } else {
+    file = findCliCandidates(cli, augmentedPath()).find((candidate) => {
+      try { return statSync(candidate).isFile(); } catch { return false; }
+    });
+  }
+  if (!file) return undefined;
+  let real: string;
+  try { real = realpathSync(file); } catch { return undefined; }
+  const ext = extname(real).toLowerCase();
+  let isScript = ext === ".js" || ext === ".mjs" || ext === ".cjs";
+  if (!isScript) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(real, "r");
+      const buf = Buffer.alloc(128);
+      const n = readSync(fd, buf, 0, 128, 0);
+      const head = buf.toString("utf8", 0, n).split(/\r?\n/, 1)[0] ?? "";
+      isScript = head.startsWith("#!") && /\bnode\b/.test(head);
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  if (!isScript) return undefined;
+  const nativeDir = e.OMB_NATIVE_LIB_DIR || process.env.OMB_NATIVE_LIB_DIR;
+  const libnode = nativeDir ? join(nativeDir, "libnode.so") : "";
+  const nodeBin = libnode && existsSync(libnode) ? libnode : process.execPath;
+  return { command: nodeBin, args: [real, ...args] };
+}
+
 function resolveWord(cli: string, args: string[], env?: NodeJS.ProcessEnv): ResolvedSpawn {
   if (androidTerminalOnlyCli() && (optionalAndroidCliCommand(cli) || args.some((arg) => /(?:^|[\\/])\.moze-npm(?:[\\/]|$)/.test(arg)))) {
     throw new Error(ANDROID_TERMINAL_ONLY_CLI_MESSAGE);
   }
+  const androidScript = resolveAndroidNodeScript(cli, args, env);
+  if (androidScript) return androidScript;
   if (process.platform !== "win32") return { command: cli, args };
   const file = whichWin(cli, env);
   if (!file) return { command: cli, args };

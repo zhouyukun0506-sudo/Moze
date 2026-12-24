@@ -140,7 +140,9 @@ class _DirectoryReviewState extends State<_DirectoryReview>
   Future<void> _release(String token) async {
     try {
       await _command('release', {'binding': token});
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('moze_directory_review', 'caught exception in moze_directory_review._command', e, st);
+        }
   }
 
   Future<bool> allowClose() async {
@@ -655,7 +657,7 @@ class _MozeReviewBodyState extends State<MozeReviewBody> {
                               style: number.copyWith(
                                   color: tint, fontWeight: FontWeight.w700))),
                       Expanded(
-                          child: SelectableText(line.text,
+                          child: MozeSelectableText(line.text,
                               style: TextStyle(
                                   fontFamily: 'monospace',
                                   fontSize: 13,

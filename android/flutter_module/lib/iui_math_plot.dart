@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'features/iui/iui_tokens.dart';
+
 String _t(BuildContext context, String en, String zh) =>
     Localizations.localeOf(context).languageCode.toLowerCase().startsWith('zh')
         ? zh
@@ -17,17 +19,21 @@ String stripFunctionAssignment(String raw) {
 }
 
 double? evaluateMathExpression(String source, Map<String, double> values) {
+  if (source.length > 1024) return null;
   final segments = source.split(RegExp(r'[;\n]'));
+  if (segments.length > 16) return null;
   final scope = <String, double>{
-    for (final entry in values.entries) entry.key: entry.value,
+    for (final entry in values.entries)
+      if (entry.value.isFinite) entry.key: entry.value,
   };
   final lowerScope = <String, double>{
-    for (final entry in values.entries) entry.key.toLowerCase(): entry.value,
+    for (final entry in scope.entries) entry.key.toLowerCase(): entry.value,
   };
   double? last;
   for (final raw in segments) {
     var expr = raw.trim();
     if (expr.isEmpty) continue;
+    if (expr.length > 512) return null;
     final fnDef = RegExp(
             r'^(?:y|[A-Za-z][A-Za-z0-9_]*\s*\(\s*x\s*\))\s*=\s*(.+)$',
             caseSensitive: false)
@@ -86,10 +92,10 @@ double? _evalSingle(
       .replaceAll('**', '^')
       .replaceAll('%', '/100')
       .trim();
-  if (source.isEmpty) return null;
+  if (source.isEmpty || source.length > 512) return null;
   try {
     final result = _MathParser(source, scope, lowerScope).parse();
-    return result.isFinite ? result : null;
+    return (result.isFinite && result.abs() <= 1e12) ? result : null;
   } catch (_) {
     return null;
   }
@@ -101,6 +107,8 @@ class _MathParser {
   final Map<String, double> scope;
   final Map<String, double> lowerScope;
   int pos = 0;
+  int _depth = 0;
+  static const int _maxDepth = 32;
 
   static const _functions = <String>{
     'sin',
@@ -168,48 +176,64 @@ class _MathParser {
   }
 
   double _expr() {
-    var value = _term();
-    while (true) {
-      if (_eat('+')) {
-        value += _term();
-      } else if (_eat('-')) {
-        value -= _term();
-      } else {
-        break;
+    if (++_depth > _maxDepth) throw const FormatException();
+    try {
+      var value = _term();
+      while (true) {
+        if (_eat('+')) {
+          value += _term();
+        } else if (_eat('-')) {
+          value -= _term();
+        } else {
+          break;
+        }
       }
+      return value;
+    } finally {
+      _depth--;
     }
-    return value;
   }
 
   double _term() {
-    var value = _unary();
-    while (true) {
-      if (_eat('*')) {
-        value *= _unary();
-      } else if (_eat('/')) {
-        final denom = _unary();
-        if (denom == 0) return double.nan;
-        value /= denom;
-      } else if (_canStartImplicitFactor()) {
-        value *= _unary();
-      } else {
-        break;
+    if (++_depth > _maxDepth) throw const FormatException();
+    try {
+      var value = _unary();
+      while (true) {
+        if (_eat('*')) {
+          value *= _unary();
+        } else if (_eat('/')) {
+          final denom = _unary();
+          if (denom == 0) return double.nan;
+          value /= denom;
+        } else if (_canStartImplicitFactor()) {
+          value *= _unary();
+        } else {
+          break;
+        }
       }
+      return value;
+    } finally {
+      _depth--;
     }
-    return value;
   }
 
   double _unary() {
-    if (_eat('-')) return -_unary();
-    if (_eat('+')) return _unary();
-    return _power();
+    if (++_depth > _maxDepth) throw const FormatException();
+    try {
+      if (_eat('-')) return -_unary();
+      if (_eat('+')) return _unary();
+      return _power();
+    } finally {
+      _depth--;
+    }
   }
 
   double _power() {
     final base = _primary();
     if (_eat('^')) {
       final exp = _unary();
-      return math.pow(base, exp).toDouble();
+      final p = math.pow(base, exp).toDouble();
+      return p.isFinite && p.abs() <= 1e12 ? p : double.nan;
     }
     return base;
   }
@@ -364,7 +388,8 @@ bool hasPlottableFunctionSpec(Map<String, Object?> root) {
       ('${plot['expr'] ?? plot['expression'] ?? plot['formula'] ?? ''}'
               .trim()
               .isNotEmpty ||
-          plot['functions'] is List)) {
+          plot['functions'] is List ||
+          plot['curves'] is List)) {
     return true;
   }
   final expr =
@@ -397,14 +422,7 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
 
   List<_CurveSpec> _parseCurves(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final palette = [
-      scheme.primary,
-      scheme.tertiary,
-      scheme.secondary,
-      scheme.error,
-      const Color(0xFF00897B),
-      const Color(0xFFF57C00),
-    ];
+    final palette = IuiTokens.dataPalette(scheme);
     final out = <_CurveSpec>[];
     final plotMap = widget.root['plot'] is Map
         ? Map<String, Object?>.from(widget.root['plot'] as Map)
@@ -420,14 +438,14 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
         String label = '';
         if (item is Map) {
           expr =
-              '${item['expr'] ?? item['expression'] ?? item['formula'] ?? item['y'] ?? ''}'
+              '${item['expr'] ?? item['expression'] ?? item['formula'] ?? item['fn'] ?? item['y'] ?? ''}'
                   .trim();
           label = '${item['label'] ?? item['name'] ?? ''}'.trim();
         } else if (item != null) {
           expr = '$item'.trim();
         }
         final clean = stripFunctionAssignment(expr);
-        if (clean.isEmpty) continue;
+        if (clean.isEmpty || out.length >= 6) continue;
         out.add(_CurveSpec(
           label: label.isEmpty ? 'y = $clean' : label,
           expr: clean,
@@ -440,7 +458,7 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
           .trim();
       for (final part in raw.split(RegExp(r'[;\n]'))) {
         final clean = stripFunctionAssignment(part);
-        if (clean.isEmpty) continue;
+        if (clean.isEmpty || out.length >= 6) continue;
         out.add(_CurveSpec(
           label: 'y = $clean',
           expr: clean,
@@ -453,17 +471,24 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
 
   (double, double) _rangePair(Object? pair, Object? lo, Object? hi,
       double defMin, double defMax) {
-    double? a = (lo as num?)?.toDouble();
-    double? b = (hi as num?)?.toDouble();
+    double? a = lo is num && lo.isFinite ? lo.toDouble() : null;
+    double? b = hi is num && hi.isFinite ? hi.toDouble() : null;
     if (pair is List && pair.length >= 2) {
-      a ??= (pair[0] as num?)?.toDouble();
-      b ??= (pair[1] as num?)?.toDouble();
+      if (a == null && pair[0] is num && (pair[0] as num).isFinite) {
+        a = (pair[0] as num).toDouble();
+      }
+      if (b == null && pair[1] is num && (pair[1] as num).isFinite) {
+        b = (pair[1] as num).toDouble();
+      }
     } else if (pair is Map) {
-      a ??= (pair['min'] as num?)?.toDouble();
-      b ??= (pair['max'] as num?)?.toDouble();
+      final pMin = pair['min'];
+      final pMax = pair['max'];
+      if (a == null && pMin is num && pMin.isFinite) a = pMin.toDouble();
+      if (b == null && pMax is num && pMax.isFinite) b = pMax.toDouble();
     }
-    final minVal = a ?? defMin;
-    final maxVal = (b != null && b > minVal) ? b : math.max(defMax, minVal + 2);
+    final minVal = (a ?? defMin).clamp(-1e6, 1e6).toDouble();
+    final rawMax = (b != null && b > minVal) ? b : math.max(defMax, minVal + 2);
+    final maxVal = rawMax.clamp(minVal + 1e-3, 1e6).toDouble();
     return (minVal, maxVal);
   }
 
@@ -581,101 +606,120 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
     }
 
     final readoutX = _cursorX;
+    final readoutWidget = readoutX == null
+        ? Text(
+            _t(context, 'Drag across graph to inspect (x, y)',
+                '左右滑动或点击曲线查看坐标'),
+            style: Theme.of(context)
+                .textTheme
+                .labelSmall
+                ?.copyWith(color: scheme.onSurfaceVariant),
+          )
+        : Wrap(spacing: 8, runSpacing: 4, children: [
+            Text('x = ${_fmt(readoutX)}',
+                style: Theme.of(context)
+                    .textTheme
+                    .labelMedium
+                    ?.copyWith(fontWeight: FontWeight.w600)),
+            for (var i = 0; i < data.curves.length; i++)
+              if (!_hidden.contains(i))
+                Builder(builder: (context) {
+                  final y = evaluateMathExpression(data.curves[i].expr, {
+                    ...widget.params,
+                    'x': readoutX,
+                  });
+                  return Text(
+                    'y${data.curves.length > 1 ? '${i + 1}' : ''} = ${y == null ? '—' : _fmt(y)}',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: data.curves[i].color,
+                        fontWeight: FontWeight.w600),
+                  );
+                }),
+          ]);
+    final controlsWidget = Row(mainAxisSize: MainAxisSize.min, children: [
+      IconButton(
+        tooltip: _t(context, 'Zoom in', '放大'),
+        visualDensity: VisualDensity.compact,
+        iconSize: 18,
+        onPressed: () => setState(() => _zoom = math.min(8.0, _zoom * 1.5)),
+        icon: const Icon(Icons.zoom_in),
+      ),
+      IconButton(
+        tooltip: _t(context, 'Zoom out', '缩小'),
+        visualDensity: VisualDensity.compact,
+        iconSize: 18,
+        onPressed: () => setState(() => _zoom = math.max(0.25, _zoom / 1.5)),
+        icon: const Icon(Icons.zoom_out),
+      ),
+      if (_zoom != 1.0 || _cursorX != null)
+        IconButton(
+          tooltip: _t(context, 'Reset view', '重置视图'),
+          visualDensity: VisualDensity.compact,
+          iconSize: 18,
+          onPressed: () => setState(() {
+            _zoom = 1.0;
+            _cursorX = null;
+          }),
+          icon: const Icon(Icons.refresh),
+        ),
+    ]);
+
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [
-        Expanded(
-          child: readoutX == null
-              ? Text(
-                  _t(context, 'Drag across graph to inspect (x, y)',
-                      '左右滑动或点击曲线查看坐标'),
-                  style: Theme.of(context)
-                      .textTheme
-                      .labelSmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
-                )
-              : Wrap(spacing: 8, runSpacing: 4, children: [
-                  Text('x = ${_fmt(readoutX)}',
-                      style: Theme.of(context)
-                          .textTheme
-                          .labelMedium
-                          ?.copyWith(fontWeight: FontWeight.w600)),
-                  for (var i = 0; i < data.curves.length; i++)
-                    if (!_hidden.contains(i))
-                      Builder(builder: (context) {
-                        final y = evaluateMathExpression(data.curves[i].expr, {
-                          ...widget.params,
-                          'x': readoutX,
-                        });
-                        return Text(
-                          'y${data.curves.length > 1 ? '${i + 1}' : ''} = ${y == null ? '—' : _fmt(y)}',
-                          style: Theme.of(context)
-                              .textTheme
-                              .labelMedium
-                              ?.copyWith(
-                                  color: data.curves[i].color,
-                                  fontWeight: FontWeight.w600),
-                        );
-                      }),
-                ]),
-        ),
-        IconButton(
-          tooltip: _t(context, 'Zoom in', '放大'),
-          visualDensity: VisualDensity.compact,
-          iconSize: 18,
-          onPressed: () => setState(() => _zoom = math.min(8.0, _zoom * 1.5)),
-          icon: const Icon(Icons.zoom_in),
-        ),
-        IconButton(
-          tooltip: _t(context, 'Zoom out', '缩小'),
-          visualDensity: VisualDensity.compact,
-          iconSize: 18,
-          onPressed: () => setState(() => _zoom = math.max(0.25, _zoom / 1.5)),
-          icon: const Icon(Icons.zoom_out),
-        ),
-        if (_zoom != 1.0 || _cursorX != null)
-          IconButton(
-            tooltip: _t(context, 'Reset view', '重置视图'),
-            visualDensity: VisualDensity.compact,
-            iconSize: 18,
-            onPressed: () => setState(() {
-              _zoom = 1.0;
-              _cursorX = null;
-            }),
-            icon: const Icon(Icons.refresh),
-          ),
-      ]),
+      LayoutBuilder(builder: (context, constraints) {
+        final narrow = constraints.maxWidth < 300 ||
+            MediaQuery.textScalerOf(context).scale(14) > 19;
+        if (narrow) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              readoutWidget,
+              Align(alignment: Alignment.centerRight, child: controlsWidget),
+            ],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: readoutWidget),
+            controlsWidget,
+          ],
+        );
+      }),
       const SizedBox(height: 6),
       LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth.isFinite && constraints.maxWidth > 0
               ? constraints.maxWidth
               : 320.0;
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (d) =>
-                _updateCursor(d.localPosition, width, data.xMin, data.xMax),
-            onHorizontalDragDown: (d) =>
-                _updateCursor(d.localPosition, width, data.xMin, data.xMax),
-            onHorizontalDragUpdate: (d) =>
-                _updateCursor(d.localPosition, width, data.xMin, data.xMax),
-            child: Container(
-              height: 220,
-              width: width,
-              decoration: BoxDecoration(
-                color: scheme.surfaceContainerHigh,
-                borderRadius: const BorderRadius.all(Radius.circular(16)),
-              ),
-              child: CustomPaint(
-                painter: _FunctionPlotPainter(
-                  data: data,
-                  hidden: _hidden,
-                  cursorX: _cursorX,
-                  params: widget.params,
-                  gridColor: scheme.outlineVariant.withValues(alpha: .45),
-                  axisColor: scheme.onSurfaceVariant.withValues(alpha: .75),
-                  labelStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant, fontSize: 10) ??
-                      const TextStyle(fontSize: 10),
+          return Semantics(
+            label:
+                '${_t(context, 'Function plot', '函数图像')}: ${data.curves.map((c) => c.label).join(', ')}',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (d) =>
+                  _updateCursor(d.localPosition, width, data.xMin, data.xMax),
+              onHorizontalDragDown: (d) =>
+                  _updateCursor(d.localPosition, width, data.xMin, data.xMax),
+              onHorizontalDragUpdate: (d) =>
+                  _updateCursor(d.localPosition, width, data.xMin, data.xMax),
+              child: Container(
+                height: 220,
+                width: width,
+                decoration: BoxDecoration(
+                  color: scheme.surfaceContainerHigh,
+                  borderRadius: const BorderRadius.all(Radius.circular(16)),
+                ),
+                child: CustomPaint(
+                  painter: _FunctionPlotPainter(
+                    data: data,
+                    hidden: _hidden,
+                    cursorX: _cursorX,
+                    params: widget.params,
+                    gridColor: scheme.outlineVariant.withValues(alpha: .45),
+                    axisColor: scheme.onSurfaceVariant.withValues(alpha: .75),
+                    labelStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant, fontSize: 10) ??
+                        const TextStyle(fontSize: 10),
+                  ),
                 ),
               ),
             ),
@@ -686,14 +730,13 @@ class _IuiFunctionPlotState extends State<IuiFunctionPlot> {
         const SizedBox(height: 8),
         Wrap(spacing: 6, runSpacing: 4, children: [
           for (var i = 0; i < data.curves.length; i++)
-            FilterChip(
-              avatar: CircleAvatar(backgroundColor: data.curves[i].color, radius: 5),
-              label: Text(data.curves[i].label,
-                  maxLines: 1, overflow: TextOverflow.ellipsis),
+            IuiQuietChip(
+              dense: true,
+              dotColor: data.curves[i].color,
+              label: data.curves[i].label,
               selected: !_hidden.contains(i),
-              visualDensity: VisualDensity.compact,
-              onSelected: (selected) => setState(() {
-                if (selected) {
+              onTap: () => setState(() {
+                if (_hidden.contains(i)) {
                   _hidden.remove(i);
                 } else {
                   _hidden.add(i);

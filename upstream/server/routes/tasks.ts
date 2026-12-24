@@ -17,7 +17,7 @@ import type { ThreadStarters } from "../thread-starters.ts";
 import { titleConversationExcerpt, type ThreadTitleSource } from "../thread-title.ts";
 import type { MessagePage } from "./channels.ts";
 import { bulkDeleteThreadIds, outsideClosedScope, type BulkDeleteRefusal } from "./bulk-delete.ts";
-import { FORK_BUSY, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
+import { FORK_BUSY, FORK_NOT_SETTLED, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 import { madeThread, sawThread } from "../thread-presence.ts";
 import { refusalBody, userError } from "../user-errors.ts";
@@ -176,10 +176,21 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
       const notYours = cloudThreadRefusal(auth, m[2]);
       if (notYours) return json(res, 403, { error: notYours });
       if (threadBusy(bot.id, m[2])) return json(res, 409, FORK_BUSY);
-      const task = store.forkTask(bot.id, m[2], fork.messageId, fork.branchLeafId);
-      if (!task) return json(res, 404, fork.messageId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation" });
-      if (auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
-      return json(res, 201, { bot: publicBot(store.bot(bot.id)!), task: wireTask(task, store.bot(bot.id)!.modelSelection) } satisfies TaskResponse);
+      let deduplicated = false;
+      let unsettled = false;
+      const task = store.forkTask(bot.id, m[2], fork.messageId, fork.branchLeafId, {
+        ...(fork.title !== undefined ? { title: fork.title } : {}),
+        ...(fork.clientRequestId !== undefined ? { clientRequestId: fork.clientRequestId } : {}),
+        onDeduplicated: () => { deduplicated = true; },
+        onUnsettled: () => { unsettled = true; },
+      });
+      if (!task) {
+        if (unsettled) return json(res, 409, { error: FORK_NOT_SETTLED, code: "message_not_settled" });
+        return json(res, 404, fork.messageId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation", code: "message_not_found_in_branch" });
+      }
+      if (!deduplicated && auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
+      const payload = { bot: publicBot(store.bot(bot.id)!), task: wireTask(task, store.bot(bot.id)!.modelSelection), ...(deduplicated ? { deduplicated: true } : {}) };
+      return json(res, deduplicated ? 200 : 201, payload as TaskResponse);
     }
 
     m = path.match(/^\/api\/bots\/([\w-]+)\/tasks$/);

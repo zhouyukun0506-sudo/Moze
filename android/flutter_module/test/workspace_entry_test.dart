@@ -90,7 +90,8 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('replacing HomeShell twice does not discard the new first snapshot',
+  testWidgets(
+      'replacing HomeShell twice does not discard the new first snapshot',
       (tester) async {
     const names = ['First bot', 'Second bot', 'Third bot'];
     for (var i = 0; i < names.length; i++) {
@@ -114,7 +115,9 @@ void main() {
         'activeWorkspace': local,
         'running': true,
         'threads': [],
-        'bots': [{'id': 'bot', 'name': names[i]}],
+        'bots': [
+          {'id': 'bot', 'name': names[i]}
+        ],
       });
       await tester.pump();
       await tester.pump();
@@ -315,4 +318,59 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  testWidgets(
+      'workspace switcher expands as an anchored island near the pill and Escape restores home',
+      (tester) async {
+    final switches = <Object?>[];
+    mock(tester, (call) async {
+      switch (call.method) {
+        case 'getHomeSnapshot':
+          return {
+            'activeWorkspace': local,
+            'running': true,
+            'threads': [],
+            'bots': [
+              {'id': 'fixture', 'name': 'Local assistant'}
+            ],
+          };
+        case 'getComputerConnections':
+          return [
+            {...office, 'online': true}
+          ];
+        case 'setActiveWorkspace':
+          switches.add((call.arguments as Map)['id']);
+          return local;
+      }
+      return null;
+    });
+    await home(tester);
+    final pill = find.byKey(const ValueKey('workspace-switcher'));
+    final pillRect = tester.getRect(pill);
+    await tester.tap(pill);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    final island = find.byKey(const ValueKey('workspace-switcher-island'));
+    expect(island, findsOneWidget);
+    expect(find.byKey(const ValueKey('workspace-switch-impact-preview')),
+        findsOneWidget);
+    final panelRect = tester.getRect(island);
+    final screenWidth =
+        tester.view.physicalSize.width / tester.view.devicePixelRatio;
+    expect(panelRect.top, greaterThanOrEqualTo(pillRect.bottom));
+    expect(panelRect.top - pillRect.bottom, lessThanOrEqualTo(24));
+    expect(panelRect.left, lessThan(pillRect.left + 120));
+    expect(panelRect.right, lessThanOrEqualTo(screenWidth - 12));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(island, findsNothing);
+    expect(find.text('Local assistant'), findsOneWidget);
+    expect(switches, isEmpty);
+    // Cancel returns focus to the original shell/control instead of leaving the
+    // focus inside the closed dialog.
+    expect(FocusManager.instance.primaryFocus, isNot(isNull));
+    await tester.pumpWidget(const SizedBox());
+  });
 }

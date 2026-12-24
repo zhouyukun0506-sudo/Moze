@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moze://bridge/contract/stopChat",
+  "title": "stopChat",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["threadId"],
+  "properties": {
+    "botId": { "type": "string" },
+    "groupId": { "type": "string" },
+    "threadId": { "type": "string", "minLength": 1 }
+  },
+  "x-moze-rules": {
+    "target": "at_least_one_of(botId, groupId) non-empty"
+  }
+}

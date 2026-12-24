@@ -5,11 +5,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:fl_clash/ui/shape.dart';
 import 'package:fl_clash/ui/surface.dart';
 import 'package:fl_clash/ui/segmented_control.dart';
+import 'widgets/moze_credential_rules.dart';
 import 'widgets/moze_product_components.dart';
 import 'widgets/moze_settings_layout.dart';
 
 import 'app_icon.dart';
 import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
 const _board = MethodChannel('com.openmausbot.android/moze-board');
@@ -85,8 +87,15 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
   bool _showPromptEditor = false;
   bool _promptDirty = false;
   bool _externalDraftDirty = false;
+  bool? _externalService;
+  bool? _externalConsentValid;
+  bool? _externalConsentRequired;
   final _externalEndpoint = TextEditingController();
   final _externalModel = TextEditingController();
+  final _externalEndpointFocus =
+      FocusNode(debugLabel: 'Local model service URL');
+  final _externalModelFocus = FocusNode(debugLabel: 'Local model ID');
+  final _engineSectionKey = GlobalKey();
   late final TextEditingController _promptCtl;
   late final TextEditingController _testInputCtl;
 
@@ -102,6 +111,8 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
   void dispose() {
     _externalEndpoint.dispose();
     _externalModel.dispose();
+    _externalEndpointFocus.dispose();
+    _externalModelFocus.dispose();
     _promptCtl.dispose();
     _testInputCtl.dispose();
     super.dispose();
@@ -119,13 +130,18 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
     _LocalMap? autoWorker;
     List<_LocalMap> availableWorkers = _availableWorkers;
     _LocalMap? ws = _activeWorkspace;
+    bool? externalService;
+    bool? externalConsentValid;
+    bool? externalConsentRequired;
     String? error;
 
     try {
       final rawWs =
           await _frontend.invokeMapMethod<String, Object?>('getActiveWorkspace');
       if (rawWs != null) ws = _asMap(rawWs);
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('local_llm_page', 'caught exception in local_llm_page._asMap', e, st);
+        }
 
     try {
       final rawStatus =
@@ -146,6 +162,15 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
       }
       if (res['availableWorkers'] is List) {
         availableWorkers = _asList(res['availableWorkers']);
+      }
+      if (res['externalService'] is bool) {
+        externalService = res['externalService'] as bool;
+      }
+      if (res['externalConsentValid'] is bool) {
+        externalConsentValid = res['externalConsentValid'] as bool;
+      }
+      if (res['externalConsentRequired'] is bool) {
+        externalConsentRequired = res['externalConsentRequired'] as bool;
       }
     } on PlatformException catch (err) {
       error ??= err.message;
@@ -171,6 +196,9 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
       _autoWorker = autoWorker;
       _availableWorkers = availableWorkers;
       _activeWorkspace = ws;
+      _externalService = externalService;
+      _externalConsentValid = externalConsentValid;
+      _externalConsentRequired = externalConsentRequired;
       _selectedModelPath =
           status['activeModelPath'] as String? ?? _selectedModelPath;
       _error = error;
@@ -213,14 +241,354 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
         '8891 端口上有外部或未知服务在响应，本应用未托管该进程，无法在这里停止。',
       );
 
+  static const String _onDeviceEndpoint = 'http://127.0.0.1:8891/v1';
+  static const Set<String> _checkReasons = {
+    'ok',
+    'unconfigured',
+    'connect_failed',
+    'tls_untrusted',
+    'auth_failed',
+    'model_missing',
+  };
+
+  String get _configEndpoint {
+    final raw = '${_config['endpoint'] ?? _onDeviceEndpoint}'.trim();
+    return raw.replaceFirst(RegExp(r'/+$'), '');
+  }
+
+  int get _humanizerTurns =>
+      (_config['humanizerContextTurns'] as num?)?.toInt() ?? 6;
+
+  bool get _autoHumanizeEnabled => _config['autoHumanize'] != false;
+
+  bool get _byoOnly => _status['byoOnly'] == true;
+
+  /// True when humanized text would leave the built-in on-device engine.
+  bool get _externalRecipient {
+    if (_externalService != null) return _externalService!;
+    if (_byoOnly) return true;
+    final endpoint = '${_config['endpoint'] ?? ''}'.trim();
+    return endpoint.isNotEmpty && _configEndpoint != _onDeviceEndpoint;
+  }
+
+  Map<String, Object?>? get _externalConsentMap =>
+      _config['externalConsent'] is Map
+          ? _asMap(_config['externalConsent'])
+          : null;
+
+  bool _consentCovers(
+    Map<String, Object?> consent, {
+    int? turns,
+    bool? autoHumanize,
+  }) {
+    final consentEndpoint = '${consent['endpoint'] ?? ''}'
+        .trim()
+        .replaceFirst(RegExp(r'/+$'), '');
+    if (consentEndpoint != _configEndpoint) return false;
+    final allowedTurns = (consent['contextTurns'] as num?)?.toInt() ?? -1;
+    if (allowedTurns < (turns ?? _humanizerTurns)) return false;
+    if ((autoHumanize ?? _autoHumanizeEnabled) && consent['autoHumanize'] != true) {
+      return false;
+    }
+    return true;
+  }
+
+  bool get _externalRecipientConsentValid {
+    if (!_externalRecipient) return true;
+    if (_externalConsentValid != null) return _externalConsentValid!;
+    final consent = _externalConsentMap;
+    return consent != null && _consentCovers(consent);
+  }
+
+  bool get _externalConsentMissing =>
+      _externalRecipient && !_externalRecipientConsentValid;
+
+  bool _consentAllows({int? turns, bool? autoHumanize}) {
+    if (!_externalRecipient) return true;
+    final consent = _externalConsentMap;
+    return consent != null &&
+        _consentCovers(consent, turns: turns, autoHumanize: autoHumanize);
+  }
+
+  Map<String, Object?> _consentPayload({
+    String? endpoint,
+    int? contextTurns,
+    bool? autoHumanize,
+  }) =>
+      {
+        'endpoint': (endpoint ?? _configEndpoint).trim(),
+        'contextTurns': contextTurns ?? _humanizerTurns,
+        'autoHumanize': autoHumanize ?? _autoHumanizeEnabled,
+      };
+
+  String _selfCheckReason({required bool byoOnly, required bool configured}) {
+    final raw = '${_health['reason'] ?? ''}';
+    if (_checkReasons.contains(raw)) return raw;
+    if (byoOnly && !configured) return 'unconfigured';
+    if (_health['reachable'] == true) return 'ok';
+    final detail = '${_health['error'] ?? ''}'.toLowerCase();
+    if (detail.contains('certificate') ||
+        detail.contains('self-signed') ||
+        detail.contains('self signed') ||
+        detail.contains('tls')) {
+      return 'tls_untrusted';
+    }
+    if (detail.contains('401') ||
+        detail.contains('403') ||
+        detail.contains('auth') ||
+        detail.contains('unauthor')) {
+      return 'auth_failed';
+    }
+    if (detail.contains('not serving') ||
+        detail.contains('model missing') ||
+        (detail.contains('model') && !detail.contains('server unavailable'))) {
+      return 'model_missing';
+    }
+    return 'connect_failed';
+  }
+
+  String _selfCheckTitle(String reason) => switch (reason) {
+        'ok' => _label(context, 'Self-check passed', '自检通过'),
+        'unconfigured' =>
+          _label(context, 'Service not configured', '尚未配置服务'),
+        'tls_untrusted' =>
+          _label(context, 'Certificate not trusted', '证书不受信任'),
+        'auth_failed' => _label(context, 'Authorization rejected', '鉴权失败'),
+        'model_missing' =>
+          _label(context, 'Service online, model missing', '服务在线，但模型不存在'),
+        _ => _label(context, 'Cannot reach the service', '无法连接服务'),
+      };
+
+  String _selfCheckHint(String reason) => switch (reason) {
+        'ok' => _label(
+            context,
+            'The service answered and the configured model is listed.',
+            '服务响应正常，模型目录中包含所配置的模型。',
+          ),
+        'unconfigured' => _label(
+            context,
+            'Add your own service URL and the exact model ID it serves.',
+            '请填写自己的服务地址，以及服务实际提供的模型 ID。',
+          ),
+        'tls_untrusted' => _label(
+            context,
+            'Use an HTTPS address with a valid, trusted certificate.',
+            '请改用证书有效且受信任的 HTTPS 地址。',
+          ),
+        'auth_failed' => _label(
+            context,
+            'The service refused this request. Check its authorization settings or use a local address that needs no key.',
+            '服务拒绝了请求。请检查其鉴权设置，或改用无需密钥的本机地址。',
+          ),
+        'model_missing' => _label(
+            context,
+            'The service is online, but it is not serving the configured model. Load it or fix the model ID.',
+            '服务在线，但没有提供所配置的模型。请加载该模型或修正模型 ID。',
+          ),
+        _ => _label(
+            context,
+            'Check the service address, start the local engine, or check the network.',
+            '请检查服务地址、启动本地引擎或检查网络连接。',
+          ),
+      };
+
+  String _selfCheckFixLabel(String reason, {required bool byoOnly}) {
+    if (byoOnly) {
+      return switch (reason) {
+        'unconfigured' => _label(context, 'Fill service URL', '填写服务地址'),
+        'tls_untrusted' =>
+          _label(context, 'Review HTTPS address', '检查 HTTPS 地址'),
+        'auth_failed' =>
+          _label(context, 'Review authorization', '检查鉴权设置'),
+        'model_missing' => _label(context, 'Fix model ID', '修正模型 ID'),
+        'connect_failed' => _label(context, 'Check service URL', '检查服务地址'),
+        _ => _label(context, 'Run self-check', '重新自检'),
+      };
+    }
+    return switch (reason) {
+      'connect_failed' => _asList(_status['models']).isEmpty
+          ? _label(context, 'Import model file', '导入模型文件')
+          : _label(context, 'Start engine now', '立即启动引擎'),
+      'model_missing' => _asList(_status['models']).isEmpty
+          ? _label(context, 'Import model file', '导入模型文件')
+          : _label(context, 'Choose model', '选择模型'),
+      'tls_untrusted' || 'auth_failed' =>
+        _label(context, 'Restore on-device engine', '恢复本机引擎'),
+      _ => _label(context, 'Run self-check', '重新自检'),
+    };
+  }
+
+  Future<bool> _confirmExternalSending({
+    String? endpoint,
+    String? model,
+    int? contextTurns,
+    bool liveTestOnly = false,
+  }) async {
+    final target = (endpoint ?? _configEndpoint).trim();
+    final targetModel = (model ?? '${_config['model'] ?? ''}').trim();
+    final turns = contextTurns ?? _humanizerTurns;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Text(_label(
+            ctx, 'Send to external service?', '允许发送到外部服务？')),
+        content: Text([
+          _label(ctx, 'Recipient: $target', '数据接收方：$target'),
+          if (targetModel.isNotEmpty)
+            _label(ctx, 'Model: $targetModel', '模型：$targetModel'),
+          '',
+          liveTestOnly
+              ? _label(
+                  ctx,
+                  'Only the text in the live test box is sent. No chat messages or context are included.',
+                  '仅发送「现场试一试」输入框里的文字，不包含聊天消息或上下文。',
+                )
+              : _label(
+                  ctx,
+                  'For each rewrite, Moze sends the bot reply being rewritten, plus up to $turns recent conversation turns as tone context.',
+                  '每次改写会发送被改写的 Bot 回复，以及最多 $turns 轮最近对话上下文（仅作语气参考）。',
+                ),
+          _label(
+            ctx,
+            'Original replies are kept, and you can view the original and undo the rewrite. Changing the address or widening the context needs new confirmation.',
+            '原回复会保留，可随时查看原文并撤销改写结果。更换地址或扩大上下文范围需要重新确认。',
+          ),
+        ].join('\n')),
+        actions: [
+          TextButton(
+            key: const ValueKey('external-consent-cancel'),
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(_label(ctx, 'Cancel', '取消')),
+          ),
+          FilledButton(
+            key: const ValueKey('external-consent-confirm'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(_label(ctx, 'Allow & save', '允许并保存')),
+          ),
+        ],
+      ),
+    );
+    return accepted == true;
+  }
+
+  Future<void> _requestExternalConsent() async {
+    if (_savingConfig) return;
+    final accepted = await _confirmExternalSending();
+    if (accepted != true || !mounted) return;
+    await _saveConfig(
+      {'externalConsent': _consentPayload()},
+      toast: _label(context, 'External sending confirmed.', '已确认外部发送范围。'),
+    );
+  }
+
+  Future<void> _setAutoHumanize(bool value) async {
+    if (_savingConfig) return;
+    if (value &&
+        _externalRecipient &&
+        !_consentAllows(autoHumanize: true)) {
+      final accepted = await _confirmExternalSending();
+      if (accepted != true || !mounted) return;
+      await _saveConfig({
+        'autoHumanize': true,
+        'externalConsent': _consentPayload(autoHumanize: true),
+      });
+      return;
+    }
+    await _saveConfig({'autoHumanize': value});
+  }
+
+  Future<void> _setHumanizerTurns(int turns) async {
+    if (_savingConfig) return;
+    if (_externalRecipient && !_consentAllows(turns: turns)) {
+      final accepted = await _confirmExternalSending(contextTurns: turns);
+      if (accepted != true || !mounted) return;
+      await _saveConfig({
+        'humanizerContextTurns': turns,
+        'externalConsent': _consentPayload(contextTurns: turns),
+      });
+      return;
+    }
+    await _saveConfig({'humanizerContextTurns': turns});
+  }
+
+  Future<void> _handleSelfCheckFix(String reason, {required bool byoOnly}) async {
+    if (!mounted) return;
+    if (byoOnly) {
+      if (reason == 'ok') {
+        await _loadAll();
+        return;
+      }
+      if (reason == 'model_missing') {
+        _externalModelFocus.requestFocus();
+      } else {
+        _externalEndpointFocus.requestFocus();
+      }
+      return;
+    }
+    if (reason == 'ok') {
+      await _loadAll();
+      return;
+    }
+    if (reason == 'connect_failed') {
+      if (_asList(_status['models']).isEmpty) {
+        await _importModel();
+      } else {
+        await _startOrStopEngine();
+      }
+      return;
+    }
+    if (reason == 'model_missing') {
+      if (_asList(_status['models']).isEmpty) {
+        await _importModel();
+      } else {
+        final target = _engineSectionKey.currentContext;
+        if (target != null) {
+          await Scrollable.ensureVisible(
+            target,
+            duration: const Duration(milliseconds: 180),
+            alignment: 0.1,
+          );
+        }
+      }
+      return;
+    }
+    if (reason == 'tls_untrusted' || reason == 'auth_failed') {
+      await _saveConfig(
+        {'endpoint': _onDeviceEndpoint, 'allowRemoteEndpoint': false},
+        toast: _label(
+            context, 'On-device engine address restored.', '已恢复本机引擎地址。'),
+      );
+      return;
+    }
+    if (_asList(_status['models']).isEmpty) {
+      await _importModel();
+    } else {
+      await _loadAll();
+    }
+  }
+
   Future<void> _setMode(String selection) async {
     if (_savingConfig || _engineBusy) return;
+    final enablesAuto = (selection == 'humanizer' || selection == 'both') &&
+        _autoHumanizeEnabled;
+    final needsConsent = enablesAuto &&
+        _externalRecipient &&
+        !_consentAllows(autoHumanize: true);
+    if (needsConsent) {
+      final accepted = await _confirmExternalSending();
+      if (accepted != true || !mounted) return;
+    }
     // Only a managed local process can be stopped here; an external service
     // answering on 8891 is left alone. Stopping is best-effort and never
     // blocks the saved mode change.
     final willStop = selection == 'off' && _isEngineActive(_status);
     await _saveConfig(
-      {'mode': selection},
+      {
+        'mode': selection,
+        if (needsConsent)
+          'externalConsent': _consentPayload(autoHumanize: true),
+      },
       toast: willStop
           ? null
           : _label(context, 'Mode updated.', '已切换本地模型形态'),
@@ -453,6 +821,14 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
         if (res['availableWorkers'] is List) {
           _availableWorkers = _asList(res['availableWorkers']);
         }
+        _externalService =
+            res['externalService'] is bool ? res['externalService'] as bool : null;
+        _externalConsentValid = res['externalConsentValid'] is bool
+            ? res['externalConsentValid'] as bool
+            : null;
+        _externalConsentRequired = res['externalConsentRequired'] is bool
+            ? res['externalConsentRequired'] as bool
+            : null;
       });
       onSaved?.call();
       if (toast != null) _notice(toast);
@@ -514,6 +890,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
         await widget.onOpenBotChat!(targetId);
       }
     } on PlatformException catch (err) {
+      if (!mounted) return;
       _notice(
           err.message ?? _label(context, 'Could not set up bot.', '创建本地机器人失败'));
     } finally {
@@ -528,6 +905,17 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
         (_config['externalConfigured'] != true || _health['reachable'] != true)) {
       _notice(_label(context, 'Connect an available local model first.', '请先连接可用的本地模型。'));
       return;
+    }
+    if (_externalRecipient && !_externalRecipientConsentValid) {
+      final accepted = await _confirmExternalSending(liveTestOnly: true);
+      if (accepted != true || !mounted) return;
+      await _saveConfig({'externalConsent': _consentPayload()});
+      if (!mounted) return;
+      if (!_externalRecipientConsentValid) {
+        _notice(_label(context,
+            'Confirm external sending in settings first.', '请先在设置中确认外部发送范围。'));
+        return;
+      }
     }
     setState(() {
       _testingHumanize = true;
@@ -552,6 +940,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
         _testTokensPerSec = (res['tokensPerSecond'] as num?)?.toDouble();
       });
     } on PlatformException catch (err) {
+      if (!mounted) return;
       _notice(err.message ??
           _label(context, 'Start the local model first.', '请先启动本地模型服务再试'));
     } finally {
@@ -562,26 +951,35 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
   Future<void> _saveExternalLocalModel() async {
     final endpoint = _externalEndpoint.text.trim();
     final model = _externalModel.text.trim();
-    final uri = Uri.tryParse(endpoint);
-    if (uri == null ||
-        !const ['http', 'https'].contains(uri.scheme) ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        endpoint.length > 300 ||
-        model.isEmpty ||
-        model.length > 160) {
+    final endpointIssue = MozeCredentialRules.serviceUrl(endpoint);
+    if (endpointIssue != null) {
       _notice(_label(context,
-        'Enter a service URL without credentials and its exact model ID.',
-        '请填写不含凭据的服务地址，以及该服务报告的准确模型 ID。'));
+        'Enter a service URL without credentials, query parameters or unsupported characters.',
+        '请填写不含凭据、查询参数或非法字符的服务地址。'));
+      _externalEndpointFocus.requestFocus();
       return;
     }
+    final modelIssue = MozeCredentialRules.modelId(model);
+    if (modelIssue != null) {
+      _notice(_label(context,
+        'Enter the exact model ID reported by the service.',
+        '请填写该服务实际报告的准确模型 ID。'));
+      _externalModelFocus.requestFocus();
+      return;
+    }
+    final confirmed = await _confirmExternalSending(
+      endpoint: endpoint,
+      model: model,
+      contextTurns: _humanizerTurns,
+    );
+    if (confirmed != true || !mounted) return;
     await _saveConfig({
       'endpoint': endpoint,
       'model': model,
       'displayName': _label(context, 'Local model', '本地模型'),
       'externalConfigured': true,
+      if (_byoOnly || _externalRecipient || endpoint != _onDeviceEndpoint)
+        'externalConsent': _consentPayload(endpoint: endpoint),
     }, onSaved: () {
       if (_externalEndpoint.text.trim() == endpoint && _externalModel.text.trim() == model) {
         _externalDraftDirty = false;
@@ -593,6 +991,16 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
     final configured = _config['externalConfigured'] == true;
     final reachable = configured && _health['reachable'] == true;
     final error = '${_health['error'] ?? ''}'.trim();
+    final checkReason = _selfCheckReason(byoOnly: true, configured: configured);
+    final statusText = switch (checkReason) {
+      'ok' => _label(context, 'Model available', '模型可用'),
+      'unconfigured' => _label(context, 'Configuration required', '待配置'),
+      'model_missing' => _label(context, 'Model missing', '模型不存在'),
+      'tls_untrusted' =>
+        _label(context, 'Certificate untrusted', '证书不受信任'),
+      'auth_failed' => _label(context, 'Authorization failed', '鉴权失败'),
+      _ => _label(context, 'Service not ready', '服务或模型未就绪'),
+    };
     return Card(
       key: const ValueKey('local-model-byo'),
       child: Padding(
@@ -610,9 +1018,14 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
             TextField(
               key: const ValueKey('local-model-byo-endpoint'),
               controller: _externalEndpoint,
+              focusNode: _externalEndpointFocus,
               keyboardType: TextInputType.url,
               autocorrect: false,
               enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              smartQuotesType: SmartQuotesType.disabled,
+              smartDashesType: SmartDashesType.disabled,
+              autofillHints: const [],
               onChanged: (_) => setState(() => _externalDraftDirty = true),
               decoration: InputDecoration(
                 labelText: _label(context, 'Service URL', '服务地址'),
@@ -623,8 +1036,13 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
             TextField(
               key: const ValueKey('local-model-byo-id'),
               controller: _externalModel,
+              focusNode: _externalModelFocus,
               autocorrect: false,
               enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              smartQuotesType: SmartQuotesType.disabled,
+              smartDashesType: SmartDashesType.disabled,
+              autofillHints: const [],
               onChanged: (_) => setState(() => _externalDraftDirty = true),
               decoration: InputDecoration(
                 labelText: _label(context, 'Model ID', '模型 ID'),
@@ -633,11 +1051,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
             ),
             const SizedBox(height: 12),
             MozeStatusLabel(
-              reachable
-                ? _label(context, 'Model available', '模型可用')
-                : configured
-                  ? _label(context, 'Service not ready', '服务或模型未就绪')
-                  : _label(context, 'Configuration required', '待配置'),
+              statusText,
               tone: reachable ? MozeTone.active : MozeTone.neutral,
               icon: reachable ? Icons.check_circle_outline : Icons.link,
             ),
@@ -657,6 +1071,207 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
                   child: Text(_label(context, 'Check again', '重新检查')),
                 ),
             ]),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _selfCheckCard(
+    BuildContext context, {
+    required bool byoOnly,
+    required bool configured,
+  }) {
+    final reason = _selfCheckReason(byoOnly: byoOnly, configured: configured);
+    final tone = reason == 'ok'
+        ? MozeTone.active
+        : reason == 'unconfigured'
+            ? MozeTone.neutral
+            : MozeTone.error;
+    final fixLabel = _selfCheckFixLabel(reason, byoOnly: byoOnly);
+    return Card(
+      key: const ValueKey('local-model-self-check'),
+      child: Padding(
+        padding: const EdgeInsets.all(MozeStyle.gutter),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: [
+              const AppIcon(Icons.fact_check_outlined, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _label(context, 'Connection self-check', '连接自检'),
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: MozeStatusLabel(
+                key: const ValueKey('local-model-self-check-result'),
+                _selfCheckTitle(reason),
+                tone: tone,
+                icon: reason == 'ok'
+                    ? Icons.check_circle_outline
+                    : reason == 'unconfigured'
+                        ? Icons.tune
+                        : Icons.error_outline,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(_selfCheckHint(reason),
+                style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 4),
+            Text(
+              _label(
+                context,
+                'Reads service status and the model catalog only. No chat content is sent.',
+                '只读取服务状态和模型目录，不会发送任何聊天内容。',
+              ),
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              if (reason != 'ok')
+                FilledButton.tonal(
+                  key: const ValueKey('local-model-self-check-fix'),
+                  onPressed: _savingConfig || _loading
+                      ? null
+                      : () => unawaited(
+                            _handleSelfCheckFix(reason, byoOnly: byoOnly),
+                          ),
+                  child: Text(fixLabel),
+                ),
+              OutlinedButton(
+                key: const ValueKey('local-model-self-check-recheck'),
+                onPressed: _savingConfig || _loading ? null : _loadAll,
+                child: Text(_label(context, 'Run self-check', '重新自检')),
+              ),
+            ]),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _dataRecipientCard(BuildContext context) {
+    final external = _externalRecipient;
+    final configured = _config['externalConfigured'] == true || external;
+    final endpoint = _configEndpoint;
+    final model = '${_config['model'] ?? ''}'.trim();
+    final turns = _humanizerTurns;
+    final modeNow = '${_config['mode'] ?? 'both'}';
+    final autoActive =
+        (modeNow == 'humanizer' || modeNow == 'both') && _autoHumanizeEnabled;
+    if (!external) {
+      return Card(
+        key: const ValueKey('local-model-recipient'),
+        child: ListTile(
+          leading: const AppIcon(Icons.phone_android_outlined),
+          title: Text(_label(
+              context, 'Data recipient: this phone’s local engine', '数据接收方：本机端侧引擎')),
+          subtitle: Text(_label(
+            context,
+            'Humanizing runs on the built-in local engine at $endpoint. Replies and context stay on this phone.',
+            '改写由 $endpoint 的内置本机引擎完成，回复和上下文只在这台手机上处理。',
+          )),
+        ),
+      );
+    }
+    if (_byoOnly && !configured) {
+      return Card(
+        key: const ValueKey('local-model-recipient'),
+        child: ListTile(
+          leading: const AppIcon(Icons.public_off_outlined),
+          title: Text(_label(
+              context, 'Data recipient: not configured', '数据接收方：尚未配置')),
+          subtitle: Text(_label(
+            context,
+            'No external service is configured yet. Nothing is sent.',
+            '尚未配置外部服务，暂不发送任何数据。',
+          )),
+        ),
+      );
+    }
+    final confirmed = _externalRecipientConsentValid;
+    return Card(
+      key: const ValueKey('local-model-recipient'),
+      child: Padding(
+        padding: const EdgeInsets.all(MozeStyle.gutter),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(children: [
+              const AppIcon(Icons.public_outlined, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _label(context, 'External humanizer service', '外部「说人话」服务'),
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: MozeStatusLabel(
+                key: const ValueKey('local-model-recipient-status'),
+                confirmed
+                    ? _label(context, 'Confirmed', '已确认')
+                    : _label(context, 'Confirmation required', '需确认'),
+                tone: confirmed ? MozeTone.active : MozeTone.attention,
+                icon: confirmed
+                    ? Icons.verified_user_outlined
+                    : Icons.privacy_tip_outlined,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              _label(
+                context,
+                'Recipient: $endpoint${model.isEmpty ? '' : ' · Model: $model'}',
+                '数据接收方：$endpoint${model.isEmpty ? '' : ' · 模型：$model'}',
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _label(
+                context,
+                'Sends the bot reply being rewritten plus up to $turns recent conversation turns as tone context.',
+                '会发送被改写的 Bot 回复，以及最多 $turns 轮最近对话上下文（仅作语气参考）。',
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              autoActive
+                  ? _label(
+                      context,
+                      'Auto-humanize is on for eligible replies; manual rewrite uses the same service.',
+                      '符合条件的回复会自动改写；手动「说人话」也会使用该服务。',
+                    )
+                  : _label(
+                      context,
+                      'Auto-humanize is currently off; only manual "Humanize" sends text to this service.',
+                      '自动改写当前未开启；只有手动「说人话」才会把文字发给该服务。',
+                    ),
+              style: Theme.of(context).textTheme.labelSmall,
+            ),
+            if (!confirmed) ...[
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.tonal(
+                  key: const ValueKey('local-model-external-consent'),
+                  onPressed:
+                      _savingConfig ? null : () => unawaited(_requestExternalConsent()),
+                  child: Text(_label(context, 'Review & allow', '查看并允许')),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -782,6 +1397,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
 
           // Public builds expose a connector, never a process/file manager.
           if (byoOnly) _externalModelCard(context) else Card(
+            key: _engineSectionKey,
             shape: AppShape.md,
             elevation: 0,
             color: SurfaceLevel.card.colorOf(scheme),
@@ -949,6 +1565,10 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
             ),
           ),
           const SizedBox(height: 12),
+          _selfCheckCard(context, byoOnly: byoOnly, configured: byoConfigured),
+          const SizedBox(height: 12),
+          _dataRecipientCard(context),
+          const SizedBox(height: 12),
 
           // Dual-mode selector
           Card(
@@ -1084,6 +1704,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
             child: Column(
               children: [
                 SwitchListTile(
+                  key: const ValueKey('local-llm-auto-humanize'),
                   secondary: const AppIcon(Icons.chat_bubble_outline),
                   title: Text(_label(
                     context,
@@ -1099,8 +1720,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
                   onChanged: (_savingConfig ||
                           (mode != 'humanizer' && mode != 'both'))
                       ? null
-                      : (v) =>
-                          unawaited(_saveConfig({'autoHumanize': v})),
+                      : (v) => unawaited(_setAutoHumanize(v)),
                 ),
                 const Divider(height: 1, indent: 56),
                 SwitchListTile(
@@ -1231,6 +1851,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
                           ),
                           for (final turns in const [4, 6, 10])
                             ChoiceChip(
+                              key: ValueKey('local-llm-context-$turns'),
                               label: Text(_label(
                                   context, '$turns turns', '$turns 轮')),
                               selected: humanizerCtxTurns == turns,
@@ -1238,9 +1859,7 @@ class _LocalLlmPageState extends State<LocalLlmPage> {
                                   ? null
                                   : (picked) {
                                       if (picked) {
-                                        unawaited(_saveConfig({
-                                          'humanizerContextTurns': turns,
-                                        }));
+                                        unawaited(_setHumanizerTurns(turns));
                                       }
                                     },
                             ),

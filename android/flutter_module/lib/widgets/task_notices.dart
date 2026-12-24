@@ -69,7 +69,7 @@ class TaskNoticesButton extends StatelessWidget {
         onPressed: () async {
           final chosen = await showModalBottomSheet<_Notice>(
               context: context,
-              sheetAnimationStyle: MozeMotion.style(context),
+              sheetAnimationStyle: MozeMotion.sheetStyle(context),
               showDragHandle: true,
               useSafeArea: true,
               isScrollControlled: true,
@@ -155,7 +155,7 @@ class _UpdatesState extends State<_Updates> {
                             ? (zh ? '本轮已结束' : 'Turn finished')
                             : (zh ? '本轮失败' : 'Turn failed');
                         return ListTile(
-                          key: ValueKey(id),
+                          key: ValueKey('${item.scope['id'] ?? ''}'),
                           titleTextStyle: MozeStyle.title(context),
                           subtitleTextStyle: _failed == id
                               ? MozeStyle.metadata(context).copyWith(

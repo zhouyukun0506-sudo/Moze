@@ -50,8 +50,12 @@ describe("direct ways in", () => {
     expect(acceptsConnection("100.101.2.3", "100.64.0.8", undefined, macTailnet)).toBe(true);
     expect(acceptsConnection("100.101.2.3", "203.0.113.9", undefined, macTailnet)).toBe(false);
     expect(acceptsConnection("192.168.1.4", "192.168.1.20", undefined, macTailnet)).toBe(false);
-    expect(acceptsConnection("127.0.0.1", "127.0.0.1", undefined, macTailnet)).toBe(true);
+    // Loopback (an SSH/VPS tunnel arrives on both ends) is not a direct route by default.
+    expect(acceptsConnection("127.0.0.1", "127.0.0.1", undefined, macTailnet)).toBe(false);
+    expect(acceptsConnection("127.0.0.1", "127.0.0.1", undefined, macTailnet, { allowLoopback: true })).toBe(true);
     expect(acceptsConnection("127.0.0.1", "203.0.113.9", undefined, macTailnet)).toBe(false);
+    expect(acceptsConnection("192.168.1.4", "127.0.0.1", undefined, macTailnet)).toBe(false);
+    expect(acceptsConnection("192.168.1.4", "127.0.0.1", undefined, macTailnet, { allowLoopback: true })).toBe(false);
     expect(acceptsConnection(undefined, "192.168.1.20", undefined, macTailnet)).toBe(false);
   });
 

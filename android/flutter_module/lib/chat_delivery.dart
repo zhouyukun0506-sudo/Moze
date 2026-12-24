@@ -13,7 +13,14 @@ Future<String?> _chatWorkspace() async {
       : null;
 }
 
-enum _ChatReceipt { sent, queued, steered, steeringUnknown, offlineQueued }
+enum _ChatReceipt {
+  sent,
+  queued,
+  steered,
+  steeringUnknown,
+  offlineQueued,
+  awaitingConfirmation
+}
 
 enum _SendIssue {
   target('Reopen this conversation before sending.', '请重新打开会话后发送。'),
@@ -57,7 +64,7 @@ class _ChatDelivery {
   static String _id() => base64Url
       .encode(List<int>.generate(18, (_) => _random.nextInt(256)));
 
-  static _ChatReceipt _receipt(
+  static ({_ChatReceipt receipt, String? messageId}) _receipt(
       Object? result, _ChatTarget target, String sendId) {
     if (result is! Map) throw _SendIssue.unknown;
     if (result['ok'] == false || result['error'] != null) {
@@ -86,10 +93,13 @@ class _ChatDelivery {
       if (result['steered'] == true || !validId(result['queueId']) || validId(id)) {
         throw _SendIssue.unknown;
       }
-      return _ChatReceipt.queued;
+      return (receipt: _ChatReceipt.queued, messageId: null);
     }
     if (!validId(id)) throw _SendIssue.unknown;
-    return result['steered'] == true ? _ChatReceipt.steered : _ChatReceipt.sent;
+    return (
+      receipt: result['steered'] == true ? _ChatReceipt.steered : _ChatReceipt.sent,
+      messageId: id as String,
+    );
   }
 
   static Future<_ChatReceipt> _steerRoom(
@@ -116,9 +126,10 @@ class _ChatDelivery {
           queues is List && queues.isNotEmpty && queues.first == queue) {
         return _ChatReceipt.steered;
       }
-    } catch (_) {
-      // The first receipt remains authoritative even when stage two fails.
-    }
+    } catch (e, st) {
+          // The first receipt remains authoritative even when stage two fails.
+          mozeLog.warn('chat_delivery', 'caught exception in chat_delivery', e, st);
+        }
     return _ChatReceipt.steeringUnknown;
   }
 
@@ -132,15 +143,21 @@ class _ChatDelivery {
         threadId: target.thread,
       );
 
-  static PhoneDeliveryRequest _pairedSend(PhoneDeliveryQueue queue,
-      String workspace, _ChatTarget target, bool Function() current,
-      void Function(_ChatReceipt) received) =>
+  static PhoneDeliveryRequest _pairedSend(
+      PhoneDeliveryQueue queue,
+      String workspace,
+      _ChatTarget target,
+      bool Function() current,
+      FutureOr<void> Function(String sendId, _ChatReceipt receipt, String? messageId)
+          accepted,
+      {void Function(String sendId)? onAttempt}) =>
       (kind, body) async {
         if (kind != 'chat.send' || !current() ||
             await _chatWorkspace() != workspace || !current()) {
           throw const PhoneDeliveryException(retryable: true);
         }
         final id = body['clientId'] as String;
+        onAttempt?.call(id);
         try {
           final raw = await _native.invokeMethod<Object?>('sendChatMessage', {
             'botId': target.bot, 'groupId': '', 'threadId': target.thread,
@@ -148,7 +165,7 @@ class _ChatDelivery {
             'outboxScope': queue.scope, 'outboxStorageId': queue.storageId,
           }).timeout(const Duration(seconds: 35));
           final receipt = _receipt(raw, target, id);
-          received(receipt);
+          await accepted(id, receipt.receipt, receipt.messageId);
           return {'accepted': true};
         } on PlatformException catch (error) {
           throw PhoneDeliveryException(retryable: error.code == 'chat_send_failed');
@@ -156,6 +173,209 @@ class _ChatDelivery {
           throw PhoneDeliveryException(retryable: issue == _SendIssue.unknown);
         }
       };
+
+  static MozeDeliveryEntry _entryFor(
+    String workspace,
+    _ChatTarget target,
+    String sendId, {
+    required MozeSendStatus status,
+    String? messageId,
+    String? reason,
+    String? fingerprint,
+  }) =>
+      MozeDeliveryEntry(
+        sendId: sendId,
+        workspace: workspace,
+        botId: target.bot,
+        groupId: target.group,
+        threadId: target.thread,
+        status: status,
+        messageId: messageId,
+        createdAt: DateTime.now(),
+        fingerprint: fingerprint,
+        reason: reason,
+      );
+
+  static Future<void> _record(
+    MozeDeliveryLedger ledger,
+    MozeDeliveryEntry entry, {
+    String? text,
+  }) async {
+    try {
+      await ledger.record(entry, text: text);
+    } catch (e, st) {
+          // Delivery state is local metadata; a storage error never changes a // send decision or hides a real receipt.
+          mozeLog.warn('chat_delivery', 'caught exception in chat_delivery.record', e, st);
+        }
+  }
+
+  /// Ask the host/server whether an earlier attempt with this sendId reached
+  /// the peer. Anything except an explicit confirmed/absent answer stays
+  /// unverified and must not be resent.
+  static Future<PhoneVerificationResult> _verifyNative({
+    required String workspace,
+    required _ChatTarget target,
+    required String sendId,
+    required String text,
+    String? replyToId,
+    bool goal = false,
+  }) async {
+    try {
+      final raw = await _native.invokeMethod<Object?>('verifyChatSend', {
+        'sendWorkspace': workspace,
+        'botId': target.bot,
+        'groupId': target.group,
+        'threadId': target.thread,
+        'sendId': sendId,
+        'text': text,
+        if (replyToId != null) 'replyToId': replyToId,
+        if (goal) 'mode': 'goal',
+      }).timeout(const Duration(seconds: 12));
+      if (raw is! Map || raw['ok'] == false) {
+        return const PhoneVerificationResult.unknown();
+      }
+      if (raw['threadId'] != null && raw['threadId'] != target.thread) {
+        return const PhoneVerificationResult.unknown();
+      }
+      final messageId = raw['messageId'];
+      final safeMessageId = messageId is String &&
+              messageId.trim().isNotEmpty &&
+              messageId.length <= 200
+          ? messageId
+          : null;
+      return switch (raw['state']) {
+        'confirmed' => PhoneVerificationResult.confirmed(messageId: safeMessageId),
+        'absent' => const PhoneVerificationResult.absent(),
+        'conflict' || 'cancelled' => const PhoneVerificationResult.conflict(),
+        _ => const PhoneVerificationResult.unknown(),
+      };
+    } catch (_) {
+      return const PhoneVerificationResult.unknown();
+    }
+  }
+
+  /// The transcript is the strongest receipt check: if the message is already
+  /// there it must never be sent again. If the transcript has no sendId fields
+  /// at all (an older endpoint) it cannot verify anything.
+  static Future<PhoneVerificationResult> _verifyPaired({
+    required String workspace,
+    required _ChatTarget target,
+    required Map<String, Object?> item,
+    required bool Function() current,
+    List<Map<String, Object?>>? snapshotMessages,
+  }) async {
+    final sendId = item['id'];
+    final text = item['text'];
+    if (sendId is! String || text is! String) {
+      return const PhoneVerificationResult.unknown();
+    }
+    if (snapshotMessages != null) {
+      for (final row in snapshotMessages) {
+        if (row['sendId'] == sendId) {
+          final id = row['id'];
+          return PhoneVerificationResult.confirmed(
+              messageId: id is String && id.isNotEmpty ? id : null);
+        }
+      }
+      if (snapshotMessages.isNotEmpty &&
+          !snapshotMessages.any((row) => row.containsKey('sendId'))) {
+        return const PhoneVerificationResult.unknown();
+      }
+    } else {
+      try {
+        final snapshot = await _native.invokeMapMethod<String, Object?>(
+            'getChatSnapshot', {
+          'botId': target.bot,
+          'groupId': target.group,
+          'threadId': target.thread,
+        }).timeout(const Duration(seconds: 12));
+        if (!current()) return const PhoneVerificationResult.unknown();
+        final rows = snapshot?['messages'];
+        if (rows is List) {
+          final messages = <Map<String, Object?>>[
+            for (final row in rows)
+              if (row is Map) Map<String, Object?>.from(row),
+          ];
+          for (final row in messages) {
+            if (row['sendId'] == sendId) {
+              final id = row['id'];
+              return PhoneVerificationResult.confirmed(
+                  messageId: id is String && id.isNotEmpty ? id : null);
+            }
+          }
+          if (messages.isNotEmpty &&
+              !messages.any((row) => row.containsKey('sendId'))) {
+            return const PhoneVerificationResult.unknown();
+          }
+        }
+      } catch (e, st) {
+          // Fall through to the explicit send-status check.
+          mozeLog.warn('chat_delivery', 'caught exception in chat_delivery.unknown', e, st);
+        }
+    }
+    if (!current()) return const PhoneVerificationResult.unknown();
+    return _verifyNative(
+      workspace: workspace,
+      target: target,
+      sendId: sendId,
+      text: text,
+    );
+  }
+
+  static Future<List<Map<String, Object?>>> outboxItems(
+      String workspace, _ChatTarget target) async {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        !workspace.startsWith('mac:') ||
+        target.group.isNotEmpty ||
+        !_validChatTarget(target)) {
+      return const [];
+    }
+    try {
+      final queue = _outbox(workspace, target);
+      await queue.restore();
+      return queue.items;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<bool> resolveOutboxConfirmed(
+      String workspace, _ChatTarget target, String sendId) async {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        !workspace.startsWith('mac:') ||
+        target.group.isNotEmpty ||
+        !_validChatTarget(target)) {
+      return false;
+    }
+    try {
+      final queue = _outbox(workspace, target);
+      await queue.restore();
+      return await queue.resolveConfirmed(sendId);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<({PhoneCancelOutcome outcome, String? text})> cancelQueued(
+      String workspace, _ChatTarget target, String sendId) async {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        !workspace.startsWith('mac:') ||
+        target.group.isNotEmpty ||
+        !_validChatTarget(target)) {
+      return (outcome: PhoneCancelOutcome.notCancellable, text: null);
+    }
+    try {
+      final queue = _outbox(workspace, target);
+      await queue.restore();
+      final result = await queue.cancelPending(sendId);
+      if (result.outcome == PhoneCancelOutcome.cancelled) {
+        await MozeDeliveryLedger.forWorkspace(workspace).remove(sendId);
+      }
+      return (outcome: result.outcome, text: result.text);
+    } catch (_) {
+      return (outcome: PhoneCancelOutcome.failed, text: null);
+    }
+  }
 
   static final _notified = <String>{};
 
@@ -179,7 +399,7 @@ class _ChatDelivery {
             Text(_text(ctx,'Check this Mac conversation before discarding:',
                 '请核对 Mac 会话，确认后再丢弃这条待发消息：')),
             const SizedBox(height: 10),
-            SelectableText(held),
+            MozeSelectableText(held),
           ],
         ),
         actions: [
@@ -198,9 +418,50 @@ class _ChatDelivery {
     throw _SendIssue.removed;
   }
 
+  /// After an app restart the persisted delivery ledger keeps only the sendId
+  /// and a one-way fingerprint, never the message body. send-status needs the
+  /// original body to prove a match, so a persisted entry without in-memory
+  /// text must not call it (and the current draft is never a substitute).
+  /// Only an authorized transcript snapshot carrying sendId fields can confirm
+  /// it safely; otherwise the entry stays pending confirmation.
+  static bool hasVerificationParams(MozeDeliveryEntry entry,
+          {String? inMemoryText}) =>
+      inMemoryText != null &&
+      inMemoryText.trim().isNotEmpty &&
+      entry.fingerprint != null;
+
+  static Future<MozeSendStatus> reconcilePersistedPending({
+    required MozeDeliveryLedger ledger,
+    required String sendId,
+    required List<Map<String, Object?>> snapshotMessages,
+  }) async {
+    final entry = ledger.bySendId(sendId);
+    if (entry == null) return MozeSendStatus.failed;
+    if (entry.status == MozeSendStatus.delivered) return MozeSendStatus.delivered;
+    for (final row in snapshotMessages) {
+      if (row['sendId'] == sendId) {
+        final id = row['id'];
+        await ledger.markDelivered(
+          sendId,
+          messageId: id is String && id.isNotEmpty ? id : null,
+        );
+        return MozeSendStatus.delivered;
+      }
+    }
+    if (entry.status == MozeSendStatus.awaitingConfirmation &&
+        !hasVerificationParams(entry, inMemoryText: entry.text)) {
+      // No body in memory and no matching transcript row: stay pending. An
+      // older snapshot without sendId fields cannot prove anything either.
+      await ledger.markStatus(sendId, MozeSendStatus.awaitingConfirmation,
+          messageId: entry.messageId, reason: 'params_missing');
+    }
+    return entry.status;
+  }
+
   static Future<void> resumePairedOutbox(
       _ChatTarget target, Future<String?> selection, bool Function() current,
-      void Function(String) notice, BuildContext context) async {
+      void Function(String) notice, BuildContext context,
+      {void Function()? onChanged}) async {
     if (defaultTargetPlatform != TargetPlatform.android ||
         !_validChatTarget(target) || target.group.isNotEmpty || !current()) {
       return;
@@ -209,26 +470,164 @@ class _ChatDelivery {
     if (workspace == null || !workspace.startsWith('mac:') || !current()) return;
     final key = (workspace, target);
     if (!_busy.add(key)) return;
+    final ledger = MozeDeliveryLedger.forWorkspace(workspace);
     try {
       final queue = _outbox(workspace, target);
       await queue.restore();
       if (!current() || !queue.isPending) return;
-      final status = queue.blocked ? PhoneDeliveryState.refused :
-          await queue.flush(_pairedSend(queue,workspace,target,current,(_) {}));
-      if (context.mounted && current()) {
-        if (status == PhoneDeliveryState.delivered) {
-          notice(_text(context,'Offline messages delivered.','已补发离线消息。'));
-        } else if (status == PhoneDeliveryState.refused &&
-            queue.heldId != null && _notified.add(queue.heldId!)) {
+      await ledger.ensureLoaded();
+      if (queue.blocked) {
+        final heldId = queue.heldId;
+        if (heldId != null) {
+          await _record(
+              ledger,
+              _entryFor(workspace, target, heldId,
+                  status: MozeSendStatus.failed, reason: 'paused'),
+              text: queue.heldText);
+        }
+        onChanged?.call();
+        if (context.mounted && current() &&
+            heldId != null && _notified.add(heldId)) {
           if (_notified.length > 32) _notified.remove(_notified.first);
-          notice(_text(context,'Delivery paused. Tap Send to review.',
+          notice(_text(context, 'Delivery paused. Tap Send to review.',
               '待发消息已暂停，点击发送可核对。'));
         }
+        return;
       }
-    } catch (_) {
-      // Keychain locked, grant changed or app returning to its own workspace:
-      // never fall back to the phone or another computer.
-    } finally {
+      final before = queue.items;
+      final textById = {
+        for (final row in before)
+          if (row['id'] is String) row['id'] as String: row['text'] as String? ?? '',
+      };
+      List<Map<String, Object?>>? snapshotMessages;
+      try {
+        final snapshot = await _native.invokeMapMethod<String, Object?>(
+            'getChatSnapshot', {
+          'botId': target.bot,
+          'groupId': target.group,
+          'threadId': target.thread,
+        }).timeout(const Duration(seconds: 12));
+        if (!current()) return;
+        final rows = snapshot?['messages'];
+        if (rows is List) {
+          snapshotMessages = [
+            for (final row in rows)
+              if (row is Map) Map<String, Object?>.from(row),
+          ];
+        }
+      } catch (e, st) {
+          // The explicit send-status check still runs before any resend.
+          mozeLog.warn('chat_delivery', 'caught exception in chat_delivery.from', e, st);
+        }
+      if (!current()) return;
+      String? attemptedId;
+      final confirmedIds = <String, String?>{};
+      final status = await queue.flush(
+        _pairedSend(
+          queue,
+          workspace,
+          target,
+          current,
+          (id, receipt, messageId) async {
+            await _record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: MozeSendStatus.delivered, messageId: messageId),
+                text: textById[id]);
+            onChanged?.call();
+          },
+          onAttempt: (id) => attemptedId = id,
+        ),
+        verify: (kind, item) => _verifyPaired(
+          workspace: workspace,
+          target: target,
+          item: item,
+          current: current,
+          snapshotMessages: snapshotMessages,
+        ),
+        onConfirmed: (id, messageId) => confirmedIds[id] = messageId,
+      );
+      if (!current()) return;
+      if (status == PhoneDeliveryState.delivered) {
+        for (final row in before) {
+          final id = row['id'];
+          if (id is! String) continue;
+          if (ledger.bySendId(id) == null) {
+            await _record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: MozeSendStatus.delivered,
+                    messageId: confirmedIds[id]),
+                text: textById[id]);
+          } else {
+            await ledger.markDelivered(id, messageId: confirmedIds[id]);
+          }
+        }
+        onChanged?.call();
+        if (context.mounted && current()) {
+          notice(_text(context, 'Offline messages delivered.', '已补发离线消息。'));
+        }
+      } else if (status == PhoneDeliveryState.pending) {
+        final pending = queue.items;
+        if (attemptedId == null) {
+          final firstId = pending.isEmpty ? null : pending.first['id'];
+          for (final row in pending) {
+            final id = row['id'];
+            if (id is! String) continue;
+            await _record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: id == firstId
+                        ? MozeSendStatus.awaitingConfirmation
+                        : MozeSendStatus.queuedOnPhone,
+                    reason: id == firstId ? 'verify_unavailable' : null),
+                text: row['text'] as String?);
+          }
+          onChanged?.call();
+          if (context.mounted && current()) {
+            notice(_text(
+                context,
+                'Send result pending confirmation. Check the conversation before retrying.',
+                '发送结果待确认，请先核对会话，不要重复发送。'));
+          }
+        } else {
+          for (final row in pending) {
+            final id = row['id'];
+            if (id is! String) continue;
+            await _record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: MozeSendStatus.queuedOnPhone),
+                text: row['text'] as String?);
+          }
+          onChanged?.call();
+        }
+      } else {
+        final blocked = queue.blocked;
+        if (blocked) {
+          final heldId = queue.heldId;
+          if (heldId != null) {
+            await _record(
+                ledger,
+                _entryFor(workspace, target, heldId,
+                    status: MozeSendStatus.failed, reason: 'paused'),
+                text: queue.heldText);
+          }
+          onChanged?.call();
+          if (context.mounted && current() &&
+              heldId != null && _notified.add(heldId)) {
+            if (_notified.length > 32) _notified.remove(_notified.first);
+            notice(_text(context, 'Delivery paused. Tap Send to review.',
+                '待发消息已暂停，点击发送可核对。'));
+          }
+        } else {
+          onChanged?.call();
+        }
+      }
+    } catch (e, st) {
+          // Keychain locked, grant changed or app returning to its own workspace: // never fall back to the phone or another computer.
+          mozeLog.warn('chat_delivery', 'caught exception in chat_delivery.call', e, st);
+        } finally {
       _busy.remove(key);
     }
   }
@@ -256,9 +655,22 @@ class _ChatDelivery {
     final scope = (workspace, target);
     final key = (scope, text, reply, goal, followUp);
     if (!_busy.add(scope)) throw _SendIssue.pending;
+    final ledger = MozeDeliveryLedger.forWorkspace(workspace);
+    final fingerprint = mozeDeliveryFingerprint(
+      workspace: workspace,
+      botId: target.bot,
+      groupId: target.group,
+      threadId: target.thread,
+      text: text,
+      replyToId: reply,
+      goal: goal,
+      followUp: followUp,
+    );
+    String? directId;
     try {
       final active = await _chatWorkspace();
       if (active != workspace || !current()) throw _SendIssue.scope;
+      await ledger.ensureLoaded();
       if (card) {
         final now = DateTime.now();
         _recentCards.removeWhere((_, when) =>
@@ -276,26 +688,173 @@ class _ChatDelivery {
           await _reviewHeld(queue, reviewContext, current, workspace);
         }
         if (!current()) throw _SendIssue.scope;
-        _ChatReceipt? confirmed;
-        final status = await queue.send(text, _pairedSend(queue, workspace, target,
-            current, (receipt) => confirmed = receipt));
+        _ChatReceipt? confirmedReceipt;
+        String? attemptedId;
+        final priorIds = [
+          for (final row in queue.items)
+            if (row['id'] is String) row['id'] as String,
+        ];
+        final status = await queue.send(
+          text,
+          _pairedSend(
+            queue,
+            workspace,
+            target,
+            current,
+            (id, receipt, messageId) async {
+              confirmedReceipt = receipt;
+              await _record(
+                  ledger,
+                  _entryFor(workspace, target, id,
+                      status: MozeSendStatus.delivered, messageId: messageId),
+                  text: text);
+            },
+            onAttempt: (id) => attemptedId = id,
+          ),
+          verify: (kind, item) => _verifyPaired(
+            workspace: workspace,
+            target: target,
+            item: item,
+            current: current,
+          ),
+          onConfirmed: (id, messageId) {
+            unawaited(_record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: MozeSendStatus.delivered, messageId: messageId),
+                text: text));
+          },
+        );
         if (!current() || await _chatWorkspace() != workspace || !current()) {
           throw _SendIssue.scope;
         }
-        if (status == PhoneDeliveryState.delivered && confirmed != null) {
-          return confirmed!;
+        if (status == PhoneDeliveryState.delivered && confirmedReceipt != null) {
+          return confirmedReceipt!;
         }
-        if (status == PhoneDeliveryState.pending) return _ChatReceipt.offlineQueued;
+        if (status == PhoneDeliveryState.delivered) {
+          // Verified as already present in the transcript; no resend occurred.
+          for (final id in priorIds) {
+            await ledger.markDelivered(id);
+          }
+          return _ChatReceipt.sent;
+        }
+        if (status == PhoneDeliveryState.pending) {
+          final remaining = queue.items;
+          if (attemptedId == null) {
+            final firstId = remaining.isEmpty ? null : remaining.first['id'];
+            for (final row in remaining) {
+              final id = row['id'];
+              if (id is! String) continue;
+              final awaiting = id == firstId;
+              await _record(
+                  ledger,
+                  _entryFor(workspace, target, id,
+                      status: awaiting
+                          ? MozeSendStatus.awaitingConfirmation
+                          : MozeSendStatus.queuedOnPhone,
+                      reason: awaiting ? 'verify_unavailable' : null),
+                  text: row['text'] as String?);
+            }
+            return _ChatReceipt.awaitingConfirmation;
+          }
+          final attempted = attemptedId;
+          for (final row in remaining) {
+            final id = row['id'];
+            if (id is! String) continue;
+            await _record(
+                ledger,
+                _entryFor(workspace, target, id,
+                    status: MozeSendStatus.queuedOnPhone),
+                text: row['text'] as String?);
+          }
+          if (attempted != null) {
+            await _record(
+                ledger,
+                _entryFor(workspace, target, attempted,
+                    status: MozeSendStatus.queuedOnPhone),
+                text: text);
+          }
+          return _ChatReceipt.offlineQueued;
+        }
+        final failedId = attemptedId ?? queue.heldId ?? queue.pendingMessageId;
+        if (failedId != null) {
+          await _record(
+              ledger,
+              _entryFor(workspace, target, failedId,
+                  status: MozeSendStatus.failed,
+                  reason: queue.blocked ? 'paused' : 'refused'),
+              text: queue.heldText ?? text);
+        }
         throw _SendIssue.refused;
       }
-      final id = _uncertain.remove(key) ?? _id();
-      _uncertain[key] = id;
+      directId = _uncertain[key];
+      final persistedPending = ledger.pendingByFingerprint(fingerprint);
+      var retry = false;
+      if (persistedPending != null) {
+        directId = persistedPending.sendId;
+        retry = true;
+      } else if (directId != null) {
+        retry = true;
+      } else {
+        directId = _id();
+      }
+      _uncertain[key] = directId;
       if (_uncertain.length > 16) _uncertain.remove(_uncertain.keys.first);
+      if (retry) {
+        final verdict = await _verifyNative(
+          workspace: workspace,
+          target: target,
+          sendId: directId,
+          text: text,
+          replyToId: reply,
+          goal: goal,
+        );
+        if (!current() || await _chatWorkspace() != workspace || !current()) {
+          throw _SendIssue.scope;
+        }
+        if (verdict.outcome == PhoneVerificationOutcome.confirmed) {
+          _uncertain.remove(key);
+          await _record(
+              ledger,
+              _entryFor(workspace, target, directId,
+                  status: MozeSendStatus.delivered,
+                  messageId: verdict.messageId),
+              text: text);
+          if (card) {
+            _recentCards[key] = DateTime.now();
+            if (_recentCards.length > 8) {
+              _recentCards.remove(_recentCards.keys.first);
+            }
+          }
+          return _ChatReceipt.sent;
+        }
+        if (verdict.outcome == PhoneVerificationOutcome.conflict) {
+          _uncertain.remove(key);
+          await _record(
+              ledger,
+              _entryFor(workspace, target, directId,
+                  status: MozeSendStatus.failed, reason: 'conflict'),
+              text: text);
+          throw _SendIssue.refused;
+        }
+        if (verdict.outcome == PhoneVerificationOutcome.unknown) {
+          await _record(
+              ledger,
+              _entryFor(workspace, target, directId,
+                  status: MozeSendStatus.awaitingConfirmation,
+                  reason: 'verify_unavailable',
+                  fingerprint: fingerprint),
+              text: text);
+          throw _SendIssue.unknown;
+        }
+        // absent: the server verified it has no receipt, so retrying the same
+        // sendId cannot create a second message.
+      }
       final result = await _native.invokeMethod<Object?>('sendChatMessage', {
         'botId': target.bot,
         'groupId': target.group,
         'threadId': target.thread,
-        'sendId': id,
+        'sendId': directId,
         'sendWorkspace': workspace,
         'text': text,
         if (reply != null) 'replyToId': reply,
@@ -307,37 +866,84 @@ class _ChatDelivery {
       if (!current() || await _chatWorkspace() != workspace || !current()) {
         throw _SendIssue.scope;
       }
-      final receipt = _receipt(result, target, id);
+      final receipt = _receipt(result, target, directId);
       if (target.group.isNotEmpty &&
           followUp == 'steer' &&
-          receipt == _ChatReceipt.queued) {
+          receipt.receipt == _ChatReceipt.queued) {
         // /messages accepts the line exactly once. /queue/:id/steer moves
         // that receipt only; it must never be given a second message body.
         final ack = result as Map;
-        final queue = ack['queueId'] as String;
+        final queueId = ack['queueId'] as String;
         if (ack['ok'] != true || ack['threadId'] != target.thread ||
-            !_chatId.hasMatch(queue)) {
+            !_chatId.hasMatch(queueId)) {
           throw _SendIssue.unknown;
         }
-        final outcome = await _steerRoom(target, workspace, queue);
+        final outcome = await _steerRoom(target, workspace, queueId);
         if (!current() || await _chatWorkspace() != workspace || !current()) {
           throw _SendIssue.scope;
         }
         _uncertain.remove(key);
+        await _record(
+            ledger,
+            _entryFor(workspace, target, directId,
+                status: MozeSendStatus.delivered, messageId: receipt.messageId),
+            text: text);
         return outcome;
       }
       _uncertain.remove(key);
+      await _record(
+          ledger,
+          _entryFor(workspace, target, directId,
+              status: MozeSendStatus.delivered, messageId: receipt.messageId),
+          text: text);
       if (card) {
         _recentCards[key] = DateTime.now();
         if (_recentCards.length > 8) _recentCards.remove(_recentCards.keys.first);
       }
-      return receipt;
+      return receipt.receipt;
     } on TimeoutException {
+      if (directId != null) {
+        await _record(
+            ledger,
+            _entryFor(workspace, target, directId,
+                status: MozeSendStatus.awaitingConfirmation,
+                reason: 'timeout',
+                fingerprint: fingerprint),
+            text: text);
+      }
       throw _SendIssue.timeout;
-    } on _SendIssue {
+    } on _SendIssue catch (issue) {
+      if (directId != null &&
+          (issue == _SendIssue.refused || issue == _SendIssue.unknown)) {
+        if (issue == _SendIssue.refused) {
+          _uncertain.remove(key);
+          await _record(
+              ledger,
+              _entryFor(workspace, target, directId,
+                  status: MozeSendStatus.failed, reason: 'refused'),
+              text: text);
+        } else {
+          await _record(
+              ledger,
+              _entryFor(workspace, target, directId,
+                  status: MozeSendStatus.awaitingConfirmation,
+                  reason: 'unconfirmed',
+                  fingerprint: fingerprint),
+              text: text);
+        }
+      }
       rethrow;
     } catch (_) {
       // Native messages can include server bodies or private paths.
+      if (directId != null) {
+        await _record(
+            ledger,
+            _entryFor(workspace, target, directId,
+                status: MozeSendStatus.awaitingConfirmation,
+                reason: 'unknown',
+                fingerprint: fingerprint),
+            text: text);
+      }
       throw _SendIssue.unknown;
     } finally {
       _busy.remove(scope);
@@ -394,9 +1000,21 @@ Future<void> _sendHomeBoardPrompt({
       text: text, card: true,
     );
   } on _SendIssue catch (issue) {
+    if (!context.mounted) throw issue;
     throw issue.error(context);
   } catch (_) {
+    if (!context.mounted) rethrow;
     throw _SendIssue.unknown.error(context);
   }
 }
 
+
+
+/// Test-only: clear in-memory delivery state between independent widgets.
+void resetMozeDeliveryStateForTesting() {
+  MozeDeliveryLedger.resetForTesting();
+  _ChatDelivery._busy.clear();
+  _ChatDelivery._uncertain.clear();
+  _ChatDelivery._recentCards.clear();
+  _ChatDelivery._notified.clear();
+}

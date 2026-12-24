@@ -13,7 +13,13 @@ import ApplicationServices
 import CoreMedia
 import VideoToolbox
 import PDFKit
+import UserNotifications
 import WebKit
+import EventKit
+import Speech
+import AVFoundation
+import Vision
+import CoreAudio
 
 /// The phone relay accepts one small attachment. Screenshots arrive from macOS
 /// as files or as several pasteboard representations (PNG/TIFF/JPEG/…), and
@@ -253,6 +259,7 @@ private final class MozeReceiptRedirectGuard: NSObject, URLSessionTaskDelegate {
 final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDelegate {
   private enum BridgeError: Error {
     case notImplemented
+    case coded(code: String, message: String)
   }
 
   static let shared = MozeFrontendBridge()
@@ -298,6 +305,15 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   private let desktopLock = NSLock()
   private var rustdeskIDCache: (id: String?, readAt: Date)?
   private var desktopServer: MozeDesktopServer?
+  private weak var mainFrontendChannel: FlutterMethodChannel?
+  private let macLaunchLock = NSLock()
+  private var pendingMacLaunchEvent: [String: Any]?
+  private var consumedMacLaunchIds: [String] = []
+  private var macReminderTimers: [String: DispatchSourceTimer] = [:]
+  private lazy var handoffReceipts: MozeHandoffReceiptStore = {
+    let base = (try? supportDirectory()) ?? FileManager.default.temporaryDirectory
+    return MozeHandoffReceiptStore(fileURL: base.appendingPathComponent("handoff/upload-receipts.json"))
+  }()
   private var desktopPort: UInt16 = 19_030
   private var desktopToken: String?
   private var cachedCompanionAddress: String?
@@ -317,7 +333,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     companionLock.lock()
     let running = companionProcess?.isRunning == true
     companionLock.unlock()
-    return running || UserDefaults.standard.bool(forKey: "moze.phoneAccess.enabled")
+    return running || MozeDefaults.shared.bool(forKey: "moze.phoneAccess.enabled")
   }
 
   func menuBarSnapshot() -> (
@@ -362,8 +378,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     companionLock.lock()
     let currentlyRunning = companionProcess?.isRunning == true
     companionLock.unlock()
-    let next = !(currentlyRunning || UserDefaults.standard.bool(forKey: "moze.phoneAccess.enabled"))
-    UserDefaults.standard.set(next, forKey: "moze.phoneAccess.enabled")
+    let next = !(currentlyRunning || MozeDefaults.shared.bool(forKey: "moze.phoneAccess.enabled"))
+    MozeDefaults.shared.set(next, forKey: "moze.phoneAccess.enabled")
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
       if next {
@@ -387,7 +403,10 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     stopPhoneCompanion()
     desktopServer?.stop(); desktopServer = nil; desktopToken = nil
     serverLock.lock(); let child = server; server = nil; serverLock.unlock()
-    if child?.isRunning == true { child?.terminate() }
+    if let child {
+      MozeInstanceRuntime.shared.children?.remove(pid: child.processIdentifier)
+      if child.isRunning { child.terminate() }
+    }
   }
 
   // A single native backdrop inside FlutterViewController's wrapper. Never add
@@ -443,9 +462,33 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       backdrop.setAccessibilityElement(false)
       content.addSubview(backdrop, positioned: .below, relativeTo: nil)
       window.isOpaque = false
-      window.backgroundColor = .clear
+      // Only the Flutter view needs to reveal the sidebar effect below it.
+      window.mozeInstallSolidChrome()
       controller.backgroundColor = .clear
       self.appearanceBackdrop = backdrop
+    }
+  }
+
+  /// Keep AppKit's titlebar and native sidebar material on the same light/dark
+  /// appearance as the Flutter shell, so a light page never sits under a dark
+  /// translucent window chrome or a mismatched system vibrancy.
+  private func updateWindowAppearance(_ controller: FlutterViewController?, mode: String) {
+    guard let controller else { return }
+    let apply = {
+      let window = controller.view.window
+      switch mode {
+      case "light":
+        window?.appearance = NSAppearance(named: .aqua)
+      case "dark", "amoled":
+        window?.appearance = NSAppearance(named: .darkAqua)
+      default:
+        window?.appearance = nil
+      }
+    }
+    if Thread.isMainThread {
+      apply()
+    } else {
+      DispatchQueue.main.async(execute: apply)
     }
   }
 
@@ -461,7 +504,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   func install(on controller: FlutterViewController, detached: Bool = false,
                scope: MozeDetachedScope? = nil) {
     if !detached {
-      let prefs = UserDefaults.standard
+      let prefs = MozeDefaults.shared
       if prefs.object(forKey: "moze.welcome.pending") == nil,
          ProcessInfo.processInfo.environment["MOZE_QA_ISOLATED"] != "1",
          let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
@@ -471,8 +514,11 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       controller.registrar(forPlugin: "MozeAppFramePlugin")
         .register(MozeAppFrameFactory(), withId: "moze/app-frame")
     }
-    FlutterMethodChannel(name: "com.openmausbot.android/frontend", binaryMessenger: controller.engine.binaryMessenger)
-      .setMethodCallHandler { [weak self, weak controller] call, result in
+    let channel = FlutterMethodChannel(name: "com.openmausbot.android/frontend", binaryMessenger: controller.engine.binaryMessenger)
+    if !detached {
+      self.mainFrontendChannel = channel
+    }
+    channel.setMethodCallHandler { [weak self, weak controller] call, result in
         guard let self else { result(FlutterError(code: "bridge_closed", message: nil, details: nil)); return }
         let args = call.arguments as? [String: Any] ?? [:]
         if detached && scope?.allows(call.method, args: args) != true {
@@ -482,22 +528,22 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         // Local display preferences must also work before the server is ready.
         // Keep these after the detached-window allowlist and on AppKit's thread.
         if call.method == "getLanguage" {
-          result(UserDefaults.standard.string(forKey: "moze.language") ?? "system")
+          result(MozeDefaults.shared.string(forKey: "moze.language") ?? "system")
           return
         }
         if call.method == "getLaunchTarget" && !detached {
-          result(["showWelcome": UserDefaults.standard.bool(forKey: "moze.welcome.pending")])
+          result(self.currentMacLaunchTarget())
           return
         }
         if call.method == "completeWelcome" && !detached {
-          UserDefaults.standard.set(false, forKey: "moze.welcome.pending")
+          MozeDefaults.shared.set(false, forKey: "moze.welcome.pending")
           result(true)
           return
         }
         if call.method == "getAppearance" {
-          let mode = UserDefaults.standard.string(forKey: "moze.appearance") ?? "dark"
+          let mode = MozeDefaults.shared.string(forKey: "moze.appearance") ?? "dark"
           var response: [String: Any] = ["mode": mode, "dark": mode != "light", "amoled": mode == "amoled"]
-          let custom = UserDefaults.standard.string(forKey: "moze.appearance.custom")
+          let custom = MozeDefaults.shared.string(forKey: "moze.appearance.custom")
           let record = Self.appearanceRecord(custom)
           if record != nil { response["custom"] = custom }
           if let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
@@ -507,6 +553,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
             response["accent"] = 0xff000000 | (r << 16) | (g << 8) | b
           }
           if !detached {
+            self.updateWindowAppearance(controller, mode: mode)
             self.updateAppearanceBackdrop(controller, enabled: record?["sidebarBlur"] as? Bool == true)
           }
           result(response)
@@ -520,15 +567,22 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         if call.method == "setAppearance" && !detached {
           if let mode = args["mode"] as? String, args["custom"] == nil,
              ["system", "light", "dark", "amoled"].contains(mode) {
-            UserDefaults.standard.set(mode, forKey: "moze.appearance")
+            MozeDefaults.shared.set(mode, forKey: "moze.appearance")
+            self.updateWindowAppearance(controller, mode: mode)
             result(true)
           } else if let custom = args["custom"] as? String, args["mode"] == nil,
                     let record = Self.appearanceRecord(custom) {
-            UserDefaults.standard.set(custom, forKey: "moze.appearance.custom")
+            MozeDefaults.shared.set(custom, forKey: "moze.appearance.custom")
             self.updateAppearanceBackdrop(controller, enabled: record["sidebarBlur"] as? Bool == true)
             result(true)
           } else { result(false) }
           return
+        }
+        if call.method.hasPrefix("v070") && !detached {
+          if MozeV070Host.shared.handlesAsync(call.method) {
+            MozeV070Host.shared.handleAsync(call.method, args: args, result: result)
+            return
+          }
         }
         if ["readPhoneRelay"].contains(call.method) {
           self.readPhoneReceipt(args, scope: detached ? scope : nil, result: result)
@@ -549,6 +603,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
             DispatchQueue.main.async { result(answer) }
           } catch BridgeError.notImplemented {
             DispatchQueue.main.async { result(FlutterMethodNotImplemented) }
+          } catch BridgeError.coded(let code, let message) {
+            DispatchQueue.main.async { result(FlutterError(code: code, message: message, details: nil)) }
           } catch {
             NSLog("[MozeMac] frontend request %@ failed: %@", call.method, error.localizedDescription)
             DispatchQueue.main.async { result(FlutterError(code: "moze_request", message: error.localizedDescription, details: nil)) }
@@ -570,6 +626,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     if !detached {
       FlutterEventChannel(name: "com.openmausbot.android/frontend/chat-events", binaryMessenger: controller.engine.binaryMessenger)
         .setStreamHandler(self)
+      FlutterEventChannel(name: "com.openmausbot.android/frontend/v070-events", binaryMessenger: controller.engine.binaryMessenger)
+        .setStreamHandler(MozeV070Host.shared)
     }
     FlutterMethodChannel(name: "com.openmausbot.android/workspace-settings", binaryMessenger: controller.engine.binaryMessenger)
       .setMethodCallHandler { [weak self] call, result in
@@ -587,11 +645,12 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     DispatchQueue.global(qos: .utility).async { [weak self] in self?.writeDesktopInfo() }
     // A Mac that already allowed phone control (or already has paired devices)
     // keeps that choice across app launches; retry startup if the server takes a moment.
-    let phoneAccess = UserDefaults.standard.bool(forKey: "moze.phoneAccess.enabled")
-      || ProcessInfo.processInfo.environment["MOZE_PHONE_ACCESS"] == "1"
+    let qaMode = MozeInstanceScope.isQaIsolated()
+    let phoneAccess = MozeDefaults.shared.bool(forKey: "moze.phoneAccess.enabled")
+      || (!qaMode && ProcessInfo.processInfo.environment["MOZE_PHONE_ACCESS"] == "1")
       || hasPairedDevices()
     if phoneAccess {
-      UserDefaults.standard.set(true, forKey: "moze.phoneAccess.enabled")
+      MozeDefaults.shared.set(true, forKey: "moze.phoneAccess.enabled")
       DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
         self?.startPhoneCompanionWithRetry(attempts: 3)
       }
@@ -642,9 +701,10 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       .replacingOccurrences(of: "=", with: "")
     // The environment override exists for this build's own acceptance harness;
     // normal launches get a fresh random token every time.
-    let token = ProcessInfo.processInfo.environment["MOZE_DESKTOP_TOKEN"] ?? generated
+    let token = (MozeInstanceScope.isQaIsolated() ? nil :
+      ProcessInfo.processInfo.environment["MOZE_DESKTOP_TOKEN"]) ?? generated
     desktopPort = chooseLoopbackPort(startingAt: 19_030)
-    let server = MozeDesktopServer(port: desktopPort, token: token)
+    let server = MozeDesktopServer(port: desktopPort, token: token, handoffStore: handoffReceipts)
     guard server.start() else {
       NSLog("[MozeMac] desktop server failed to start on %d", Int(desktopPort))
       return
@@ -671,52 +731,32 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private func supportDirectory() throws -> URL {
-    let root: URL
-    if ProcessInfo.processInfo.environment["MOZE_QA_ISOLATED"] == "1" {
-      guard let path = ProcessInfo.processInfo.environment["MOZE_APP_SUPPORT_DIRECTORY"],
-            path.hasPrefix("/tmp/moze-") else {
-        throw Self.error("隔离验收目录无效；为保护本机工作区，已停止启动本机服务")
-      }
-      root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-    } else {
-      root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        .appendingPathComponent("MozeMac", isDirectory: true)
+    do {
+      let path = try MozeInstanceScope.dataDirectory(environment: ProcessInfo.processInfo.environment)
+      return URL(fileURLWithPath: path, isDirectory: true)
+    } catch {
+      throw Self.error(error.localizedDescription)
     }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-    return root
   }
 
-  /// A crashed previous instance can leave the harness server and the Companion
-  /// sidecar alive, holding 18889 and 19010. This launch then moves to another
-  /// port, which looks like "the phone has to pair again". Only when no other
-  /// Moze instance is running, terminate this bundle's own orphaned children.
+  /// A crashed run can leave its recorded server/Companion sidecars alive.
+  /// Only the primary instance, and only children whose pid + start time +
+  /// executable path + data directory still match this data folder's own
+  /// registry, are terminated. Nothing is matched or killed by process name.
   private func cleanupOrphanServers() {
-    let identifier = Bundle.main.bundleIdentifier ?? "app.moze.macos"
-    let others = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
-      .filter { $0.processIdentifier != getpid() }
-    guard others.isEmpty else { return }
-    let base = Bundle.main.bundleURL.path
-    terminateMatching("\(base)/Contents/MacOS/moze-node \(base)/Contents/Resources/server/index.js")
-    terminateMatching("\(base)/Contents/MacOS/moze-node --experimental-strip-types")
+    guard MozeInstanceRuntime.shared.isPrimary,
+          let registry = MozeInstanceRuntime.shared.children,
+          let root = try? supportDirectory() else { return }
+    let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/moze-node").path
+    let result = registry.cleanupOrphans(expectedExecutable: executable, expectedDataDirectory: root.path)
+    if !result.terminated.isEmpty || !result.skipped.isEmpty {
+      NSLog("[MozeMac] owned orphan cleanup terminated=%d skipped=%d",
+            result.terminated.count, result.skipped.count)
+    }
+    guard !result.terminated.isEmpty else { return }
     for _ in 0..<20 {
       if isPortAvailable(18_889) && isPortAvailable(19_010) { break }
       Thread.sleep(forTimeInterval: 0.1)
-    }
-    NSLog("[MozeMac] orphan server/companion cleanup done")
-  }
-
-  private func terminateMatching(_ pattern: String) {
-    let child = Process()
-    child.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-    child.arguments = ["-f", pattern]
-    child.standardOutput = FileHandle.nullDevice
-    child.standardError = FileHandle.nullDevice
-    do {
-      try child.run()
-      child.waitUntilExit()
-    } catch {
-      NSLog("[MozeMac] pkill failed: %@", error.localizedDescription)
     }
   }
 
@@ -735,27 +775,40 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let child = Process()
       child.executableURL = URL(fileURLWithPath: executable)
       child.arguments = [entry]
-      child.environment = ProcessInfo.processInfo.environment.merging([
+      let inheritedEnv = ProcessInfo.processInfo.environment
+      let serverExtras = [
         "OMB_DATA_DIR": data.path,
         "OMB_PORT": String(localPort), "OMB_WEBHOOK_PORT": String(localPort + 1), "OMB_HOST": "127.0.0.1",
         "OMB_DISABLE_TELEMETRY": "1", "OMB_MOZE_BOARD": "1", "OMB_APP_VERSION": runtimeVersion,
         "MOZE_RUNTIME_PROFILE": isCommunityByo ? "community-byo" : "daily"
-      ]) { _, new in new }
+      ]
       let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true)
-      if FileManager.default.isExecutableFile(atPath: helpers.appendingPathComponent("opencode").path) {
-        var environment = child.environment ?? [:]
-        environment["PATH"] = helpers.path + ":" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
-        environment["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        child.environment = environment
+      let hasBundledHelper = FileManager.default.isExecutableFile(atPath: helpers.appendingPathComponent("opencode").path)
+      var extras = serverExtras
+      if hasBundledHelper { extras["OPENCODE_DISABLE_AUTOUPDATE"] = "1" }
+      let qa = MozeInstanceScope.isQaIsolated(environment: inheritedEnv)
+      // QA never inherits host PATH/HOME; it gets a QA-local PATH and empty
+      // qa-bin, so stale or poisoned host tools cannot be discovered.
+      guard let childEnv = MozeChildEnvironment.make(
+        environment: inheritedEnv, root: root.path, extras: extras,
+        helperPath: hasBundledHelper ? helpers.path : nil,
+        qaBin: qa ? root.appendingPathComponent("qa-bin", isDirectory: true).path : nil
+      ) else {
+        NSLog("[MozeMac] embedded service refused invalid QA environment")
+        serverStarting = false
+        return
       }
+      child.environment = childEnv
       child.standardOutput = FileHandle.nullDevice
       child.standardError = FileHandle.nullDevice
       child.terminationHandler = { process in
         NSLog("[MozeMac] embedded service exited reason=%d status=%d", process.terminationReason.rawValue, process.terminationStatus)
+        MozeInstanceRuntime.shared.children?.remove(pid: process.processIdentifier)
         self.serverLock.lock(); self.server = nil; self.serverStarting = false; self.serverLock.unlock()
       }
       serverStarting = true
       try child.run(); server = child; serverStarting = false
+      MozeInstanceRuntime.shared.children?.record(pid: child.processIdentifier, role: "server", expectedExecutable: executable)
     } catch {
       NSLog("[MozeMac] embedded service launch failed: %@", error.localizedDescription)
       serverStarting = false
@@ -774,11 +827,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private func chooseLoopbackPort(startingAt preferred: UInt16) -> UInt16 {
-    for offset in 0..<100 {
-      let first = preferred + UInt16(offset * 2)
-      if isPortAvailable(first) && isPortAvailable(first + 1) { return first }
-    }
-    return preferred
+    MozeLoopbackPort.choose(startingAt: preferred) { self.isPortAvailable($0) }
   }
 
   private func startPhoneCompanion() throws {
@@ -790,7 +839,6 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     defer { companionLock.lock(); companionStarting = false; companionLock.unlock() }
 
     try ready()
-    terminateStaleCompanions()
     companionPort = chooseLoopbackPort(startingAt: 19_010)
     controlPort = companionPort + 1
     let root = try supportDirectory()
@@ -831,11 +879,21 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       "OMB_DESKTOP_INFO_FILE": root.appendingPathComponent("desktop.json").path,
     ]
     for (key, value) in desktopEnvironment() { companionEnv[key] = value }
-    child.environment = ProcessInfo.processInfo.environment.merging(companionEnv) { _, new in new }
+    let inheritedEnv = ProcessInfo.processInfo.environment
+    let qa = MozeInstanceScope.isQaIsolated(environment: inheritedEnv)
+    guard let companionChildEnv = MozeChildEnvironment.make(
+      environment: inheritedEnv, root: root.path, extras: companionEnv,
+      helperPath: nil,
+      qaBin: qa ? root.appendingPathComponent("qa-bin", isDirectory: true).path : nil
+    ) else {
+      throw Self.error("隔离验收环境无效，已停止启动 Companion 服务")
+    }
+    child.environment = companionChildEnv
     child.standardOutput = FileHandle.nullDevice
     child.standardError = FileHandle.nullDevice
     child.terminationHandler = { [weak self] process in
       guard let self else { return }
+      MozeInstanceRuntime.shared.children?.remove(pid: process.processIdentifier)
       self.companionLock.lock()
       if self.companionProcess?.processIdentifier == process.processIdentifier {
         self.companionProcess = nil
@@ -851,6 +909,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       companionProcess = child
       companionControlToken = controlToken
       companionLock.unlock()
+      let nodeExecutable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/moze-node").path
+      MozeInstanceRuntime.shared.children?.record(pid: child.processIdentifier, role: "companion", expectedExecutable: nodeExecutable)
     } catch {
       throw Self.error("本机 Companion 服务未能启动：\(error.localizedDescription)")
     }
@@ -871,29 +931,6 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     throw lastError ?? Self.error("本机 Companion 服务未就绪")
   }
 
-  /// A previous app instance (or a crash) can leave the sidecar holding 19010,
-  /// which would push this launch onto another port and make the paired phone's
-  /// saved address look offline. Kill only this bundle's companion child, then
-  /// give the kernel a moment to release the port before choosing one.
-  private func terminateStaleCompanions() {
-    let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/moze-node").path
-    let child = Process()
-    child.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-    child.arguments = ["-f", "\(executable) --experimental-strip-types"]
-    child.standardOutput = FileHandle.nullDevice
-    child.standardError = FileHandle.nullDevice
-    do {
-      try child.run()
-      child.waitUntilExit()
-      NSLog("[MozeMac] stale companion cleanup status=%d", child.terminationStatus)
-    } catch {
-      NSLog("[MozeMac] stale companion cleanup failed: %@", error.localizedDescription)
-    }
-    for _ in 0..<20 where !isPortAvailable(19_010) {
-      Thread.sleep(forTimeInterval: 0.1)
-    }
-  }
-
   private func stopPhoneCompanion() {
     companionLock.lock()
     let child = companionProcess
@@ -902,19 +939,24 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     cachedCompanionAddress = nil
     pairingTokenByOfferID.removeAll()
     companionLock.unlock()
-    if let child, child.isRunning {
-      child.terminate()
-      child.waitUntilExit()
+    if let child {
+      MozeInstanceRuntime.shared.children?.remove(pid: child.processIdentifier)
+      if child.isRunning {
+        child.terminate()
+        child.waitUntilExit()
+      }
     }
   }
 
   private func rustdeskAppURL() -> URL? {
+    if MozeInstanceScope.isQaIsolated() { return nil }
     if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.carriez.rustdesk") { return app }
     let fallback = URL(fileURLWithPath: "/Applications/RustDesk.app")
     return FileManager.default.fileExists(atPath: fallback.path) ? fallback : nil
   }
 
   private func rustdeskExecutableURL() -> URL? {
+    if MozeInstanceScope.isQaIsolated() { return nil }
     guard let app = rustdeskAppURL() else { return nil }
     if let executable = Bundle(url: app)?.executableURL, FileManager.default.isExecutableFile(atPath: executable.path) { return executable }
     let fallback = app.appendingPathComponent("Contents/MacOS/RustDesk")
@@ -1087,14 +1129,14 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
             !remaining.contains(where: { $0["id"] as? String == id }) else {
         throw Self.error("未能确认撤销，请刷新已配对列表")
       }
-      UserDefaults.standard.removeObject(forKey: key)
+      MozeDefaults.shared.removeObject(forKey: key)
     } else {
       let caption = Self.pairedPhoneCaption(args["name"] as? String ?? "")
       guard !caption.isEmpty, caption.utf16.count <= 60 else {
         throw Self.error("请输入 1 到 60 个字符的手机名称")
       }
-      UserDefaults.standard.set(caption, forKey: key)
-      guard UserDefaults.standard.string(forKey: key) == caption else {
+      MozeDefaults.shared.set(caption, forKey: key)
+      guard MozeDefaults.shared.string(forKey: key) == caption else {
         throw Self.error("手机名称保存失败")
       }
     }
@@ -1105,16 +1147,30 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     if !pairingOnly { writeDesktopInfo() }
     companionLock.lock(); let running = companionProcess?.isRunning == true; companionLock.unlock()
     guard running else {
-      return ["supported": true, "enabled": false, "ready": false, "transport": "local-wifi",
+      return ["supported": true, "enabled": false, "ready": false, "transport": "disabled",
+              "protocol": "disabled", "listening": false, "tls": false, "tlsRequired": true,
+              "tlsError": NSNull(), "tlsIdentityChanged": false,
+              "tlsFingerprint": NSNull(), "address": NSNull(),
+              "pairedPhones": [[String: Any]](),
               "desktop": pairingOnly ? [:] : hostDesktopState()]
     }
     let state = try companionControlRequest("GET", "/state")
-    let lan = state["lan"] as? String
     let port = (state["port"] as? NSNumber)?.intValue ?? Int(companionPort)
+    // Report what the companion is actually doing: HTTPS only when the TLS
+    // listener is bound, disabled with its error when TLS could not start, and
+    // a pending identity-change notice until the owner verifies or re-pairs.
+    let protocolValue = (state["protocol"] as? String) ?? ((state["tls"] as? Bool) == true ? "https" : "http")
+    let listening = (state["listening"] as? Bool) ?? (state["lan"] is String && protocolValue != "disabled")
+    let tlsRequired = (state["tlsRequired"] as? Bool) == true
+    let tlsError = state["tlsError"] as? String
+    let tlsIdentityChanged = state["tlsIdentityChanged"] as? Bool == true
+    let tlsFingerprint = state["tlsFingerprint"] as? String
+    let tls = listening && (protocolValue == "https" || (state["tls"] as? Bool) == true)
+    let lan = listening ? state["lan"] as? String : nil
     // A locked phone keeps its delegated channel, not necessarily its UI SSE.
     // Never infer liveness from lastSeenAt or a cached conversation index.
     var connected = Set(state["connectedDeviceIds"] as? [String] ?? [])
-    if state["tls"] as? Bool == true {
+    if tls {
       connected.formUnion(state["delegatedPhoneIds"] as? [String] ?? [])
     }
     let devicesUnreadable = state["devicesUnreadable"] as? Bool == true ||
@@ -1123,14 +1179,23 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       state["devices"] as? [[String: Any]] ?? []).compactMap { row in
       guard let id = row["id"] as? String, Self.validPhoneWorkspaceID(id) else { return nil }
       let model = Self.pairedPhoneCaption(row["name"] as? String ?? "Phone")
-      let alias = UserDefaults.standard.string(forKey: "moze.paired-phone.alias." + id)
+      let alias = MozeDefaults.shared.string(forKey: "moze.paired-phone.alias." + id)
+      let capabilitiesVersion = (row["capabilitiesVersion"] as? NSNumber)?.intValue ?? 0
+      let confirmed = (row["capabilitiesConfirmed"] as? Bool) ?? self.fineGrainedCapabilities(version: capabilitiesVersion)
       return ["id": id, "name": alias ?? model, "modelName": model,
               "lastSeenAt": row["lastSeenAt"] as? NSNumber ?? 0,
               "createdAt": row["createdAt"] as? NSNumber ?? 0,
-              "pending": row["pending"] as? Bool == true, "connected": connected.contains(id)]
+              "pending": row["pending"] as? Bool == true, "connected": connected.contains(id),
+              "cloudDesktopAccess": row["cloudDesktopAccess"] as? Bool == true,
+              "browserControlAccess": row["browserControlAccess"] as? Bool == true,
+              "desktopViewAccess": row["desktopViewAccess"] as? Bool == true,
+              "desktopControlAccess": row["desktopControlAccess"] as? Bool == true,
+              "desktopFileAccess": row["desktopFileAccess"] as? Bool == true,
+              "desktopExecAccess": row["desktopExecAccess"] as? Bool == true,
+              "continuationHandoffAccess": row["continuationHandoffAccess"] as? Bool == true,
+              "capabilitiesVersion": capabilitiesVersion,
+              "capabilitiesConfirmed": confirmed]
     }
-    let tls = (state["tls"] as? Bool) == true
-    let tlsFingerprint = state["tlsFingerprint"] as? String
     let address = lan.map { "\($0):\(port)" }
     companionLock.lock()
     cachedCompanionAddress = address
@@ -1138,9 +1203,14 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     return [
       "supported": true,
       "enabled": true,
-      "ready": address != nil,
+      "ready": listening && address != nil,
       "address": address as Any? ?? NSNull(),
-      "transport": tls ? "local-wifi-tls" : "local-wifi-unencrypted",
+      "protocol": protocolValue,
+      "listening": listening,
+      "tlsRequired": tlsRequired,
+      "tlsError": tlsError as Any? ?? NSNull(),
+      "tlsIdentityChanged": tlsIdentityChanged,
+      "transport": !listening ? "disabled" : (tls ? "local-wifi-tls" : "local-wifi-unencrypted"),
       "endToEndEncrypted": tls,
       "tls": tls,
       "tlsFingerprint": tlsFingerprint as Any? ?? NSNull(),
@@ -1149,6 +1219,61 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       "devicesUnreadable": devicesUnreadable,
       "desktop": pairingOnly ? [:] : hostDesktopState(),
     ]
+  }
+
+  /// Fine-grained desktop grants require the companion's capability protocol 2.
+  private func fineGrainedCapabilities(version: Int) -> Bool { version >= 2 }
+
+  /// Changes one per-device grant through the companion control API without
+  /// touching the pairing: the phone stays paired and its projects/chats stay.
+  private func setPairedPhoneCapability(_ args: [String: Any]) throws -> [String: Any] {
+    guard let id = args["id"] as? String, Self.validPhoneWorkspaceID(id),
+          let capability = args["capability"] as? String,
+          let allowed = args["allowed"] as? Bool else { throw Self.error("权限设置无效") }
+    let segments: [String: String] = [
+      "viewScreen": "desktop-view",
+      "controlInput": "desktop-control",
+      "fileTransfer": "desktop-file",
+      "cloudDesktop": "cloud-desktop",
+      "browserControl": "browser-control",
+      "commandExecution": "desktop-exec",
+      "continuationHandoff": "continuation-handoff",
+    ]
+    guard let segment = segments[capability] else { throw Self.error("未知的设备权限") }
+    let state = try companionControlRequest("GET", "/state")
+    guard state["devicesUnreadable"] as? Bool != true,
+          let rows = state["devices"] as? [[String: Any]],
+          rows.filter({ ($0["id"] as? String) == id }).count == 1 else {
+      throw Self.error("找不到这台手机，请刷新已配对列表")
+    }
+    let updated = try companionControlRequest(allowed ? "POST" : "DELETE", "/devices/" + id + "/" + segment)
+    guard updated["devicesUnreadable"] as? Bool != true,
+          let updatedRows = updated["devices"] as? [[String: Any]],
+          let row = updatedRows.first(where: { ($0["id"] as? String) == id }) else {
+      throw Self.error("未能确认权限修改，请刷新后重试")
+    }
+    let keys: [String: String] = [
+      "viewScreen": "desktopViewAccess",
+      "controlInput": "desktopControlAccess",
+      "fileTransfer": "desktopFileAccess",
+      "cloudDesktop": "cloudDesktopAccess",
+      "browserControl": "browserControlAccess",
+      "commandExecution": "desktopExecAccess",
+      "continuationHandoff": "continuationHandoffAccess",
+    ]
+    if let key = keys[capability], row[key] as? Bool != allowed {
+      throw Self.error("未能确认权限修改，请刷新后重试")
+    }
+    return ["ok": true, "id": id]
+  }
+
+  /// Clears the certificate-change notice only after the owner verified the new
+  /// identity and re-paired the phones that pinned the old certificate.
+  private func reverifyCompanionTls() throws -> [String: Any] {
+    companionLock.lock(); let running = companionProcess?.isRunning == true; companionLock.unlock()
+    guard running else { throw Self.error("Mac 手机连接尚未开启") }
+    _ = try companionControlRequest("POST", "/tls/reverify")
+    return try phoneAccessState()
   }
 
   // Only non-secret status fields cross the method channel. Never pass the
@@ -1200,11 +1325,15 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     )
     guard let image = qrImage(link) else { throw Self.error("无法生成配对二维码") }
     let expiresAt = (pairing["expiresAt"] as? NSNumber)?.int64Value ?? 0
+    let serverNow = Int64(Date().timeIntervalSince1970 * 1000)
+    let remainingMs = expiresAt > 0 ? max(Int64(0), expiresAt - serverNow) : Int64(0)
     let offer: [String: Any] = [
       "id": id,
       "pairingRef": Self.phonePairingProgress(state)["openRef"] ?? NSNull(),
       "code": code,
       "expiresAt": expiresAt,
+      "serverNow": serverNow,
+      "remainingMs": remainingMs,
       "qr": image,
       "tls": tlsFingerprint != nil,
       "tlsFingerprint": tlsFingerprint as Any? ?? NSNull(),
@@ -1280,12 +1409,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private func isPortAvailable(_ port: UInt16) -> Bool {
-    let fd = socket(AF_INET, SOCK_STREAM, 0); guard fd >= 0 else { return false }; defer { close(fd) }
-    var reuse: Int32 = 1
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-    var address = sockaddr_in(); address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
-    address.sin_port = in_port_t(port).bigEndian; address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    return withUnsafePointer(to: &address) { pointer in pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }
+    MozeLoopbackPort.isAvailable(port)
   }
 
   private func token() throws -> String {
@@ -1389,12 +1513,30 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
           if method == "importWorkspaceFiles" {
             value = try self.importWorkspaceFiles(urls: urls)
           } else {
-            let uploaded = method == "pickBotAvatar" ? [] : try urls.map { try self.upload(url: $0) }
-            if method == "pickBotAvatar" {
+            if method == "pickChatAttachments" {
+              let selected = Array(urls.prefix(20))
+              let staged = try selected.map {
+                try self.stageV070IntakeCopy($0, prefix: "attach")
+              }
+              do {
+                value = try selected.indices.map { index -> [String: Any] in
+                  var item = try self.upload(url: selected[index])
+                  item["localPath"] = staged[index]["path"]
+                  item["sha256"] = staged[index]["sha256"]
+                  item["bytes"] = staged[index]["bytes"]
+                  return item
+                }
+              } catch {
+                self.emitV070LocalIntake(staged: staged, source: "attachment")
+                throw error
+              }
+            } else if method == "pickBotAvatar" {
               guard let url = urls.first, let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { throw Self.error("无法读取所选图片") }
               let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "image/png"
               value = ["bytes": bytes, "mime": mime, "name": url.lastPathComponent]
-            } else { value = uploaded }
+            } else {
+              value = try urls.map { try self.upload(url: $0) }
+            }
           }
           DispatchQueue.main.async { result(value) }
         } catch { DispatchQueue.main.async { result(FlutterError(code: "file_upload_failed", message: error.localizedDescription, details: nil)) } }
@@ -1652,7 +1794,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return true
     }
     if method == "getPrimaryCore" {
-      return UserDefaults.standard.dictionary(forKey: "moze.primary-core.v1") ?? NSNull()
+      return MozeDefaults.shared.dictionary(forKey: "moze.primary-core.v1") ?? NSNull()
     }
     if method == "setPrimaryCore" {
       guard args["version"] as? Int == 1, let mode = args["mode"] as? String,
@@ -1662,7 +1804,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         guard let id = peer as? String, Self.validPhoneWorkspaceID(id) else { return false }
         saved["peerId"] = id
       }
-      UserDefaults.standard.set(saved, forKey: "moze.primary-core.v1")
+      MozeDefaults.shared.set(saved, forKey: "moze.primary-core.v1")
       return true
     }
     if ["requestPhoneRelay", "getPhoneRelayState", "disconnectMacPhoneRelay"].contains(method) {
@@ -1679,8 +1821,11 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     try ready()
     switch method {
     case "setLanguage":
-      UserDefaults.standard.set(args["language"] ?? "system", forKey: "moze.language"); return true
+      MozeDefaults.shared.set(args["language"] ?? "system", forKey: "moze.language"); return true
     case "setShowToolCalls": return try request("PUT", "/api/config", body: ["features": ["showToolCalls": args["enabled"] ?? false]])
+    case "getPlanUsage":
+      let refresh = (args["refresh"] as? Bool ?? false) ? "1" : "0"
+      return try request("GET", "/api/plan-usage?refresh=\(refresh)")
     case "getActiveWorkspace", "setActiveWorkspace":
       return [
         "id": NSNull(),
@@ -1707,9 +1852,13 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return try changePairedPhone(args, revoke: false)
     case "revokePairedPhone":
       return try changePairedPhone(args, revoke: true)
+    case "setPairedPhoneCapability":
+      return try setPairedPhoneCapability(args)
+    case "reverifyCompanionTls":
+      return try reverifyCompanionTls()
     case "setPhoneAccessEnabled":
       let enabled = args["enabled"] as? Bool == true
-      UserDefaults.standard.set(enabled, forKey: "moze.phoneAccess.enabled")
+      MozeDefaults.shared.set(enabled, forKey: "moze.phoneAccess.enabled")
       if enabled { try startPhoneCompanion() }
       else { stopPhoneCompanion() }
       return try phoneAccessState()
@@ -1722,20 +1871,20 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       companionLock.lock(); pairingTokenByOfferID.removeValue(forKey: id); companionLock.unlock()
       return nil
     case "revokeDeviceSession": _ = try request("DELETE", "/api/auth/sessions/\(key(args["id"]))"); return nil
-    case "getHomeBoardPin": return UserDefaults.standard.dictionary(forKey: "moze.home.pin") ?? NSNull()
+    case "getHomeBoardPin": return MozeDefaults.shared.dictionary(forKey: "moze.home.pin") ?? NSNull()
     case "setHomeBoardPin":
-      if let pin = args["pin"] as? [String: Any] { UserDefaults.standard.set(pin, forKey: "moze.home.pin") }
-      else { UserDefaults.standard.removeObject(forKey: "moze.home.pin") }
+      if let pin = args["pin"] as? [String: Any] { MozeDefaults.shared.set(pin, forKey: "moze.home.pin") }
+      else { MozeDefaults.shared.removeObject(forKey: "moze.home.pin") }
       return true
     case "getMozeLayoutConfig":
-      return UserDefaults.standard.dictionary(forKey: "moze.layout.record") ?? NSNull()
+      return MozeDefaults.shared.dictionary(forKey: "moze.layout.record") ?? NSNull()
     case "saveMozeLayoutConfig":
       guard let config = args["config"] as? [String: Any], config["version"] as? Int == 1 else { throw Self.error("布局配置无效") }
-      var record = UserDefaults.standard.dictionary(forKey: "moze.layout.record") ?? [:]
+      var record = MozeDefaults.shared.dictionary(forKey: "moze.layout.record") ?? [:]
       var history = record["history"] as? [[String: Any]] ?? []
       if let previous = record["config"] as? [String: Any] { history.append(previous); history = Array(history.suffix(20)) }
       record["config"] = config; record["history"] = history
-      UserDefaults.standard.set(record, forKey: "moze.layout.record"); return true
+      MozeDefaults.shared.set(record, forKey: "moze.layout.record"); return true
     case "getHomeSnapshot": return try homeSnapshot()
     case "mozeStopRun":
       guard let turn = args["turnId"] as? String, !turn.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1755,6 +1904,14 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "mozeWorkbench": return try request("POST", "/api/moze/workbench", body: args)
     case "getSurfaceSnapshot": return try surfaceSnapshot(args["surface"] as? String ?? "inbox", range: args["range"] as? String)
     case "getChatSnapshot": return try chatSnapshot(args)
+    case "loadChatMessages": return try loadChatMessages(args)
+    case "verifyChatSend": return verifyChatSend(args)
+    case "checkChatAttachments": return checkChatAttachments(args)
+    case "verifyHandoffTransfer": return handoffVerifyTransfer(args)
+    case "openHandoffFile": return handoffLocalFileAction("open", args)
+    case "locateHandoffFile": return handoffLocalFileAction("locate", args)
+    case "recoverChatAnswer": return recoverChatAnswer(args)
+    case "continueChatAnswer": return continueChatAnswer(args)
     case "getChatModels":
       let instances = try request("GET", "/api/instances")["instances"] as? [[String: Any]] ?? []
       let readyInstances = instances.filter { instance in
@@ -1864,7 +2021,11 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let base = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
       return rawPath.isEmpty ? base : "\(base)/\(rawPath)"
     case "getAboutInfo": return try aboutInfo()
+    case "getDiagnosticsPreview": return try diagnosticsPreview()
+    case "consumeLaunchTarget":
+      return consumeMacLaunchTarget(args["eventId"] as? String)
     case "getAiSettings": return try aiSettings(refresh: args["refresh"] as? Bool == true)
+    case "engineSetup": return try engineSetup(args)
     case "saveAiProviderKey":
       let id = args["instanceId"] as? String ?? ""
       let value = (args["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1943,7 +2104,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "getAdvancedSettings": return try advancedSettings()
     case "setAdvancedMode":
       let enabled = args["enabled"] as? Bool == true
-      UserDefaults.standard.set(enabled, forKey: "moze.advanced")
+      MozeDefaults.shared.set(enabled, forKey: "moze.advanced")
       _ = try? request("PUT", "/api/window-prefs", body: ["values": ["appearance.advanced": enabled]])
       return ["ok": true, "advanced": enabled]
     case "saveContextEngine": return try saveContextEngine(args)
@@ -1962,6 +2123,11 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       _ = try request("DELETE", "/api/groups/\(key(args["roomId"]))")
       return true
     case "mutateWorkspaceFile": return try mutateWorkspaceFile(args)
+    case "reconcileWorkspaceFileAction": return try reconcileWorkspaceFileAction(args)
+    case "sha256WorkspaceFile": return try sha256WorkspaceFileInfo(args)
+    case "mozeStorageOverview": return try mozeStorageOverviewInfo()
+    case "mozeClearCache": return try mozeClearAppCache()
+    case "createWorkspaceFileText": return try createWorkspaceFileText(args)
     case "renameWorkspaceFile": return try renameWorkspaceFile(args)
     case "deleteWorkspaceFile": return try deleteWorkspaceFile(args)
     case "shareWorkspaceFile": return try shareWorkspaceFile(args)
@@ -1970,7 +2136,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "getChatDraft":
       return readChatDraft("moze.chatDraft", args) ?? ""
     case "saveChatDraft":
-      UserDefaults.standard.set(args["text"] as? String ?? "", forKey: chatDraftKey("moze.chatDraft", args))
+      MozeDefaults.shared.set(args["text"] as? String ?? "", forKey: chatDraftKey("moze.chatDraft", args))
       return NSNull()
     case "getChatAttachmentsDraft":
       if let raw = readChatDraft("moze.chatAttachDraft", args),
@@ -1983,7 +2149,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let items = args["attachments"] as? [[String: Any]] ?? []
       if let data = try? JSONSerialization.data(withJSONObject: items),
          let raw = String(data: data, encoding: .utf8) {
-        UserDefaults.standard.set(raw, forKey: chatDraftKey("moze.chatAttachDraft", args))
+        MozeDefaults.shared.set(raw, forKey: chatDraftKey("moze.chatAttachDraft", args))
       }
       return NSNull()
     case "getChatDraftThumbnail":
@@ -2011,6 +2177,23 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return NSNull()
     case "openMessage":
       return NSNull()
+    case "readEditableDocs": return try v060ReadEditableDocs(args["workspace"] as? String ?? "local")
+    case "writeEditableDocs": return try v060WriteEditableDocs(args)
+    case "exportEditableDocument": return try v060ExportEditableDocument(args)
+    case "offerContinuationHandoff": return try v060OfferContinuationHandoff(args)
+    case "listContinuationHandoffs": return try v060ListContinuationHandoffs(args)
+    case "respondContinuationHandoff": return try v060RespondContinuationHandoff(args)
+    case "verifyContinuationHandoff": return try v060VerifyContinuationHandoff(args)
+    case "revokeContinuationHandoff": return try v060RevokeContinuationHandoff(args)
+    case "getReminderNotificationPermission": return v060ReminderPermissionState()
+    case "scheduleFollowUpReminder": return try v060ScheduleReminder(args)
+    case "cancelFollowUpReminder": return v060CancelReminder(args["reminderId"] as? String)
+    case "syncFollowUpReminders": return try v060SyncReminders(args["items"] as? [[String: Any]] ?? [])
+    case "getWorkspaceStorageSummary": return try v060StorageSummary(args["workspace"] as? String ?? "local")
+    case "clearAppRebuildableCache": return try v060ClearRebuildableCache()
+    case "v070FollowUpMail": return v070FollowUpMail(args)
+    case "v070TakePendingShare", "v070AckShare", "v070PickFiles", "v070ContentAnalyze", "v070PickDirectory", "v070WatchSnapshot", "v070WatchOpen", "v070WatchRelease", "v070CalendarStatus", "v070RequestCalendarPermission", "v070ListCalendars", "v070ReadCalendar", "v070WriteCalendarEvent", "v070DelegateList", "v070DelegateFetch", "v070DelegatePrepDoc", "v070DelegateVerify", "v070ComputerCapabilities", "v070FileAction", "v070SpeechPermission", "v070SpeechStart", "v070SpeechStop", "v070Speak", "v070StopSpeaking", "v070SyncReminders", "v070ReminderPermission":
+      return try MozeV070Host.shared.handleSync(method, args: args)
     default: throw BridgeError.notImplemented
     }
   }
@@ -2026,7 +2209,9 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     let cfg = try? request("GET", "/api/config")
     let threads = bots.flatMap { bot -> [[String: Any]] in
       (bot["tasks"] as? [[String: Any]] ?? []).map { thread in
-        ["threadId": thread["threadId"] ?? "", "botId": bot["id"] ?? "", "botName": bot["name"] ?? "", "title": thread["title"] ?? "", "unread": thread["unread"] ?? false, "busy": thread["busy"] ?? false, "updatedAt": thread["updatedAt"] ?? 0]
+        var row: [String: Any] = ["threadId": thread["threadId"] ?? "", "botId": bot["id"] ?? "", "botName": bot["name"] ?? "", "title": thread["title"] ?? "", "unread": thread["unread"] ?? false, "busy": thread["busy"] ?? false, "updatedAt": thread["updatedAt"] ?? 0]
+        if let origin = thread["origin"] { row["origin"] = origin }
+        return row
       }
     }
     let rows = bots.map { bot -> [String: Any] in
@@ -2118,6 +2303,177 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return try request("GET", "/api/\(safe(name))")
     }
   }
+  /// Read-only answer recovery bridge: returns server JSON plus ok/threadId.
+  private func recoverChatAnswer(_ args: [String: Any]) -> [String: Any] {
+    guard (args["sendWorkspace"] as? String) == "local",
+          let thread = args["threadId"] as? String, !thread.isEmpty
+    else { return ["ok": false, "unsupported": true, "code": "answer_recovery_unavailable"] }
+    let include = args["includeSnapshot"] as? Bool != false
+    var parts = ["includeSnapshot=\(include ? "1" : "0")"]
+    for name in ["sendId", "messageId", "turnId"] {
+      if let value = args[name] as? String, !value.isEmpty { parts.append("\(name)=\(safe(value))") }
+    }
+    let route = include ? "answer-recovery" : "answer-status"
+    do {
+      var payload = try request("GET", "/api/threads/\(safe(thread))/\(route)?\(parts.joined(separator: "&"))")
+      payload["ok"] = true
+      payload["threadId"] = thread
+      return payload
+    } catch {
+      return ["ok": false, "unsupported": true, "code": "answer_recovery_unavailable", "threadId": thread]
+    }
+  }
+
+  /// Explicit user-confirmed continuation; failures preserve server error fields.
+  private func continueChatAnswer(_ args: [String: Any]) -> [String: Any] {
+    guard (args["sendWorkspace"] as? String) == "local",
+          let thread = args["threadId"] as? String, !thread.isEmpty,
+          let continueId = args["continueId"] as? String, (8...120).contains(continueId.count),
+          args["confirmCost"] as? Bool == true
+    else { return ["ok": false, "code": "confirm_required"] }
+    var body: [String: Any] = ["continueId": continueId, "confirmCost": true]
+    for name in ["sendId", "messageId", "turnId"] {
+      if let value = args[name] as? String, !value.isEmpty { body[name] = value }
+    }
+    guard let authToken = try? token(),
+          let first = try? performRequest("POST", "/api/threads/\(safe(thread))/continue-answer", body: body, token: authToken)
+    else { return ["ok": false, "code": "continue_unconfirmed", "threadId": thread] }
+    var payload = first.payload
+    payload["threadId"] = thread
+    if (200..<300).contains(first.status) {
+      payload["ok"] = true
+      return payload
+    }
+    payload["ok"] = false
+    if [404, 405, 501].contains(first.status), payload["code"] == nil {
+      payload["unsupported"] = true
+      payload["code"] = "continue_unsupported"
+    }
+    return payload
+  }
+
+  /// Older-history window for search jumps; mirrors the server's around/before
+  /// page without changing the initial snapshot path.
+  private func loadChatMessages(_ args: [String: Any]) throws -> [String: Any] {
+    do {
+      let thread = try key(args["threadId"])
+      let limit = max(1, min(200, (args["limit"] as? NSNumber)?.intValue ?? 80))
+      var query = "limit=\(limit)"
+      if let before = args["before"] as? String, !before.isEmpty { query += "&before=\(safe(before))" }
+      if let around = args["around"] as? String, !around.isEmpty { query += "&around=\(safe(around))" }
+      let page = try request("GET", "/api/threads/\(thread)/messages?\(query)")
+      return ["messages": page["messages"] ?? [], "hasMore": page["hasMore"] ?? false,
+              "activeLeafId": page["activeLeafId"] ?? NSNull(), "threadId": thread]
+    } catch {
+      let message = "\(error)"
+      let lower = message.lowercased()
+      let code: String
+      if lower.contains("404") || lower.contains("no such message") || lower.contains("not found") {
+        code = "message_not_found"
+      } else if lower.contains("401") || lower.contains("403") || lower.contains("permission") || lower.contains("revoked") {
+        code = "chat_access_revoked"
+      } else {
+        code = "chat_load_failed"
+      }
+      throw Self.error("\(code): \(message)")
+    }
+  }
+
+  /// Reconciles an unconfirmed send against the server's sendId ledger. Any
+  /// failure answers ok:false so the phone keeps it pending instead of resending.
+  private func verifyChatSend(_ args: [String: Any]) -> [String: Any] {
+    guard (args["sendWorkspace"] as? String) == "local",
+          let thread = args["threadId"] as? String, !thread.isEmpty,
+          let sendId = args["sendId"] as? String, (16...80).contains(sendId.count),
+          let text = args["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return ["ok": false] }
+    var body: [String: Any] = ["sendId": sendId, "text": text]
+    if let ref = args["replyToId"] as? String, !ref.isEmpty { body["replyToId"] = ref }
+    if (args["mode"] as? String) == "goal" { body["mode"] = "goal" }
+    guard let response = try? request("POST", "/api/threads/\(safe(thread))/send-status", body: body),
+          response["ok"] as? Bool != false,
+          let state = response["state"] as? String,
+          ["confirmed", "absent", "conflict", "cancelled"].contains(state)
+    else { return ["ok": false] }
+    return ["ok": true, "threadId": thread, "state": state,
+            "messageId": response["messageId"] ?? NSNull(),
+            "queued": response["queued"] ?? false]
+  }
+
+  /// Checks each draft attachment independently with a one-byte range read.
+  private func checkChatAttachments(_ args: [String: Any]) -> [[String: Any]] {
+    let attachments = args["attachments"] as? [[String: Any]] ?? []
+    var output: [[String: Any]] = []
+    for row in attachments {
+      guard let id = row["id"] as? String, !id.isEmpty, id.count <= 120 else { continue }
+      let path = (row["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      output.append(["id": id, "state": path.isEmpty ? "missing" : probeAttachment(path)])
+    }
+    return output
+  }
+
+  private func probeAttachment(_ rawPath: String) -> String {
+    let path: String
+    if rawPath.hasPrefix("/api/") {
+      path = rawPath
+    } else if rawPath.hasPrefix("attachments/") {
+      path = "/api/" + rawPath
+    } else if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") || rawPath.hasPrefix("content://") {
+      return "unreadable"
+    } else {
+      let expanded = (rawPath as NSString).expandingTildeInPath
+      if FileManager.default.fileExists(atPath: expanded) {
+        return FileManager.default.isReadableFile(atPath: expanded) ? "ok" : "permission"
+      }
+      return "missing"
+    }
+    guard let authToken = try? token() else { return "unreadable" }
+    var url = baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    if let q = path.firstIndex(of: "?") {
+      let rawPathPart = String(path[..<q]); let query = String(path[path.index(after: q)...])
+      url = baseURL.appendingPathComponent(rawPathPart.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+      var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+      components?.percentEncodedQuery = query
+      url = components?.url ?? url
+    }
+    var request = URLRequest(url: url, timeoutInterval: 12)
+    request.httpMethod = "GET"
+    request.setValue("Bearer \(authToken)", forHTTPHeaderField: "authorization")
+    request.setValue("bytes=0-0", forHTTPHeaderField: "range")
+    guard let (_, http) = try? syncDataTask(request, timeoutSeconds: 15) else { return "unreadable" }
+    switch http.statusCode {
+    case 200..<300: return "ok"
+    case 404, 410: return "missing"
+    case 401, 403: return "permission"
+    default: return "unreadable"
+    }
+  }
+
+  /// Redacted allowlist preview: no logs, paths, device names or credentials.
+  private func diagnosticsPreview() throws -> [String: Any] {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let osVer = ProcessInfo.processInfo.operatingSystemVersion
+    let health = try? request("GET", "/api/health")
+    var preview: [String: Any] = [
+      "appVersion": info["CFBundleShortVersionString"] as? String ?? "0.0.0",
+      "buildNumber": info["CFBundleVersion"] as? String ?? "0",
+      "platform": "macos",
+      "osVersion": "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)",
+      "clientType": "daily",
+      "serviceStatus": health == nil ? "not_answering" : "connected",
+      "recentErrorCategory": "none",
+    ]
+    if let version = health?["version"] as? String { preview["serverVersion"] = version }
+    if let bundled = info["MozeBuildCommit"] as? String,
+       bundled.range(of: "^[0-9a-fA-F]{7,40}$", options: .regularExpression) != nil {
+      preview["sourceCommit"] = bundled.lowercased()
+    } else if let commit = ProcessInfo.processInfo.environment["MOZE_SOURCE_COMMIT"],
+       commit.range(of: "^[0-9a-fA-F]{7,40}$", options: .regularExpression) != nil {
+      preview["sourceCommit"] = commit.lowercased()
+    }
+    return preview
+  }
+
   private func chatSnapshot(_ args: [String: Any]) throws -> [String: Any] {
     let botId = args["botId"] as? String ?? "", groupId = args["groupId"] as? String ?? ""
     var threadId = args["threadId"] as? String ?? ""
@@ -2127,7 +2483,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       threadId = (item["threadId"] as? String) ?? ((item["tasks"] as? [[String: Any]])?.first?["threadId"] as? String) ?? ""
     }
     guard !threadId.isEmpty else { return ["ownerName": args["botName"] ?? "Chat", "botId": botId, "groupId": groupId, "threadId": "", "messages": [], "hasMore": false, "live": ["busy": false], "bot": [:]] }
-    let thread = try key(threadId); let page = try request("GET", "/api/threads/\(thread)/messages?limit=80")
+    let thread = try key(threadId); let page = try request("GET", "/api/threads/\(thread)/messages?limit=160")
     let owner = (try? request("GET", groupId.isEmpty ? "/api/bots/\(safe(botId))" : "/api/groups/\(safe(groupId))")) ?? [:]
     let item = (owner["bot"] as? [String: Any]) ?? (owner["group"] as? [String: Any]) ?? owner
     let tasks = (item["tasks"] as? [[String: Any]]) ?? []
@@ -2167,10 +2523,186 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "delete":
       let group = args["groupId"] as? String ?? ""
       _ = try request("DELETE", group.isEmpty ? "/api/bots/\(key(args["botId"]))/tasks/\(thread)" : "/api/groups/\(key(group))/tasks/\(thread)"); return ["threadId": thread, "deleted": true]
+    case "fork":
+      let group = args["groupId"] as? String ?? ""
+      let messageId = (args["messageId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let branchLeafId = (args["branchLeafId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let forkTitle = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let clientRequestId = (args["clientRequestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      var body: [String: Any] = [:]
+      if let messageId, !messageId.isEmpty {
+        body["messageId"] = messageId
+      } else {
+        body["latest"] = true
+      }
+      if let branchLeafId, !branchLeafId.isEmpty { body["branchLeafId"] = branchLeafId }
+      if let forkTitle, !forkTitle.isEmpty { body["title"] = forkTitle }
+      if let clientRequestId, !clientRequestId.isEmpty { body["clientRequestId"] = clientRequestId }
+      let path = group.isEmpty
+        ? "/api/bots/\(try key(args["botId"]))/tasks/\(thread)/forks"
+        : "/api/groups/\(try key(group))/tasks/\(thread)/forks"
+      let tok = try token()
+      let res = try performRequest("POST", path, body: body, token: tok)
+      if !(200..<300).contains(res.status) {
+        let code = res.payload["code"] as? String ?? ""
+        let msg = res.payload["error"] as? String ?? "Could not create branch"
+        if messageId != nil && !messageId!.isEmpty &&
+            (res.status == 405 || res.status == 501 || (res.status == 400 && code.isEmpty)) {
+          throw BridgeError.coded(code: "fork_message_unsupported", message: "This host does not support branching from a specific message.")
+        }
+        if !code.isEmpty {
+          throw BridgeError.coded(code: code, message: msg)
+        }
+        throw Self.error(msg)
+      }
+      let createdTask = res.payload["task"] as? [String: Any]
+      return [
+        "threadId": createdTask?["threadId"] as? String ?? "",
+        "deduplicated": res.payload["deduplicated"] as? Bool ?? false,
+        "deleted": false,
+      ]
     case "export": return try request("GET", "/api/threads/\(thread)/export?format=markdown")
     default: throw Self.error("这个会话操作暂不支持")
     }
   }
+  private func handoffActiveUploads() -> Set<String> {
+    desktopLock.lock()
+    let server = desktopServer
+    desktopLock.unlock()
+    return server?.activeHandoffUploadIds() ?? []
+  }
+
+  private func handoffVerifyTransfer(_ args: [String: Any]) -> [String: Any] {
+    let direction = args["direction"] as? String ?? ""
+    let deviceId = args["deviceId"] as? String ?? ""
+    let workspace = args["workspace"] as? String ?? ""
+    let name = args["name"] as? String ?? ""
+    let transferId = args["transferId"] as? String
+    let uploadId = args["uploadId"] as? String
+    let size = (args["size"] as? NSNumber)?.int64Value
+    let sha = args["sha256"] as? String
+    let validMac = deviceId.range(of: "^[A-Za-z0-9_-]{1,80}$", options: .regularExpression) != nil
+    let validWs = workspace.range(of: "^(local|mac:[A-Za-z0-9_-]{1,80})$", options: .regularExpression) != nil
+    guard direction == "phoneToMac" || direction == "macToPhone" else {
+      return ["ok": false, "status": "failed"]
+    }
+    if direction == "macToPhone" {
+      // The file is owned by the paired phone; this Mac has no local copy or
+      // direct query channel, so report honestly instead of claiming absence.
+      return ["ok": false, "status": "unable_to_verify"]
+    }
+    guard validMac, validWs, MozeHandoffReceiptStore.safeName(name),
+          transferId == nil || MozeHandoffReceiptStore.validTransferId(transferId),
+          uploadId == nil || MozeHandoffReceiptStore.validUploadId(uploadId),
+          size == nil || (size! >= 0 && size! <= MozeHandoffReceiptStore.maxPhoneToMacBytes),
+          sha == nil || MozeHandoffReceiptStore.validSha256(sha) else {
+      return ["ok": false, "status": "failed"]
+    }
+    guard transferId != nil || uploadId != nil else {
+      return ["ok": false, "status": "unable_to_verify"]
+    }
+    let resolution = handoffReceipts.resolve(
+      uploadId: uploadId, transferId: transferId, activeUploads: handoffActiveUploads(),
+      expectedName: nil, expectedSize: size, expectedSha: sha,
+      expectedRequestedName: name.isEmpty ? nil : name)
+    let status = handoffReceipts.verifyStatus(resolution)
+    if status == "found" {
+      var reply: [String: Any] = [
+        "ok": true, "status": "found", "found": true,
+        "name": resolution.name ?? "", "size": resolution.size ?? 0,
+        "sha256": resolution.sha256 ?? "", "folder": "Downloads/Moze",
+      ]
+      if let uploadId = resolution.uploadId { reply["uploadId"] = uploadId }
+      if let transferId = resolution.transferId { reply["transferId"] = transferId }
+      if let verifiedAt = resolution.verifiedAt { reply["verifiedAt"] = verifiedAt }
+      return reply
+    }
+    if status == "not_found" || status == "processing" {
+      return ["ok": true, "status": status, "found": false]
+    }
+    if status == "unable_to_verify" {
+      return ["ok": false, "status": "unable_to_verify", "found": false]
+    }
+    return ["ok": false, "status": status, "found": false]
+  }
+
+  private func handoffPerformOnMain<T>(_ block: () -> T) -> T {
+    if Thread.isMainThread { return block() }
+    return DispatchQueue.main.sync(execute: block)
+  }
+
+  private func handoffOpenOnMac(_ url: URL) -> String {
+    return handoffPerformOnMain {
+      guard NSWorkspace.shared.urlForApplication(toOpen: url) != nil else { return "no_app" }
+      return NSWorkspace.shared.open(url) ? "opened" : "no_app"
+    }
+  }
+
+  private func handoffLocalFileAction(_ action: String, _ args: [String: Any]) -> [String: Any] {
+    let direction = args["direction"] as? String ?? ""
+    let deviceId = args["deviceId"] as? String ?? ""
+    let workspace = args["workspace"] as? String ?? ""
+    let folder = args["folder"] as? String ?? ""
+    let name = args["name"] as? String ?? ""
+    let size = (args["size"] as? NSNumber)?.int64Value
+    let sha = args["sha256"] as? String
+    let transferId = args["transferId"] as? String
+    let uploadId = args["uploadId"] as? String
+    if direction == "macToPhone" {
+      return ["ok": false, "status": "other_device"]
+    }
+    let validMac = deviceId.range(of: "^[A-Za-z0-9_-]{1,80}$", options: .regularExpression) != nil
+    let validWs = workspace.range(of: "^(local|mac:[A-Za-z0-9_-]{1,80})$", options: .regularExpression) != nil
+    guard direction == "phoneToMac", validMac, validWs, folder == "Downloads/Moze",
+          MozeHandoffReceiptStore.safeName(name),
+          size != nil, size! >= 0, size! <= MozeHandoffReceiptStore.maxPhoneToMacBytes,
+          sha == nil || MozeHandoffReceiptStore.validSha256(sha),
+          transferId == nil || MozeHandoffReceiptStore.validTransferId(transferId),
+          uploadId == nil || MozeHandoffReceiptStore.validUploadId(uploadId) else {
+      return ["ok": false, "status": "failed"]
+    }
+    if transferId == nil && uploadId == nil {
+      return ["ok": false, "status": "unable_to_verify"]
+    }
+    let resolution = handoffReceipts.resolve(
+      uploadId: uploadId, transferId: transferId, activeUploads: handoffActiveUploads(),
+      expectedName: name, expectedSize: size, expectedSha: sha)
+    guard resolution.status == "found", let fileURL = resolution.fileURL else {
+      let mapped: String
+      switch resolution.status {
+      case "moved", "replaced", "ambiguous", "missing", "unable_to_verify":
+        mapped = resolution.status
+      case "not_found":
+        mapped = "missing"
+      case "processing":
+        mapped = "failed"
+      default:
+        mapped = "failed"
+      }
+      return ["ok": false, "status": mapped]
+    }
+    let actionStatus: String
+    if action == "locate" {
+      handoffPerformOnMain { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+      actionStatus = "located"
+    } else {
+      actionStatus = handoffOpenOnMac(fileURL)
+    }
+    if actionStatus == "opened" || actionStatus == "located" {
+      var reply: [String: Any] = [
+        "ok": true, "status": actionStatus,
+        "name": resolution.name ?? name,
+        "size": resolution.size ?? size!,
+        "sha256": resolution.sha256 ?? sha ?? "",
+        "folder": "Downloads/Moze",
+      ]
+      if let uploadId = resolution.uploadId { reply["uploadId"] = uploadId }
+      if let transferId = resolution.transferId { reply["transferId"] = transferId }
+      return reply
+    }
+    return ["ok": false, "status": actionStatus]
+  }
+
   private func handleBoard(_ method: String, args: [String: Any]) throws -> Any? {
     try ready()
     let base = "/api/moze/boards"
@@ -2209,8 +2741,10 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return NSNull()
     case "saveAttachment":
       let downloaded = try downloadBoardAttachment(args)
-      let downloads = try FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-        ?? supportDirectory().appendingPathComponent("exports", isDirectory: true)
+      let downloads = MozeInstanceScope.isQaIsolated()
+        ? MozeInstanceScope.downloadsDirectory().deletingLastPathComponent()
+        : (try FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? supportDirectory().appendingPathComponent("exports", isDirectory: true))
       let dest = try saveUnique(downloaded.data, name: downloaded.name, base: downloads, folder: "Moze")
       DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
       return true
@@ -2231,7 +2765,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         try self.ready()
         var components = URLComponents(url: self.baseURL.appendingPathComponent("api/events"), resolvingAgainstBaseURL: false)!
         var query = [URLQueryItem(name: "frames", value: "thread"), URLQueryItem(name: "screens", value: "off"), URLQueryItem(name: "window", value: "1")]
-        if let cursor = UserDefaults.standard.string(forKey: "moze.events.cursor"), !cursor.isEmpty { query.append(URLQueryItem(name: "since", value: cursor)) }
+        if let cursor = MozeDefaults.shared.string(forKey: "moze.events.cursor"), !cursor.isEmpty { query.append(URLQueryItem(name: "since", value: cursor)) }
         components.queryItems = query
         var req = URLRequest(url: components.url!); req.timeoutInterval = 86_400
         req.setValue("text/event-stream", forHTTPHeaderField: "accept")
@@ -2261,7 +2795,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         let value = String(line); return value.hasPrefix("data:") ? String(value.dropFirst(5)).trimmingCharacters(in: .whitespaces) : nil
       }.joined(separator: "\n")
       guard let bytes = payload.data(using: .utf8), var event = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { continue }
-      if let cursor = event["cursor"] as? String { UserDefaults.standard.set(cursor, forKey: "moze.events.cursor") }
+      if let cursor = event["cursor"] as? String { MozeDefaults.shared.set(cursor, forKey: "moze.events.cursor") }
       if event["kind"] as? String == "runtime", var inner = event["event"] as? [String: Any] {
         inner["observedAt"] = Int(Date().timeIntervalSince1970 * 1000); event["event"] = inner
       }
@@ -2546,14 +3080,47 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     return NSNull()
   }
 
+  private static let buildHashLock = NSLock()
+  private static var buildHashCache: [String: String] = [:]
+
+  private func cachedFileSha256(_ key: String, _ url: URL?) -> String? {
+    guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
+    Self.buildHashLock.lock()
+    let hit = Self.buildHashCache[key]
+    Self.buildHashLock.unlock()
+    if let hit { return hit }
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    while true {
+      let chunk = (try? handle.read(upToCount: 256 * 1024)) ?? nil
+      if let chunk, !chunk.isEmpty { hasher.update(data: chunk) } else { break }
+    }
+    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    Self.buildHashLock.lock()
+    Self.buildHashCache[key] = digest
+    Self.buildHashLock.unlock()
+    return digest
+  }
+
   private func aboutInfo() throws -> [String: Any] {
     let info = Bundle.main.infoDictionary ?? [:]
     let health = try? request("GET", "/api/health")
     let osVer = ProcessInfo.processInfo.operatingSystemVersion
+    let bundleId = Bundle.main.bundleIdentifier ?? "app.moze.macos"
+    let appBin = Bundle.main.privateFrameworksURL?
+      .appendingPathComponent("App.framework/Versions/A/App")
+      ?? Bundle.main.executableURL
+    let runtimeJs = Bundle.main.resourceURL?
+      .appendingPathComponent("server/index.js")
     return [
       "appVersion": info["CFBundleShortVersionString"] as? String ?? "0.1.198",
       "versionCode": Int(info["CFBundleVersion"] as? String ?? "1") ?? 1,
       "packageName": Bundle.main.bundleIdentifier ?? "app.moze.macos",
+      "channel": bundleId,
+      "sourceCommit": (info["MozeBuildCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "",
+      "binarySha256": cachedFileSha256("mac-binary-\(appBin?.path ?? "none")", appBin) ?? NSNull(),
+      "runtimeEntrySha256": cachedFileSha256("mac-runtime-\(runtimeJs?.path ?? "none")", runtimeJs) ?? NSNull(),
       "android": ProcessInfo.processInfo.operatingSystemVersionString,
       "sdk": "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)",
       "manufacturer": "Apple",
@@ -2566,6 +3133,80 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       "docsUrl": "https://www.openmausbot.com",
       "sourceUrl": "https://github.com/milind-soni/OpenMausBot",
     ]
+  }
+
+  private func engineSetupComponent(_ raw: String) -> String {
+    raw.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? ""
+  }
+
+  private func engineSetupHttp(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 50) throws -> [String: Any] {
+    let cleanBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let url = URL(string: "\(cleanBase)\(path.hasPrefix("/") ? path : "/\(path)")") else {
+      throw Self.error("本地服务地址无效")
+    }
+    var req = URLRequest(url: url, timeoutInterval: timeout)
+    req.httpMethod = method
+    req.setValue("application/json", forHTTPHeaderField: "accept")
+    if let body {
+      req.httpBody = try JSONSerialization.data(withJSONObject: body)
+      req.setValue("application/json", forHTTPHeaderField: "content-type")
+    }
+    req.setValue("Bearer \(try token())", forHTTPHeaderField: "authorization")
+    let (data, http) = try syncDataTask(req, timeoutSeconds: timeout + 5)
+    let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    guard (200..<300).contains(http.statusCode) else {
+      throw Self.error(payload["error"] as? String ?? "请求失败 (HTTP \(http.statusCode))")
+    }
+    return payload
+  }
+
+  private func mapProviderAuthFlow(_ root: [String: Any]) -> [String: Any] {
+    let auth = root["auth"] as? [String: Any] ?? root
+    return [
+      "phase": auth["phase"] ?? "waiting",
+      "flowId": auth["flowId"] ?? NSNull(),
+      "code": auth["userCode"] ?? NSNull(),
+      "url": auth["authorizationUrl"] ?? NSNull(),
+      "reason": auth["reason"] ?? NSNull(),
+      "expiresAt": auth["expiresAt"] ?? NSNull(),
+    ]
+  }
+
+  private func engineSetup(_ args: [String: Any]) throws -> [String: Any] {
+    let id = args["instanceId"] as? String ?? ""
+    let action = args["action"] as? String ?? ""
+    guard !id.isEmpty else { throw Self.error("缺少服务商标识") }
+    let base = "/api/instances/\(engineSetupComponent(id))"
+    let flowId = args["flowId"] as? String ?? ""
+    switch action {
+    case "start":
+      return mapProviderAuthFlow(try engineSetupHttp("POST", "\(base)/auth/start", body: [:], timeout: 95))
+    case "status":
+      return mapProviderAuthFlow(try engineSetupHttp("GET", "\(base)/auth/status?flowId=\(engineSetupComponent(flowId))"))
+    case "complete":
+      _ = try engineSetupHttp("POST", "\(base)/auth/complete", body: ["flowId": flowId, "code": args["code"] as? String ?? ""], timeout: 95)
+      return ["phase": "succeeded", "flowId": flowId]
+    case "cancel":
+      _ = try engineSetupHttp("POST", "\(base)/auth/cancel", body: ["flowId": flowId])
+      return ["ok": true]
+    case "signOut":
+      _ = try engineSetupHttp("POST", "\(base)/auth/sign-out", body: [:])
+      return ["ok": true]
+    case "install":
+      _ = try engineSetupHttp("POST", "\(base)/install", body: [:], timeout: 240)
+      return ["ok": true]
+    case "probe":
+      let cli = (args["cli"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cli.isEmpty, !cli.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+        return ["ok": false]
+      }
+      let probe = try engineSetupHttp("POST", "/api/cli-test", body: ["cli": cli, "driver": args["driver"] as? String ?? ""], timeout: 65)
+      guard probe["ok"] as? Bool == true else { return ["ok": false] }
+      _ = try engineSetupHttp("PATCH", base, body: ["cli": cli])
+      return ["ok": true]
+    default:
+      throw Self.error("不支持的服务商操作")
+    }
   }
 
   private func aiSettings(refresh: Bool) throws -> [String: Any] {
@@ -2593,6 +3234,9 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let caps = entry["capabilities"] as? [String: Any] ?? [:]
       let keyEntry = keyEntryFor(instanceId)
       let keyConfigured = keyEntry.flatMap { (config[$0.section] as? [String: Any])?["configured"] as? Bool }
+      let installInfo = entry["install"] as? [String: Any] ?? [:]
+      let installCommands = installInfo["command"] as? [String: String] ?? [:]
+      let installText = installCommands["darwin"] ?? installCommands["linux"] ?? installInfo["command"] as? String ?? ""
       return [
         "instanceId": instanceId,
         "name": entry["displayName"] ?? entry["label"] ?? entry["driverKind"] ?? instanceId,
@@ -2606,6 +3250,17 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         "keyConfigured": keyConfigured ?? NSNull(),
         "effortLevels": caps["effortLevels"] ?? [],
         "options": options,
+        "localSetup": true,
+        "cli": entry["cli"] ?? NSNull(),
+        "cliDefault": entry["cliDefault"] ?? NSNull(),
+        "cliCandidates": entry["cliCandidates"] ?? [],
+        "reason": snapshot["reason"] ?? NSNull(),
+        "install": installText,
+        "installMap": installCommands,
+        "installServerAvailable": installInfo["server"] is [String: Any],
+        "npmPackage": installInfo["npmPackage"] ?? NSNull(),
+        "signInCommand": installInfo["signInCommand"] ?? NSNull(),
+        "docsUrl": installInfo["docsUrl"] ?? NSNull(),
       ]
     }
     // GET /api/config omits these persisted values. Only the ready, embedded
@@ -2865,7 +3520,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private func advancedSettings() throws -> [String: Any] {
-    let advanced = UserDefaults.standard.bool(forKey: "moze.advanced")
+    let advanced = MozeDefaults.shared.bool(forKey: "moze.advanced")
     let workspace = try? dataWorkspaceRoot().path
     let health = try? request("GET", "/api/health")
     let config = try? request("GET", "/api/config")
@@ -3226,7 +3881,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     out.sort { (($0["modified"] as? Int64) ?? 0) > (($1["modified"] as? Int64) ?? 0) }
     return ["loading": false, "error": NSNull(), "files": out,
             "workspaceRoot": userRoot.path, "workspaceId": "default",
-            "fileOps": ["copy", "move", "trash", "restore"], "trashedFiles": trashed,
+            "fileOps": ["copy", "move", "trash", "restore", "actionLedger"], "fileActionProtocol": 1, "trashedFiles": trashed,
             "truncated": out.count >= 2500]
   }
 
@@ -3295,6 +3950,172 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
 
   private func mutateWorkspaceFile(_ args: [String: Any]) throws -> [String: Any] {
     let root = try userWorkspaceRoot()
+    let actionId: String?
+    do {
+      actionId = try MozeFileActionLedger.actionId(args["actionId"])
+    } catch let failure as MozeFileActionLedger.Failure {
+      throw BridgeError.coded(code: failure.code, message: failure.errorDescription ?? "动作 ID 无效")
+    }
+    let operation = args["operation"] as? String ?? ""
+    guard actionId != nil, ["copy", "move", "trash", "restore"].contains(operation) else {
+      return try performMappedMutation(args, onPublished: nil)
+    }
+    guard args["workspaceRoot"] as? String == root.path else {
+      throw BridgeError.coded(code: "workspace_changed", message: "工作区已切换，请刷新文件列表。")
+    }
+    do {
+      return try MozeFileActionLedger.mutateWithLedger(root: root, args: args) { onPublished in
+        try performMappedMutation(args, onPublished: onPublished)
+      }
+    } catch let coded as BridgeError {
+      throw coded
+    } catch let failure as MozeFileActionLedger.Failure {
+      throw BridgeError.coded(code: failure.code, message: failure.errorDescription ?? "文件操作未能确认")
+    }
+  }
+
+  private func performMappedMutation(_ args: [String: Any],
+                                     onPublished: ((String) throws -> Void)?) throws -> [String: Any] {
+    do {
+      return try performWorkspaceMutation(args, onPublished: onPublished)
+    } catch let coded as BridgeError {
+      throw coded
+    } catch let error as NSError {
+      let msg = error.localizedDescription
+      if msg.contains("文件大小已变化") || msg.contains("文件已修改") {
+        throw BridgeError.coded(code: "file_version_conflict", message: msg)
+      }
+      throw error
+    }
+  }
+
+  private func createWorkspaceFileText(_ args: [String: Any]) throws -> [String: Any] {
+    let root = try userWorkspaceRoot()
+    if let expected = args["workspaceRoot"] as? String, expected != root.path {
+      throw BridgeError.coded(code: "workspace_changed", message: "工作区已切换，请刷新文件列表。")
+    }
+    var merged = args
+    merged["workspaceRoot"] = root.path
+    do {
+      return try MozeFileActionLedger.createWorkspaceText(root: root, args: merged)
+    } catch let failure as MozeFileActionLedger.Failure {
+      throw BridgeError.coded(code: failure.code, message: failure.errorDescription ?? "导出失败")
+    }
+  }
+
+  private func appCacheDirectoryURL() -> URL {
+    let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+    let name = Bundle.main.bundleIdentifier ?? "app.moze.macos"
+    return base.appendingPathComponent(name, isDirectory: true)
+  }
+
+  private func appSupportAppDirectoryURL() -> URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    let name = Bundle.main.bundleIdentifier ?? "app.moze.macos"
+    return base.appendingPathComponent(name, isDirectory: true)
+  }
+
+  private func directoryBytes(_ url: URL, cap: Int = 20000) -> Int64 {
+    guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
+    guard let enumerator = FileManager.default.enumerator(
+      at: url, includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey],
+      options: [.skipsHiddenFiles]) else { return 0 }
+    var total: Int64 = 0
+    var count = 0
+    for case let fileURL as URL in enumerator {
+      count += 1
+      if count > cap { break }
+      let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
+      if vals?.isSymbolicLink == true {
+        enumerator.skipDescendants()
+        continue
+      }
+      total += Int64(vals?.fileSize ?? 0)
+    }
+    return total
+  }
+
+  private func mozeStorageOverviewInfo() throws -> [String: Any] {
+    let fm = FileManager.default
+    let cacheURL = appCacheDirectoryURL()
+    let supportURL = appSupportAppDirectoryURL()
+    let dlURL = supportURL.appendingPathComponent("downloads", isDirectory: true)
+    let bakURL = supportURL.appendingPathComponent("Backups", isDirectory: true)
+    let wsBytes: Int64 = (try? userWorkspaceRoot()).map { directoryBytes($0) } ?? 0
+    let helperLlama = URL(fileURLWithPath: Bundle.main.bundlePath)
+      .appendingPathComponent("Contents/Helpers/llama-server").path
+    let isDaily = fm.fileExists(atPath: helperLlama)
+    let info = Bundle.main.infoDictionary ?? [:]
+    return [
+      "cacheBytes": directoryBytes(cacheURL),
+      "downloadsBytes": directoryBytes(dlURL),
+      "projectMaterialsBytes": wsBytes,
+      "backupBytes": directoryBytes(bakURL),
+      "versionName": info["CFBundleShortVersionString"] as? String ?? "",
+      "versionCode": Int64(info["CFBundleVersion"] as? String ?? "0") ?? 0,
+      "packageName": Bundle.main.bundleIdentifier ?? "",
+      "channel": isDaily ? "daily" : "community-byo",
+      "apkCertSha256": "",
+    ]
+  }
+
+  private func mozeClearAppCache() throws -> [String: Any] {
+    let fm = FileManager.default
+    let dir = appCacheDirectoryURL()
+    let before = directoryBytes(dir)
+    if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+      for child in children {
+        try? fm.removeItem(at: child)
+      }
+    }
+    let after = directoryBytes(dir)
+    return ["freedBytes": before - after, "cacheBytes": after]
+  }
+
+  private func sha256WorkspaceFileInfo(_ args: [String: Any]) throws -> [String: Any] {
+    let root = try userWorkspaceRoot()
+    guard args["workspaceRoot"] == nil || args["workspaceRoot"] as? String == root.path else {
+      throw BridgeError.coded(code: "workspace_changed", message: "工作区已切换，请刷新文件列表。")
+    }
+    let path = args["path"] as? String ?? ""
+    let parts = try workspaceParts(path, under: root)
+    let parent = try scopedFolder(root, Array(parts.dropLast()))
+    defer { Darwin.close(parent) }
+    let info = try mutationFile(parent, name: parts.last!, args: args)
+    let full = root.appendingPathComponent(parts.joined(separator: "/")).path
+    guard let sha = MozeFileActionLedger.sha256OfFile(full) else {
+      throw Self.error("文件无法读取。")
+    }
+    let ms = Int64(info.st_mtimespec.tv_sec) * 1000 + Int64(info.st_mtimespec.tv_nsec / 1_000_000)
+    return ["sha256": sha, "size": info.st_size, "modified": ms]
+  }
+
+  private func reconcileWorkspaceFileAction(_ args: [String: Any]) throws -> [String: Any] {
+    let root = try userWorkspaceRoot()
+    guard args["workspaceRoot"] as? String == root.path else {
+      throw BridgeError.coded(code: "workspace_changed", message: "工作区已切换，请刷新文件列表。")
+    }
+    let operation = args["operation"] as? String ?? ""
+    guard ["copy", "move", "trash", "restore"].contains(operation) else {
+      throw BridgeError.coded(code: "file_action_failed", message: "文件操作不受支持。")
+    }
+    do {
+      let id = try MozeFileActionLedger.actionId(args["actionId"], required: true)!
+      return try MozeFileActionLedger.reconcile(
+        root: root, operation: operation, sourcePath: args["path"] as? String ?? "",
+        directory: args["directory"] as? String,
+        expectedSize: (args["expectedSize"] as? NSNumber)?.int64Value ?? -1,
+        expectedModified: (args["expectedModified"] as? NSNumber)?.int64Value ?? -1,
+        actionId: id, expectedSha256: args["expectedSha256"] as? String,
+        confirmationScope: args["confirmationScope"] as? String)
+    } catch let failure as MozeFileActionLedger.Failure {
+      throw BridgeError.coded(code: failure.code, message: failure.errorDescription ?? "核对失败")
+    }
+  }
+
+  private func performWorkspaceMutation(_ args: [String: Any],
+                                        onPublished: ((String) throws -> Void)? = nil) throws -> [String: Any] {
+    let root = try userWorkspaceRoot()
     guard let expected = args["workspaceRoot"] as? String, expected == root.path,
           let operation = args["operation"] as? String else {
       throw Self.error("工作区已切换，请刷新文件列表。")
@@ -3357,7 +4178,9 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         return true
       }
       guard let saved else { throw Self.error("文件未保存。") }
-      return result(saved)
+      let out = result(saved)
+      if let path = out["path"] as? String { try onPublished?(path) }
+      return out
     }
     for index in 0...(autoName ? 128 : 0) {
       let name = index == 0 ? leaf : numberedFile(leaf, index: index)
@@ -3368,7 +4191,9 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
           Darwin.unlinkat(trash, bin, AT_REMOVEDIR)
           Darwin.close(trash)
         }
-        return result(name)
+        let out = result(name)
+        if let path = out["path"] as? String { try onPublished?(path) }
+        return out
       }
       guard errno == EEXIST else { throw saveError(errno) }
     }
@@ -3445,7 +4270,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private func readChatDraft(_ prefix: String, _ args: [String: Any]) -> String? {
-    let defaults = UserDefaults.standard
+    let defaults = MozeDefaults.shared
     if let current = defaults.string(forKey: chatDraftKey(prefix, args)) { return current }
     guard (args["draftWorkspace"] as? String ?? "local") == "local" else { return nil }
     let ids = ["botId", "groupId", "threadId"].map { args[$0] as? String ?? "" }
@@ -3483,6 +4308,31 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let snippet = firstString(hit, keys: ["snippet", "text", "preview", "content", "message", "excerpt"])
       if title.isEmpty && snippet.isEmpty { return nil }
       return ["botId": botId, "threadId": threadId, "messageId": messageId, "title": title, "snippet": snippet]
+    }
+  }
+
+  /// Read-only evidence query for one explicitly bound mail account and thread.
+  private func v070FollowUpMail(_ args: [String: Any]) -> [String: Any] {
+    guard let service = (args["service"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          service == "gmail" || service == "outlook",
+          let account = (args["accountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          account.range(of: "^[A-Za-z0-9_.@:+-]{1,200}$", options: .regularExpression) != nil,
+          let threadId = (args["threadId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          threadId.range(of: "^[A-Za-z0-9_.:=+@/-]{1,512}$", options: .regularExpression) != nil,
+          let sinceNumber = args["sinceMs"] as? NSNumber,
+          sinceNumber.doubleValue.isFinite,
+          sinceNumber.doubleValue >= 0
+    else { return ["ok": false, "code": "invalid", "messages": []] }
+    let body: [String: Any] = [
+      "service": service,
+      "account": account,
+      "threadId": threadId,
+      "sinceMs": sinceNumber.int64Value,
+    ]
+    do {
+      return try request("POST", "/api/moze/follow-up/mail", body: body)
+    } catch {
+      return ["ok": false, "code": "source_unavailable", "messages": []]
     }
   }
 
@@ -3618,6 +4468,9 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     if let res = Bundle.main.resourceURL?.appendingPathComponent("bin/llama-server").path {
       candidates.append(res)
     }
+    guard !MozeInstanceScope.isQaIsolated() else {
+      return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     candidates.append(contentsOf: [
       "\(home)/human-style-trainer/llama.cpp/build/bin/llama-server",
@@ -3633,8 +4486,10 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     if let appDir = try? localLlmModelsDir().path {
       dirs.append(("app_external", appDir, true))
     }
-    let trainerOut = "\(fm.homeDirectoryForCurrentUser.path)/human-style-trainer/out"
-    dirs.append(("trainer", trainerOut, false))
+    if !MozeInstanceScope.isQaIsolated() {
+      let trainerOut = "\(fm.homeDirectoryForCurrentUser.path)/human-style-trainer/out"
+      dirs.append(("trainer", trainerOut, false))
+    }
     var seen = Set<String>()
     var rows: [[String: Any]] = []
     for (loc, dir, deletable) in dirs {
@@ -3688,11 +4543,11 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     let running = child?.isRunning == true
     let healthy = localLlmProbeHealth()
     let state: String = healthy ? "ready" : (running ? "starting" : (lastErr != nil ? "error" : "stopped"))
-    let saved = UserDefaults.standard.string(forKey: "moze.localLlm.selectedModel")
+    let saved = MozeDefaults.shared.string(forKey: "moze.localLlm.selectedModel")
     let selected = [activePath, saved, models.first?["path"] as? String]
       .compactMap { $0 }
       .first { FileManager.default.fileExists(atPath: $0) }
-    let savedCtx = UserDefaults.standard.integer(forKey: "moze.localLlm.ctxSize")
+    let savedCtx = MozeDefaults.shared.integer(forKey: "moze.localLlm.ctxSize")
     let ctxSize = savedCtx > 0 ? savedCtx : 8192
     let modelsDirPath = (try? localLlmModelsDir().path) ?? ""
     return [
@@ -3705,7 +4560,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       "activeModelPath": selected as Any? ?? NSNull(),
       "activeModelName": selected.map { URL(fileURLWithPath: $0).lastPathComponent } as Any? ?? NSNull(),
       "lastError": lastErr as Any? ?? NSNull(),
-      "autoStart": UserDefaults.standard.bool(forKey: "moze.localLlm.autoStart"),
+      "autoStart": MozeDefaults.shared.bool(forKey: "moze.localLlm.autoStart"),
       "binaryPath": binary as Any? ?? NSNull(),
       "modelsDir": modelsDirPath,
       "models": models,
@@ -3719,17 +4574,17 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       throw Self.error("当前 Mac 未找到 llama-server 可执行文件")
     }
     let models = localLlmDiscoverModels()
-    let saved = UserDefaults.standard.string(forKey: "moze.localLlm.selectedModel")
+    let saved = MozeDefaults.shared.string(forKey: "moze.localLlm.selectedModel")
     guard let chosen = [modelPath, saved, models.first?["path"] as? String]
       .compactMap({ $0 })
       .first(where: { $0.lowercased().hasSuffix(".gguf") && FileManager.default.fileExists(atPath: $0) }) else {
       throw Self.error("未找到 .gguf 模型文件")
     }
-    let savedCtx = UserDefaults.standard.integer(forKey: "moze.localLlm.ctxSize")
+    let savedCtx = MozeDefaults.shared.integer(forKey: "moze.localLlm.ctxSize")
     let effectiveCtx = max(2048, min(32768, requestedCtx ?? (savedCtx > 0 ? savedCtx : 8192)))
     stopLocalLlm()
-    UserDefaults.standard.set(chosen, forKey: "moze.localLlm.selectedModel")
-    UserDefaults.standard.set(effectiveCtx, forKey: "moze.localLlm.ctxSize")
+    MozeDefaults.shared.set(chosen, forKey: "moze.localLlm.selectedModel")
+    MozeDefaults.shared.set(effectiveCtx, forKey: "moze.localLlm.ctxSize")
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: binary)
@@ -3848,7 +4703,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         throw Self.error("模型保存失败，请检查模型目录。")
       }
     }
-    UserDefaults.standard.set(dest.path, forKey: "moze.localLlm.selectedModel")
+    MozeDefaults.shared.set(dest.path, forKey: "moze.localLlm.selectedModel")
     return try localLlmStatus()
   }
 
@@ -3940,6 +4795,18 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
 /// captures the main display as JPEG on demand; CGEvent injects mouse, wheel and
 /// keyboard input. The Companion is the only caller and authenticates the paired
 /// phone before proxying here, so this never listens beyond 127.0.0.1.
+private func handoffPerformOnMainSync<T>(_ block: () -> T) -> T {
+  if Thread.isMainThread { return block() }
+  return DispatchQueue.main.sync(execute: block)
+}
+
+private func handoffOpenOnMacSync(_ url: URL) -> String {
+  return handoffPerformOnMainSync {
+    guard NSWorkspace.shared.urlForApplication(toOpen: url) != nil else { return "no_app" }
+    return NSWorkspace.shared.open(url) ? "opened" : "no_app"
+  }
+}
+
 final class MozeDesktopServer {
   private struct Request {
     let method: String
@@ -3954,6 +4821,7 @@ final class MozeDesktopServer {
     let queue: DispatchQueue
     var busy = false
     var pendingH264: [Data] = []
+    var pendingH264Bytes = 0
     var drainingH264 = false
     var closed = false
     var needsKeyframe = true
@@ -4097,8 +4965,8 @@ final class MozeDesktopServer {
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
-      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
+      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.85))
       let bytesPerSecLimit = max(bitrate / 4, 2_000_000)
@@ -4130,8 +4998,17 @@ final class MozeDesktopServer {
   private var filterAt = Date.distantPast
   private var sequence = 0
   private var mouseDown = false
+  private var heldMouseButton: CGMouseButton?
+  private var inputSession: String?
+  private var lastInputAt = Date.distantPast
   private var hostShowsCursor = true
   private var lastMouseLocation: CGPoint?
+  private let handoffStore: MozeHandoffReceiptStore
+  private let handoffActiveLock = NSLock()
+  private var activeHandoffUploads = Set<String>()
+  private var workspaceObservers: [NSObjectProtocol] = []
+  private var screenParametersObserver: NSObjectProtocol?
+  private var screenLockObserver: NSObjectProtocol?
   private let streamQueue = DispatchQueue(label: "app.moze.desktop.stream", qos: .userInteractive)
   private let encodeQueue = DispatchQueue(label: "app.moze.desktop.encode", qos: .userInteractive)
   private let h264Queue = DispatchQueue(label: "app.moze.desktop.h264", qos: .userInteractive)
@@ -4172,9 +5049,10 @@ final class MozeDesktopServer {
   private var lastSampleTick = 0.0
   private var samplingStill = false
 
-  init(port: UInt16, token: String) {
+  init(port: UInt16, token: String, handoffStore: MozeHandoffReceiptStore) {
     self.port = port
     self.token = token
+    self.handoffStore = handoffStore
   }
 
   func start() -> Bool {
@@ -4202,11 +5080,15 @@ final class MozeDesktopServer {
     running = true
     stateLock.unlock()
     Thread.detachNewThread { [weak self] in self?.acceptLoop() }
+    installInputGuards()
     startIdleTimer()
     return true
   }
 
   func stop() {
+    // Host fallback: a stopped server must never leave the mouse button down.
+    releaseHeldInput(reason: "server stopped")
+    removeInputGuards()
     stateLock.lock()
     let fd = listenFD
     listenFD = -1
@@ -4217,6 +5099,81 @@ final class MozeDesktopServer {
     idleTimer = nil
     closeAllStreamSubscribers()
     stopStream()
+  }
+
+  private func installInputGuards() {
+    if !workspaceObservers.isEmpty || screenLockObserver != nil || screenParametersObserver != nil { return }
+    let center = NSWorkspace.shared.notificationCenter
+    let names: [Notification.Name] = [
+      NSWorkspace.willSleepNotification,
+      NSWorkspace.screensDidSleepNotification,
+      NSWorkspace.sessionDidResignActiveNotification,
+    ]
+    for name in names {
+      let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+        self?.releaseHeldInput(reason: "workspace changed")
+      }
+      workspaceObservers.append(token)
+    }
+    // Screen-parameter changes are posted by NSApplication on the default center, not by NSWorkspace.
+    screenParametersObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil
+    ) { [weak self] _ in
+      self?.releaseHeldInput(reason: "screen parameters changed")
+    }
+    screenLockObserver = DistributedNotificationCenter.default().addObserver(
+      forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: nil
+    ) { [weak self] _ in
+      self?.releaseHeldInput(reason: "screen locked")
+    }
+  }
+
+  private func removeInputGuards() {
+    let center = NSWorkspace.shared.notificationCenter
+    for token in workspaceObservers { center.removeObserver(token) }
+    workspaceObservers.removeAll()
+    if let token = screenParametersObserver {
+      NotificationCenter.default.removeObserver(token)
+      screenParametersObserver = nil
+    }
+    if let token = screenLockObserver {
+      DistributedNotificationCenter.default().removeObserver(token)
+      screenLockObserver = nil
+    }
+  }
+
+  private func releaseHeldInput(reason: String) {
+    inputLock.lock()
+    defer { inputLock.unlock() }
+    releaseHeldInputLocked(reason: reason)
+  }
+
+  private func releaseHeldInputLocked(reason: String) {
+    guard mouseDown else {
+      heldMouseButton = nil
+      return
+    }
+    let button = heldMouseButton ?? .left
+    let location = lastMouseLocation ?? CGEvent(source: nil)?.location ?? CGPoint.zero
+    let source = CGEventSource(stateID: .hidSystemState)
+    let type: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+    if let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button) {
+      event.post(tap: .cghidEventTap)
+    }
+    mouseDown = false
+    heldMouseButton = nil
+    lastMouseLocation = location
+    NSLog("[MozeMac] released held mouse input (%@)", reason)
+  }
+
+  /// Fallback used when the phone vanishes without sending an explicit release.
+  @discardableResult
+  private func releaseStaleHeldInput(maxIdle: TimeInterval) -> Bool {
+    inputLock.lock()
+    defer { inputLock.unlock() }
+    guard mouseDown, Date().timeIntervalSince(lastInputAt) >= maxIdle else { return false }
+    releaseHeldInputLocked(reason: "input idle")
+    return true
   }
 
   private func closeAllStreamSubscribers() {
@@ -4234,6 +5191,11 @@ final class MozeDesktopServer {
   func info() -> [String: Any] {
     stateLock.lock(); let isRunning = running; stateLock.unlock()
     let bounds = CGDisplayBounds(lastDisplay?.displayID ?? CGMainDisplayID())
+    let picture = CGPreflightScreenCaptureAccess()
+    let control = AXIsProcessTrusted()
+    let reportedHome = MozeInstanceScope.isQaIsolated()
+      ? ((try? MozeInstanceScope.dataDirectory(environment: ProcessInfo.processInfo.environment)) ?? "")
+      : NSHomeDirectory()
     return [
       "ok": true,
       "available": true,
@@ -4241,18 +5203,29 @@ final class MozeDesktopServer {
       "port": Int(port),
       "running": isRunning,
       "streaming": streamRunning(),
-      "screenRecording": CGPreflightScreenCaptureAccess(),
-      "accessibility": AXIsProcessTrusted(),
+      "screenRecording": picture,
+      "accessibility": control,
+      "controlAvailable": control,
+      "capabilities": ["picture": picture, "control": control, "upload": true] as [String: Any],
       "width": Int(bounds.width.rounded()),
       "height": Int(bounds.height.rounded()),
       "pixelWidth": lastDisplay?.width ?? 0,
       "pixelHeight": lastDisplay?.height ?? 0,
-      "home": NSHomeDirectory(),
+      "home": reportedHome,
       "startedAt": Int(startedAt.timeIntervalSince1970 * 1000),
     ]
   }
 
   func requestPermissions() -> [String: Any] {
+    if MozeInstanceScope.isQaIsolated() {
+      return [
+        "ok": false,
+        "screenRecording": CGPreflightScreenCaptureAccess(),
+        "accessibility": AXIsProcessTrusted(),
+        "restartRequired": false,
+        "hint": "QA 隔离模式不触发系统权限弹窗或打开系统设置。",
+      ]
+    }
     var screen = CGPreflightScreenCaptureAccess()
     var accessibility = false
     DispatchQueue.main.async {
@@ -4347,7 +5320,7 @@ final class MozeDesktopServer {
       headers[name] = value
     }
     let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-    let limit = parts[1] == "/upload" ? 384 * 1024 : 64 * 1024
+    let limit = parts[1] == "/upload" ? 384 * 1024 : parts[1] == "/delegate" ? 512 * 1024 : 64 * 1024
     guard contentLength >= 0 && contentLength <= limit else { return nil }
     while rest.count < contentLength {
       let count = recv(client, &buffer, buffer.count, 0)
@@ -4420,7 +5393,7 @@ final class MozeDesktopServer {
         ])
         return false
       }
-      let requestedWidth = max(640, min(2_560, Int(request.query["maxWidth"] ?? request.query["width"] ?? "") ?? 2_560))
+      let requestedWidth = max(640, min(3_840, Int(request.query["maxWidth"] ?? request.query["width"] ?? "") ?? 2_560))
       let requestedFps = max(15, min(60, Int(request.query["fps"] ?? "") ?? 60))
       let requestedBitrate = max(1_000_000, min(20_000_000, Int(request.query["bitrate"] ?? "") ?? 10_000_000))
       var noDelay: Int32 = 1
@@ -4457,7 +5430,7 @@ final class MozeDesktopServer {
         ])
         return false
       }
-      let requestedWidth = max(480, min(2_560, Int(request.query["maxWidth"] ?? "") ?? 1_280))
+      let requestedWidth = max(480, min(3_840, Int(request.query["maxWidth"] ?? "") ?? 1_280))
       var zeroRecvTimeout = timeval(tv_sec: 0, tv_usec: 0)
       setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &zeroRecvTimeout, socklen_t(MemoryLayout<timeval>.size))
       var streamSendTimeout = timeval(tv_sec: 15, tv_usec: 0)
@@ -4499,7 +5472,7 @@ final class MozeDesktopServer {
       }
       return true
     case ("GET", "/frame"):
-      let maxWidth = max(320, min(2_560, Int(request.query["maxWidth"] ?? "") ?? 1_440))
+      let maxWidth = max(320, min(3_840, Int(request.query["maxWidth"] ?? "") ?? 1_440))
       let semaphore = DispatchSemaphore(value: 0)
       Task { [weak self] in
         guard let self else { return }
@@ -4517,11 +5490,79 @@ final class MozeDesktopServer {
         semaphore.signal()
       }
       _ = semaphore.wait(timeout: .now() + 15)
+    case ("POST", "/delegate"):
+      let delegateBody = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+      replyJSON(client, status: 200, MozeV070Host.shared.desktopDelegate(delegateBody))
+      return false
     case ("POST", "/upload"):
+      let object = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any]) ?? [:]
+      let action = object["action"] as? String ?? ""
+      if action == "verify" {
+        replyJSON(client, status: 200, verifyUploadReceipt(object))
+        return false
+      }
+      if action == "open" || action == "locate" {
+        replyJSON(client, status: 200, performHandoffFileAction(action, object))
+        return false
+      }
+      if action == "finish" {
+        guard let id = object["id"] as? String, MozeHandoffReceiptStore.validUploadId(id) else {
+          replyJSON(client, status: 400, ["ok": false, "error": "missing upload id"])
+          return false
+        }
+        let plannedSize = (object["offset"] as? NSNumber)?.int64Value
+        let plannedSha = object["sha256"] as? String
+        guard handoffStore.rememberExpectation(uploadId: id, size: plannedSize, sha256: plannedSha) else {
+          replyJSON(client, status: 500, ["ok": false, "error": "upload receipt store unavailable"])
+          return false
+        }
+      }
       do {
         let response = try fileReceiver.receive(request.body)
+        if action == "begin", response["ok"] as? Bool == true,
+           let uploadId = response["id"] as? String {
+          let rawTransfer = object["transferId"] as? String
+          let validTransfer = rawTransfer == nil || MozeHandoffReceiptStore.validTransferId(rawTransfer)
+          let requestedName = (object["name"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !validTransfer || !handoffStore.rememberAttempt(
+            uploadId: uploadId, transferId: rawTransfer, name: requestedName
+          ) {
+            _ = try? fileReceiver.receive(JSONSerialization.data(withJSONObject: ["action": "cancel", "id": uploadId]))
+            replyJSON(client, status: 500, ["ok": false, "error": "upload receipt store unavailable"])
+            return false
+          }
+          setHandoffActive(uploadId, true)
+        }
+        if action == "cancel", let id = object["id"] as? String {
+          setHandoffActive(id, false)
+        }
+        if action == "finish", let id = object["id"] as? String {
+          setHandoffActive(id, false)
+          if response["ok"] as? Bool == true, let savedName = response["name"] as? String {
+            let savedSize = (response["size"] as? NSNumber)?.int64Value ?? 0
+            let savedSha = response["sha256"] as? String ?? ""
+            let transferId = (object["transferId"] as? String) ?? handoffStore.transferId(forUploadId: id)
+            let requested = handoffStore.requestedName(forUploadId: id)
+            guard handoffStore.rememberReceipt(
+              uploadId: id, transferId: transferId, requestedName: requested,
+              savedName: savedName, size: savedSize, sha256: savedSha
+            ) else {
+              replyJSON(client, status: 500, ["ok": false, "error": "upload receipt could not be persisted"])
+              return false
+            }
+            var augmented = response
+            augmented["uploadId"] = id
+            if let transferId { augmented["transferId"] = transferId }
+            replyJSON(client, status: 200, augmented)
+            return false
+          }
+        }
         replyJSON(client, status: 200, response)
       } catch {
+        if action == "finish" || action == "cancel", let id = object["id"] as? String {
+          setHandoffActive(id, false)
+        }
         replyJSON(client, status: 400, ["ok": false, "error": error.localizedDescription])
       }
     case ("POST", "/input"):
@@ -4550,6 +5591,114 @@ final class MozeDesktopServer {
       replyJSON(client, status: 404, ["ok": false, "error": "no route: \(request.method) \(request.path)"])
     }
     return false
+  }
+
+  func activeHandoffUploadIds() -> Set<String> {
+    handoffActiveLock.lock()
+    defer { handoffActiveLock.unlock() }
+    return activeHandoffUploads
+  }
+
+  private func setHandoffActive(_ uploadId: String, _ active: Bool) {
+    handoffActiveLock.lock()
+    if active {
+      if activeHandoffUploads.count >= 16 {
+        activeHandoffUploads.removeAll()
+      }
+      activeHandoffUploads.insert(uploadId)
+    } else {
+      activeHandoffUploads.remove(uploadId)
+    }
+    handoffActiveLock.unlock()
+  }
+
+  /// Read-only verify response keyed by the original uploadId and/or tx id.
+  /// Legacy 506 clients also read `found`; malformed/missing mappings stay
+  /// honest instead of reporting the peer has no file.
+  private func verifyUploadReceipt(_ request: [String: Any]) -> [String: Any] {
+    let rawId = request["id"] as? String
+    let rawTransfer = request["transferId"] as? String
+    if (rawId != nil && !MozeHandoffReceiptStore.validUploadId(rawId)) ||
+       (rawTransfer != nil && !MozeHandoffReceiptStore.validTransferId(rawTransfer)) ||
+       (rawId == nil && rawTransfer == nil) {
+      return ["ok": false, "found": false, "status": "unable_to_verify"]
+    }
+    let resolution = handoffStore.resolve(
+      uploadId: rawId, transferId: rawTransfer,
+      activeUploads: activeHandoffUploadIds())
+    let status = handoffStore.verifyStatus(resolution)
+    if status == "found" {
+      var reply: [String: Any] = [
+        "ok": true, "found": true, "status": "found",
+        "name": resolution.name ?? "", "size": resolution.size ?? 0,
+        "sha256": resolution.sha256 ?? "", "folder": "Downloads/Moze",
+      ]
+      if let uploadId = resolution.uploadId { reply["uploadId"] = uploadId }
+      if let transferId = resolution.transferId { reply["transferId"] = transferId }
+      if let verifiedAt = resolution.verifiedAt { reply["verifiedAt"] = verifiedAt }
+      return reply
+    }
+    if status == "processing" || status == "not_found" {
+      var reply: [String: Any] = ["ok": true, "found": false, "status": status]
+      if let detail = resolution.detail { reply["reason"] = detail }
+      return reply
+    }
+    return ["ok": false, "found": false, "status": status]
+  }
+
+  /// User-triggered open/locate on the Mac. The Mac re-verifies its own
+  /// persisted receipt and disk identity; no path comes from the phone.
+  private func performHandoffFileAction(_ action: String, _ request: [String: Any]) -> [String: Any] {
+    let rawId = request["id"] as? String
+    let rawTransfer = request["transferId"] as? String
+    let expectedName = request["name"] as? String
+    let expectedSize = (request["size"] as? NSNumber)?.int64Value
+    let expectedSha = request["sha256"] as? String
+    guard (rawId == nil || MozeHandoffReceiptStore.validUploadId(rawId)),
+          (rawTransfer == nil || MozeHandoffReceiptStore.validTransferId(rawTransfer)),
+          let expectedName, MozeHandoffReceiptStore.safeName(expectedName),
+          let expectedSize, expectedSize >= 0, expectedSize <= MozeHandoffReceiptStore.maxPhoneToMacBytes,
+          expectedSha == nil || MozeHandoffReceiptStore.validSha256(expectedSha) else {
+      return ["ok": false, "status": "failed"]
+    }
+    if rawId == nil && rawTransfer == nil {
+      return ["ok": false, "status": "unable_to_verify"]
+    }
+    let resolution = handoffStore.resolve(
+      uploadId: rawId, transferId: rawTransfer, activeUploads: activeHandoffUploadIds(),
+      expectedName: expectedName, expectedSize: expectedSize, expectedSha: expectedSha)
+    guard resolution.status == "found", let fileURL = resolution.fileURL else {
+      let mapped: String
+      switch resolution.status {
+      case "moved", "replaced", "ambiguous", "missing", "unable_to_verify":
+        mapped = resolution.status
+      case "processing":
+        mapped = "failed"
+      default:
+        mapped = "missing"
+      }
+      return ["ok": false, "status": mapped]
+    }
+    let outcome: String
+    if action == "locate" {
+      handoffPerformOnMainSync { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+      outcome = "located"
+    } else {
+      outcome = handoffOpenOnMacSync(fileURL)
+    }
+    if outcome == "opened" || outcome == "located" {
+      var reply: [String: Any] = [
+        "ok": true, "status": outcome,
+        "name": resolution.name ?? expectedName,
+        "size": resolution.size ?? expectedSize,
+        "sha256": resolution.sha256 ?? "",
+        "folder": "Downloads/Moze",
+      ]
+      if let uploadId = resolution.uploadId { reply["uploadId"] = uploadId }
+      if let transferId = resolution.transferId { reply["transferId"] = transferId }
+      return reply
+    }
+    return ["ok": false, "status": outcome]
   }
 
   private func errorCode(_ error: Error) -> String {
@@ -4583,8 +5732,10 @@ final class MozeDesktopServer {
       }
       // An idle connection is not proof of a fresh capture.
       if hasStream && hasClients { self.refreshStationaryCapture() }
+      self.releaseStaleHeldInput(maxIdle: 30)
       if hasStream && !hasClients && idle > 30 {
         self.stopStream()
+        self.releaseHeldInput(reason: "stream idle")
       }
     }
     timer.resume()
@@ -4638,10 +5789,10 @@ final class MozeDesktopServer {
     withCaptureLock { lastFrameRequest = Date() }
   }
 
-  private func startStreamIfNeeded(maxWidth: Int = 2_560, fps: Int = 60, bitrate: Int = 10_000_000, forceRestart: Bool = false) async {
-    let boundedWidth = max(480, min(2_560, maxWidth))
+  private func startStreamIfNeeded(maxWidth: Int = 2_560, fps: Int = 60, bitrate: Int = 16_000_000, forceRestart: Bool = false) async {
+    let boundedWidth = max(480, min(3_840, maxWidth))
     let boundedFps = max(15, min(60, fps))
-    let boundedBitrate = max(1_000_000, min(20_000_000, bitrate))
+    let boundedBitrate = max(1_000_000, min(45_000_000, bitrate))
     let (shouldAbort, previous) = withCaptureLock { () -> (Bool, SCStream?) in
       let needsRestart = forceRestart || (stream != nil && (abs(streamMaxWidth - boundedWidth) > 120 || streamFps != boundedFps))
       if (stream != nil && !needsRestart) || streamStarting {
@@ -4683,8 +5834,8 @@ final class MozeDesktopServer {
         configuration.ignoreShadowsSingleWindow = true
       }
       configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-      configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(boundedFps))
-      configuration.queueDepth = 5
+      configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(boundedFps * 2))
+      configuration.queueDepth = 8
       configuration.capturesAudio = false
       let output = FrameOutput { [weak self] source, buffer in self?.handleSampleBuffer(buffer, source: source, width: width, height: height) }
       let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
@@ -4777,13 +5928,21 @@ final class MozeDesktopServer {
         if !isKeyframe { return false }
         subscriber.needsKeyframe = false
       }
-      if subscriber.pendingH264.count >= 4 {
+      if isKeyframe {
         subscriber.pendingH264.removeAll()
-        subscriber.needsKeyframe = true
-        forceNextKeyframe = true
+        subscriber.pendingH264Bytes = 0
+      } else if subscriber.pendingH264.count >= 48 ||
+                  subscriber.pendingH264Bytes + packet.count > 4 * 1024 * 1024 {
+        subscriber.pendingH264.removeAll()
+        subscriber.pendingH264Bytes = 0
+        if !subscriber.needsKeyframe {
+          subscriber.needsKeyframe = true
+          forceNextKeyframe = true
+        }
         return false
       }
       subscriber.pendingH264.append(packet)
+      subscriber.pendingH264Bytes += packet.count
       if subscriber.drainingH264 { return false }
       subscriber.drainingH264 = true
       return true
@@ -4797,13 +5956,16 @@ final class MozeDesktopServer {
             subscriber.drainingH264 = false
             return nil
           }
-          return subscriber.pendingH264.removeFirst()
+          let head = subscriber.pendingH264.removeFirst()
+          subscriber.pendingH264Bytes = max(0, subscriber.pendingH264Bytes - head.count)
+          return head
         }
         guard let nextPacket else { return }
         let ok = self.sendAll(subscriber.fd, nextPacket)
         if !ok {
           self.withCaptureLock {
             subscriber.pendingH264.removeAll()
+            subscriber.pendingH264Bytes = 0
             subscriber.drainingH264 = false
             subscriber.closed = true
             self.h264Subscribers.removeValue(forKey: subscriber.fd)
@@ -5194,10 +6356,10 @@ final class MozeDesktopServer {
     let scale = retinaW / sourceW
     var width = max(2, Int((sourceW * scale).rounded()))
     var height = max(2, Int((sourceH * scale).rounded()))
-    if height > 2_560 {
-      let down = 2_560.0 / Double(height)
+    if height > 4_320 {
+      let down = 4_320.0 / Double(height)
       width = max(2, Int((Double(width) * down).rounded()))
-      height = 2_560
+      height = 4_320
     }
     if width % 2 == 1 { width += 1 }
     if height % 2 == 1 { height += 1 }
@@ -5424,21 +6586,67 @@ final class MozeDesktopServer {
   }
 
   private func apply(events: [[String: Any]]) -> [String: Any] {
-    guard AXIsProcessTrusted() else {
-      return ["ok": false, "code": "accessibility_denied", "error": "Mac 还没有授予辅助功能权限"]
+    var actions: [[String: Any]] = []
+    var requestedSession: String?
+    var releases: [[String: Any]] = []
+    for event in events {
+      let type = event["type"] as? String ?? ""
+      if type == "control" {
+        // Session/generation fence: metadata is not counted as an action.
+        if let session = event["session"] as? String, !session.isEmpty, session.count <= 128 {
+          requestedSession = session
+        }
+        continue
+      }
+      if type == "release" {
+        releases.append(event)
+        continue
+      }
+      actions.append(event)
     }
     inputLock.lock()
     defer { inputLock.unlock() }
-    if events.count == 1, let event = events.first, event["type"] as? String == "openEditor" {
+    if let requestedSession = requestedSession, requestedSession != inputSession {
+      // A reconnected phone starts a fresh session. Never carry a held button
+      // from the previous session into it.
+      releaseHeldInputLocked(reason: "new input session")
+      inputSession = requestedSession
+    }
+    // A release from an old session arriving after a reconnect must not lift a
+    // button held by the newer session. Releases without a session keep the
+    // legacy behavior so an explicit stop still frees a held button.
+    let releaseRequested = releases.contains { event in
+      guard let session = event["session"] as? String, !session.isEmpty else { return true }
+      return inputSession == nil || session == inputSession
+    }
+    if releaseRequested {
+      releaseHeldInputLocked(reason: "client release")
+    }
+    if actions.isEmpty {
+      return ["ok": true, "applied": 0, "accessibility": AXIsProcessTrusted()]
+    }
+    guard AXIsProcessTrusted() else {
+      return ["ok": false, "code": "accessibility_denied", "error": "Mac 还没有授予辅助功能权限"]
+    }
+    lastInputAt = Date()
+    if actions.count == 1, let event = actions.first, event["type"] as? String == "readEditor" {
+      guard let snapshot = editor.snapshot(event) else { return ["ok": true, "applied": 0] }
+      return ["ok": true, "applied": 1, "editor": snapshot, "inputSeq": editor.currentSeq]
+    }
+    if actions.count == 1, let event = actions.first, event["type"] as? String == "openEditor" {
       let field = MozeAXTarget(expectedPID: withCaptureLock { activeWindowId == nil ? nil : activeWindowPid })
       let automatic = event["auto"] as? Bool == true
       if automatic && point(event).map({ field?.hit($0) == true }) != true {
         return ["ok": true, "applied": 1, "editor": ["mode": "unavailable"]]
       }
-      return ["ok": true, "applied": 1, "editor": editor.open(field, automatic: automatic)]
+      return ["ok": true, "applied": 1, "editor": editor.open(field, automatic: automatic), "inputSeq": editor.currentSeq]
     }
     var applied = 0
-    for event in events {
+    for event in actions {
+      // Direct release fences carry an explicit session; never let an old
+      // session's mouse-up lift a button held by the newer session.
+      if let session = event["session"] as? String, !session.isEmpty,
+         let current = inputSession, session != current { continue }
       let type = event["type"] as? String ?? ""
       if event["target"] != nil && type != "edit" && !editor.accepts(event) { continue }
       switch type {
@@ -5461,7 +6669,7 @@ final class MozeDesktopServer {
         break
       }
     }
-    return ["ok": true, "applied": applied, "accessibility": true, "cursor": currentCursorShape()]
+    return ["ok": true, "applied": applied, "accessibility": true, "cursor": currentCursorShape(), "inputSeq": editor.currentSeq]
   }
 
   private func displayBounds() -> CGRect {
@@ -5598,9 +6806,24 @@ final class MozeDesktopServer {
   }
 
   private func applyMouse(_ event: [String: Any]) -> Bool {
-    guard let location = point(event) else { return false }
     let action = event["action"] as? String ?? "move"
     let buttonName = event["button"] as? String ?? "left"
+    // A revocation release may omit coordinates: lift the button wherever the
+    // last held drag ended instead of rejecting the release.
+    if action == "up" && (event["x"] == nil || event["y"] == nil) {
+      let location = lastMouseLocation ?? CGEvent(source: nil)?.location ?? CGPoint.zero
+      let button: CGMouseButton = buttonName == "right" ? .right : .left
+      let source = CGEventSource(stateID: .hidSystemState)
+      let type: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+      if let up = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: location, mouseButton: button) {
+        up.post(tap: .cghidEventTap)
+      }
+      mouseDown = false
+      heldMouseButton = nil
+      lastMouseLocation = location
+      return true
+    }
+    guard let location = point(event) else { return false }
     let button: CGMouseButton = buttonName == "right" ? .right : .left
     let clickCount = Int64(max(1, min(3, (event["clickCount"] as? NSNumber)?.intValue ?? 1)))
     if action == "down" || action == "click" || (action == "drag" && !mouseDown) {
@@ -5628,9 +6851,11 @@ final class MozeDesktopServer {
       usleep(18_000)
       post(button == .right ? .rightMouseDown : .leftMouseDown)
       mouseDown = true
+      heldMouseButton = button
     case "up":
       post(button == .right ? .rightMouseUp : .leftMouseUp)
       mouseDown = false
+      heldMouseButton = nil
       syncActiveWindowRectIfMoved()
     case "click":
       post(.mouseMoved)
@@ -5641,12 +6866,14 @@ final class MozeDesktopServer {
         post(upType, clickState: i)
       }
       mouseDown = false
+      heldMouseButton = nil
     case "drag":
       if !mouseDown {
         post(.mouseMoved)
         usleep(18_000)
         post(button == .right ? .rightMouseDown : .leftMouseDown)
         mouseDown = true
+        heldMouseButton = button
       }
       post(button == .right ? .rightMouseDragged : .leftMouseDragged)
       syncActiveWindowRectIfMoved()
@@ -5695,18 +6922,139 @@ final class MozeDesktopServer {
     return true
   }
 
+  private static let asciiKeyMap: [Character: (CGKeyCode, Bool)] = [
+      "a": (0, false),
+      "b": (11, false),
+      "c": (8, false),
+      "d": (2, false),
+      "e": (14, false),
+      "f": (3, false),
+      "g": (5, false),
+      "h": (4, false),
+      "i": (34, false),
+      "j": (38, false),
+      "k": (40, false),
+      "l": (37, false),
+      "m": (46, false),
+      "n": (45, false),
+      "o": (31, false),
+      "p": (35, false),
+      "q": (12, false),
+      "r": (15, false),
+      "s": (1, false),
+      "t": (17, false),
+      "u": (32, false),
+      "v": (9, false),
+      "w": (13, false),
+      "x": (7, false),
+      "y": (16, false),
+      "z": (6, false),
+      "0": (29, false),
+      "1": (18, false),
+      "2": (19, false),
+      "3": (20, false),
+      "4": (21, false),
+      "5": (23, false),
+      "6": (22, false),
+      "7": (26, false),
+      "8": (28, false),
+      "9": (25, false),
+      "A": (0, true),
+      "B": (11, true),
+      "C": (8, true),
+      "D": (2, true),
+      "E": (14, true),
+      "F": (3, true),
+      "G": (5, true),
+      "H": (4, true),
+      "I": (34, true),
+      "J": (38, true),
+      "K": (40, true),
+      "L": (37, true),
+      "M": (46, true),
+      "N": (45, true),
+      "O": (31, true),
+      "P": (35, true),
+      "Q": (12, true),
+      "R": (15, true),
+      "S": (1, true),
+      "T": (17, true),
+      "U": (32, true),
+      "V": (9, true),
+      "W": (13, true),
+      "X": (7, true),
+      "Y": (16, true),
+      "Z": (6, true),
+      " ": (49, false),
+      "-": (27, false),
+      "=": (24, false),
+      "[": (33, false),
+      "]": (30, false),
+      ",": (43, false),
+      ".": (47, false),
+      "/": (44, false),
+      ";": (41, false),
+      "'": (39, false),
+      "\\": (42, false),
+      "`": (50, false),
+      "!": (18, true),
+      "@": (19, true),
+      "#": (20, true),
+      "$": (21, true),
+      "%": (23, true),
+      "^": (22, true),
+      "&": (26, true),
+      "*": (28, true),
+      "(": (25, true),
+      ")": (29, true),
+      "_": (27, true),
+      "+": (24, true),
+      "{": (33, true),
+      "}": (30, true),
+      "|": (42, true),
+      ":": (41, true),
+      "\"": (39, true),
+      "<": (43, true),
+      ">": (47, true),
+      "?": (44, true),
+      "~": (50, true)
+  ]
+
   private func applyText(_ text: String, guarded: Bool) -> Bool {
     if text.utf16.count > 20 { return applyPaste(text, guarded: guarded) }
     if !guarded { ensureActiveWindowFrontmost() }
     let utf16 = Array(text.utf16)
     guard !utf16.isEmpty else { return false }
-    let down = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: 0, keyDown: true)
-    utf16.withUnsafeBufferPointer { buffer in
-      down?.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+    if text.unicodeScalars.contains(where: { $0.value > 0x7F }) && utf16.count >= 4 {
+      return applyPaste(text, guarded: guarded)
     }
-    down?.post(tap: .cghidEventTap)
-    let up = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: 0, keyDown: false)
-    up?.post(tap: .cghidEventTap)
+    if utf16.count == 1, let scalar = text.unicodeScalars.first,
+       let entry = Self.asciiKeyMap[Character(String(scalar))] {
+      let source = CGEventSource(stateID: .hidSystemState)
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: entry.0, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: entry.0, keyDown: false) else { return false }
+      let flags: CGEventFlags = entry.1 ? [.maskShift] : []
+      down.flags = flags
+      up.flags = flags
+      down.post(tap: .cghidEventTap)
+      up.post(tap: .cghidEventTap)
+      return true
+    }
+    let source = CGEventSource(stateID: .hidSystemState)
+    var index = 0
+    while index < utf16.count {
+      let end = min(utf16.count, index + 8)
+      let chunk = Array(utf16[index..<end])
+      guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return false }
+      chunk.withUnsafeBufferPointer { buffer in
+        down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+      }
+      if index > 0 { usleep(4000) }
+      down.post(tap: .cghidEventTap)
+      up.post(tap: .cghidEventTap)
+      index = end
+    }
     return true
   }
 
@@ -5764,6 +7112,13 @@ final class MozeDesktopServer {
   /// Runs one shell command for the paired phone's assistant. Output is capped;
   /// the process runs as this user, without sudo.
   private func runCommand(_ command: String, seconds: Int) async -> [String: Any] {
+    if MozeInstanceScope.isQaIsolated() {
+      // QA must never inherit the host's /opt/homebrew PATH or launch a real
+      // shell for a synthetic persona. Remote-command acceptance is out of
+      // scope for the credential-isolation fixture.
+      return ["status": "failed", "isError": true, "exitCode": -1, "stopped": false,
+              "output": "QA isolation disables command execution"]
+    }
     let temporary = FileManager.default.temporaryDirectory
       .appendingPathComponent("moze-exec-\(UUID().uuidString).log")
     FileManager.default.createFile(atPath: temporary.path, contents: nil)
@@ -5870,9 +7225,2864 @@ final class MozeDesktopServer {
 
 // BEGIN MOZE 404 NATIVE CHAT DROP
 extension MozeFrontendBridge {
+  private func stageV070IntakeCopy(_ source: URL, prefix: String) throws -> [String: Any] {
+    let accessed = source.startAccessingSecurityScopedResource()
+    defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+    let data = try Data(contentsOf: source, options: .mappedIfSafe)
+    guard !data.isEmpty, data.count <= 120 * 1024 * 1024 else {
+      throw Self.error("文件为空或超过 120 MB")
+    }
+    let support = try supportDirectory()
+    let dir = support.appendingPathComponent(
+      "v070_inbox/\(prefix)_\(UUID().uuidString.prefix(8))", isDirectory: true
+    )
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let leaf = safeLeaf(source.lastPathComponent)
+    let target = dir.appendingPathComponent(leaf)
+    try data.write(to: target, options: .atomic)
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    let mime = UTType(filenameExtension: source.pathExtension)?.preferredMIMEType
+      ?? "application/octet-stream"
+    return [
+      "path": target.path, "name": target.lastPathComponent, "mime": mime,
+      "bytes": data.count, "sha256": digest, "sourceUri": source.absoluteString,
+    ]
+  }
+
+  private func emitV070LocalIntake(staged: [[String: Any]], source: String) {
+    guard !staged.isEmpty else { return }
+    let now = Date()
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+    let tz = TimeZone.current.secondsFromGMT(for: now) / 60
+    let event: [String: Any] = [
+      "eventId": "\(source)_\(UUID().uuidString.prefix(12))",
+      "receivedAtMs": nowMs, "tzOffsetMinutes": tz,
+      "text": "", "subject": "", "files": staged, "platform": "macos",
+      "source": source,
+    ]
+    MozeV070Host.shared.emit(["type": "share", "event": event])
+  }
+
   // Only a validated AppKit drop can mint this private temporary snapshot.
   func attachConfirmedChatFile(_ snapshot: ConfirmedChatDropFile) throws -> [String: Any] {
-    try upload(url: snapshot.url)
+    let staged = try? stageV070IntakeCopy(snapshot.url, prefix: "drop")
+    do {
+      var result = try upload(url: snapshot.url)
+      if let staged {
+        result["localPath"] = staged["path"]
+        result["sha256"] = staged["sha256"]
+        result["bytes"] = staged["bytes"]
+      }
+      return result
+    } catch {
+      if let staged {
+        emitV070LocalIntake(staged: [staged], source: "drop")
+      }
+      throw error
+    }
   }
 }
 // END MOZE 404 NATIVE CHAT DROP
+
+// MARK: - Moze 0.6.0 (600) F4 / F5 / F6 / D11 & Launch Queue
+extension MozeFrontendBridge {
+  private func v060ScopeDigest(_ workspace: String) throws -> String {
+    let clean = workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "local" : workspace.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard clean.range(of: #"^(local|mac:[A-Za-z0-9_-]{1,80})$"#, options: .regularExpression) != nil else {
+      throw Self.error("Invalid workspace scope")
+    }
+    let digest = SHA256.hash(data: Data(clean.utf8))
+    return digest.map { String(format: "%02x", $0) }.joined().prefix(24).description
+  }
+
+  private func v060DocsFile(_ workspace: String) throws -> URL {
+    let dir = try supportDirectory().appendingPathComponent("moze_docs", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.appendingPathComponent("\(try v060ScopeDigest(workspace)).json")
+  }
+
+  private func v060ReadEditableDocs(_ workspace: String) throws -> [String: Any] {
+    let file = try v060DocsFile(workspace)
+    guard FileManager.default.fileExists(atPath: file.path),
+          let data = try? Data(contentsOf: file),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return ["schemaVersion": 1, "revision": 0, "docs": []]
+    }
+    return [
+      "schemaVersion": obj["schemaVersion"] as? Int ?? 1,
+      "revision": (obj["revision"] as? NSNumber)?.intValue ?? 0,
+      "docs": obj["docs"] as? [[String: Any]] ?? [],
+    ]
+  }
+
+  private func v060WriteEditableDocs(_ args: [String: Any]) throws -> [String: Any] {
+    let workspace = args["workspace"] as? String ?? "local"
+    let expectedRev = (args["expectedRevision"] as? NSNumber)?.intValue ?? 0
+    let payloadJson = args["payloadJson"] as? String ?? ""
+    guard let payloadData = payloadJson.data(using: .utf8),
+          var parsed = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+      throw Self.error("Invalid document store JSON")
+    }
+    let file = try v060DocsFile(workspace)
+    let current = try v060ReadEditableDocs(workspace)
+    let currentRev = (current["revision"] as? NSNumber)?.intValue ?? 0
+    if expectedRev != currentRev {
+      return ["ok": false, "status": "revision_conflict", "diskState": current]
+    }
+    let nextRev = currentRev + 1
+    parsed["schemaVersion"] = 1
+    parsed["revision"] = nextRev
+    let encoded = try JSONSerialization.data(withJSONObject: parsed, options: [.sortedKeys])
+    macLaunchLock.lock()
+    defer { macLaunchLock.unlock() }
+    let latest = try v060ReadEditableDocs(workspace)
+    let latestRev = (latest["revision"] as? NSNumber)?.intValue ?? 0
+    if expectedRev != latestRev {
+      return ["ok": false, "status": "revision_conflict", "diskState": latest]
+    }
+    var updated = parsed
+    updated["schemaVersion"] = 1
+    updated["revision"] = latestRev + 1
+    let finalData = try JSONSerialization.data(withJSONObject: updated, options: [.sortedKeys])
+    do {
+      try finalData.write(to: file, options: .atomic)
+    } catch let err as NSError {
+      if err.domain == NSCocoaErrorDomain && err.code == NSFileWriteOutOfSpaceError ||
+         (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOSPC)) {
+        return ["ok": false, "status": "disk_full", "error": "disk_full"]
+      }
+      throw err
+    }
+    return ["ok": true, "status": "saved", "revision": latestRev + 1]
+  }
+
+  private func v060ExportEditableDocument(_ args: [String: Any]) throws -> [String: Any] {
+    let title = args["title"] as? String ?? "document"
+    let format = args["format"] as? String == "txt" ? "txt" : "md"
+    let content = args["content"] as? String ?? ""
+    let suggested = (args["suggestedFileName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let allowOverwrite = args["allowOverwrite"] as? Bool == true
+    let openAfterExport = args["openAfterExport"] as? Bool == true
+
+    let rawStem = (suggested.isEmpty ? title : suggested)
+      .replacingOccurrences(of: #"[/\\\x00-\x1f\x7f]"#, with: "_", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleaned = rawStem.hasPrefix(".") ? String(rawStem.dropFirst()) : rawStem
+    let baseName = cleaned.isEmpty ? "document" : String(cleaned.prefix(120))
+    let fileName = baseName.lowercased().hasSuffix(".\(format)") ? baseName : "\(baseName).\(format)"
+
+    let exportsDir = try supportDirectory().appendingPathComponent("exports/moze_docs", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportsDir, withIntermediateDirectories: true)
+    let target = exportsDir.appendingPathComponent(fileName)
+    let data = Data(content.utf8)
+
+    let suggestAlternative: () -> String = {
+      let ext = target.pathExtension
+      let stem = target.deletingPathExtension().lastPathComponent
+      for i in 1...999 {
+        let candidate = "\(stem) (\(i)).\(ext)"
+        if !FileManager.default.fileExists(atPath: exportsDir.appendingPathComponent(candidate).path) {
+          return candidate
+        }
+      }
+      return "\(stem)-\(Int(Date().timeIntervalSince1970)).\(ext)"
+    }
+
+    if !allowOverwrite {
+      // Atomic exclusive create (O_CREAT | O_EXCL | O_NOFOLLOW) prevents TOCTOU overwrite.
+      let fd = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+      if fd < 0 {
+        let code = errno
+        if code == EEXIST {
+          return ["ok": false, "status": "file_exists", "fileName": fileName, "suggestedAlternative": suggestAlternative()]
+        }
+        if code == ENOSPC {
+          return ["ok": false, "status": "disk_full", "error": "disk_full"]
+        }
+        throw Self.error("Export failed (errno \(code))")
+      }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+      do {
+        try handle.write(contentsOf: data)
+        fsync(fd)
+      } catch let err as NSError {
+        try? FileManager.default.removeItem(at: target)
+        if err.domain == NSCocoaErrorDomain && err.code == NSFileWriteOutOfSpaceError ||
+           (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOSPC)) {
+          return ["ok": false, "status": "disk_full", "error": "disk_full"]
+        }
+        throw err
+      }
+    } else {
+      do {
+        try data.write(to: target, options: .atomic)
+      } catch let err as NSError {
+        if err.domain == NSCocoaErrorDomain && err.code == NSFileWriteOutOfSpaceError ||
+           (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOSPC)) {
+          return ["ok": false, "status": "disk_full", "error": "disk_full"]
+        }
+        throw err
+      }
+    }
+    if openAfterExport {
+      DispatchQueue.main.async {
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+      }
+    }
+    return ["ok": true, "status": "exported", "fileName": target.lastPathComponent, "bytes": data.count]
+  }
+
+  private func v060OfferContinuationHandoff(_ args: [String: Any]) throws -> [String: Any] {
+    try companionControlRequest("POST", "/handoff/offer-to-phone", body: args)
+  }
+
+  private func v060ListContinuationHandoffs(_ args: [String: Any]) throws -> [String: Any] {
+    if let deviceId = (args["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !deviceId.isEmpty, Self.validPhoneWorkspaceID(deviceId) {
+      return try companionControlRequest("GET", "/handoff/inbox?deviceId=\(safe(deviceId))")
+    }
+    return try companionControlRequest("GET", "/handoff/inbox")
+  }
+
+  private func v060RespondContinuationHandoff(_ args: [String: Any]) throws -> [String: Any] {
+    let handoffId = try key(args["handoffId"])
+    let decision = args["decision"] as? String ?? ""
+    return try companionControlRequest("POST", "/handoff/\(handoffId)/respond", body: ["decision": decision])
+  }
+
+  private func v060VerifyContinuationHandoff(_ args: [String: Any]) throws -> [String: Any] {
+    let handoffId = try key(args["handoffId"])
+    var res = try companionControlRequest("GET", "/handoff/\(handoffId)/status")
+    res["ok"] = true
+    return res
+  }
+
+  private func v060RevokeContinuationHandoff(_ args: [String: Any]) throws -> [String: Any] {
+    let handoffId = try key(args["handoffId"])
+    return try companionControlRequest("POST", "/handoff/\(handoffId)/revoke", body: [:])
+  }
+
+  private func v060ReminderPermissionState() -> [String: Any] {
+    if MozeInstanceScope.isQaIsolated() || Bundle.main.bundleURL.pathExtension != "app" || Bundle.main.bundleIdentifier == nil {
+      return ["granted": false, "exactAlarmAllowed": false, "platform": "macos", "reason": "qa_isolated_in_app_only"]
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var granted = false
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      granted = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 1.5)
+    return [
+      "granted": granted,
+      "exactAlarmAllowed": granted,
+      "platform": "macos",
+      "reason": granted ? NSNull() : "system_notifications_disabled",
+    ]
+  }
+
+  private func v060RemindersFile() throws -> URL {
+    let dir = try supportDirectory()
+    return dir.appendingPathComponent("moze_reminders.json")
+  }
+
+  private func v060ScheduleReminder(_ args: [String: Any]) throws -> [String: Any] {
+    let reminderId = try key(args["reminderId"])
+    let dueAtMs = (args["dueAtMs"] as? NSNumber)?.int64Value ?? 0
+    guard dueAtMs > 0 else { throw Self.error("Invalid dueAtMs") }
+    var items = (try? Data(contentsOf: v060RemindersFile()))
+      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+    items.removeAll { ($0["reminderId"] as? String) == reminderId }
+    items.append(args)
+    let data = try JSONSerialization.data(withJSONObject: items, options: [.sortedKeys])
+    try data.write(to: try v060RemindersFile(), options: .atomic)
+    v060ArmReminderTimer(reminderId: reminderId, dueAtMs: dueAtMs, args: args)
+    var state = v060ReminderPermissionState()
+    state["scheduled"] = true
+    state["reminderId"] = reminderId
+    return state
+  }
+
+  @discardableResult
+  private func v060CancelReminder(_ reminderIdRaw: String?) -> Bool {
+    guard let reminderId = reminderIdRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !reminderId.isEmpty else {
+      return false
+    }
+    macLaunchLock.lock()
+    macReminderTimers.removeValue(forKey: reminderId)?.cancel()
+    macLaunchLock.unlock()
+    if let file = try? v060RemindersFile(),
+       let data = try? Data(contentsOf: file),
+       var items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+      items.removeAll { ($0["reminderId"] as? String) == reminderId }
+      if let encoded = try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]) {
+        try? encoded.write(to: file, options: .atomic)
+      }
+    }
+    if !MozeInstanceScope.isQaIsolated(),
+       Bundle.main.bundleURL.pathExtension == "app",
+       Bundle.main.bundleIdentifier != nil {
+      UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["followup:\(reminderId)"])
+      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["followup:\(reminderId)"])
+    }
+    return true
+  }
+
+  private func v060SyncReminders(_ items: [[String: Any]]) throws -> [String: Any] {
+    let active = items.filter {
+      let status = $0["status"] as? String ?? ""
+      return status != "done" && status != "completed" && status != "cancelled"
+    }
+    let activeIds = Set(active.compactMap { $0["reminderId"] as? String })
+    macLaunchLock.lock()
+    let staleIds = macReminderTimers.keys.filter { !activeIds.contains($0) }
+    for id in staleIds { macReminderTimers.removeValue(forKey: id)?.cancel() }
+    macLaunchLock.unlock()
+    let data = try JSONSerialization.data(withJSONObject: active, options: [.sortedKeys])
+    try data.write(to: try v060RemindersFile(), options: .atomic)
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    for item in active {
+      if let id = item["reminderId"] as? String,
+         let due = (item["dueAtMs"] as? NSNumber)?.int64Value,
+         due > nowMs {
+        v060ArmReminderTimer(reminderId: id, dueAtMs: due, args: item)
+      }
+    }
+    var state = v060ReminderPermissionState()
+    state["synced"] = active.count
+    return state
+  }
+
+  private func v060ArmReminderTimer(reminderId: String, dueAtMs: Int64, args: [String: Any], storeFile: URL? = nil) {
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let delaySec = max(0.5, Double(dueAtMs - nowMs) / 1000.0)
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+    timer.schedule(deadline: .now() + delaySec)
+    timer.setEventHandler { [weak self] in
+      self?.v060OnReminderDue(reminderId: reminderId, dueAtMs: dueAtMs, args: args, storeFile: storeFile)
+    }
+    macLaunchLock.lock()
+    macReminderTimers.removeValue(forKey: reminderId)?.cancel()
+    macReminderTimers[reminderId] = timer
+    macLaunchLock.unlock()
+    timer.resume()
+
+    if !MozeInstanceScope.isQaIsolated(),
+       Bundle.main.bundleURL.pathExtension == "app",
+       Bundle.main.bundleIdentifier != nil {
+      let content = UNMutableNotificationContent()
+      if args["_v070"] as? Bool == true {
+        content.title = (args["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Moze 提醒"
+        content.body = (args["body"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "轻点打开查看安排"
+      } else {
+        content.title = "Follow-up reminder"
+        content.body = "Click to return to the linked item"
+      }
+      var info: [AnyHashable: Any] = ["reminderId": reminderId, "dueAtMs": dueAtMs]
+      for k in ["workspace", "deviceId", "botId", "groupId", "threadId", "messageId", "runId", "docId", "docVersionId"] {
+        if let v = args[k] as? String, !v.isEmpty { info[k] = v }
+      }
+      content.userInfo = info
+      let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delaySec, repeats: false)
+      let req = UNNotificationRequest(identifier: "followup:\(reminderId)", content: content, trigger: trigger)
+      UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+  }
+
+  private func v060OnReminderDue(reminderId: String, dueAtMs: Int64, args: [String: Any], storeFile: URL? = nil) {
+    macLaunchLock.lock()
+    macReminderTimers.removeValue(forKey: reminderId)
+    macLaunchLock.unlock()
+    // Ensure reminder was not cancelled before firing.
+    guard let file = storeFile ?? (try? v060RemindersFile()),
+          let data = try? Data(contentsOf: file),
+          let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+          items.contains(where: { ($0["reminderId"] as? String) == reminderId }) else {
+      return
+    }
+    if !MozeInstanceScope.isQaIsolated(),
+       Bundle.main.bundleURL.pathExtension == "app",
+       Bundle.main.bundleIdentifier != nil {
+      // System UNUserNotificationCenter handles banner presentation.
+      return
+    }
+    // In QA/in-app mode, stage event so notification/reminder click tests work deterministically.
+    var info: [AnyHashable: Any] = ["reminderId": reminderId, "dueAtMs": dueAtMs]
+    for k in ["workspace", "deviceId", "botId", "groupId", "threadId", "messageId", "runId", "docId", "docVersionId"] {
+      if let v = args[k] as? String, !v.isEmpty { info[k] = v }
+    }
+    handleNotificationLaunch(info)
+  }
+
+  func handleNotificationLaunch(_ userInfo: [AnyHashable: Any]) {
+    let reminderId = userInfo["reminderId"] as? String
+    let dueAtMs = (userInfo["dueAtMs"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
+    let eventId = reminderId.map { "rem_\($0)_\(dueAtMs)" } ?? UUID().uuidString
+    var payload: [String: Any] = [
+      "showWelcome": MozeDefaults.shared.bool(forKey: "moze.welcome.pending"),
+      "fromNotification": true,
+      "eventId": eventId,
+      "launchAtMs": Int64(Date().timeIntervalSince1970 * 1000),
+    ]
+    for k in ["workspace", "deviceId", "botId", "groupId", "threadId", "messageId", "turnId", "runId", "noticeId", "reminderId", "docId", "docVersionId"] {
+      if let v = userInfo[k] as? String, !v.isEmpty { payload[k] = v }
+    }
+    macLaunchLock.lock()
+    let alreadyConsumed = consumedMacLaunchIds.contains(eventId)
+    if !alreadyConsumed {
+      pendingMacLaunchEvent = payload
+    }
+    let ch = mainFrontendChannel
+    macLaunchLock.unlock()
+    if !alreadyConsumed, let ch {
+      DispatchQueue.main.async {
+        ch.invokeMethod("launchTargetChanged", arguments: payload)
+      }
+    }
+  }
+
+  private func currentMacLaunchTarget() -> [String: Any] {
+    macLaunchLock.lock()
+    let pending = pendingMacLaunchEvent
+    macLaunchLock.unlock()
+    if let pending { return pending }
+    return ["showWelcome": MozeDefaults.shared.bool(forKey: "moze.welcome.pending")]
+  }
+
+  private func consumeMacLaunchTarget(_ eventIdRaw: String?) -> Bool {
+    guard let eventId = eventIdRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !eventId.isEmpty else {
+      return false
+    }
+    macLaunchLock.lock()
+    defer { macLaunchLock.unlock() }
+    guard let pending = pendingMacLaunchEvent, (pending["eventId"] as? String) == eventId else {
+      return false
+    }
+    pendingMacLaunchEvent = nil
+    if !consumedMacLaunchIds.contains(eventId) {
+      consumedMacLaunchIds.append(eventId)
+      if consumedMacLaunchIds.count > 64 { consumedMacLaunchIds.removeFirst() }
+    }
+    return true
+  }
+
+  private static let v060CacheSubdir = "moze_rebuildable_cache"
+  private static let v060ActiveGraceSec: TimeInterval = 5.0
+
+  private func v060IsSymlink(_ url: URL) -> Bool {
+    var st = stat()
+    guard lstat(url.path, &st) == 0 else { return false }
+    return (st.st_mode & S_IFMT) == S_IFLNK
+  }
+
+  private func v060IsActiveTempName(_ name: String) -> Bool {
+    let low = name.lowercased()
+    return low.hasSuffix(".part") || low.hasSuffix(".tmp") || low.hasSuffix(".lock")
+  }
+
+  private func v060CombineStatus(_ a: String, _ b: String) -> String {
+    if a == "restricted" || b == "restricted" { return "restricted" }
+    if a == "unreadable" || b == "unreadable" { return "unreadable" }
+    if a == "ok" || b == "ok" { return "ok" }
+    return "empty"
+  }
+
+  private func v060FileStat(_ url: URL) -> (bytes: Int64, count: Int, status: String) {
+    var st = stat()
+    guard lstat(url.path, &st) == 0 else {
+      return errno == ENOENT ? (0, 0, "empty") : (0, 0, "unreadable")
+    }
+    let kind = st.st_mode & S_IFMT
+    if kind == S_IFLNK || kind != S_IFREG { return (0, 0, "restricted") }
+    return (Int64(st.st_size), 1, "ok")
+  }
+
+  private func v060DirStatsSafe(_ url: URL, excludeChildName: String? = nil) -> (bytes: Int64, count: Int, status: String) {
+    let fm = FileManager.default
+    var st = stat()
+    guard lstat(url.path, &st) == 0 else {
+      return errno == ENOENT ? (0, 0, "empty") : (0, 0, "unreadable")
+    }
+    if (st.st_mode & S_IFMT) == S_IFLNK { return (0, 0, "restricted") }
+    let rootReal = url.resolvingSymlinksInPath().path
+    var bytes: Int64 = 0
+    var count = 0
+    var unreadable = false
+    var stack: [URL] = [url]
+    while let cur = stack.popLast() {
+      guard let children = try? fm.contentsOfDirectory(at: cur, includingPropertiesForKeys: nil, options: []) else {
+        unreadable = true
+        continue
+      }
+      for child in children {
+        if cur.path == url.path, let ex = excludeChildName, child.lastPathComponent == ex { continue }
+        var cst = stat()
+        guard lstat(child.path, &cst) == 0 else {
+          unreadable = true
+          continue
+        }
+        let kind = cst.st_mode & S_IFMT
+        if kind == S_IFLNK { continue }
+        let cReal = child.resolvingSymlinksInPath().path
+        guard cReal.hasPrefix(rootReal + "/") || cReal == rootReal else { continue }
+        if kind == S_IFDIR {
+          stack.append(child)
+        } else if kind == S_IFREG {
+          bytes += Int64(cst.st_size)
+          count += 1
+        }
+      }
+    }
+    let status = (unreadable && count == 0) ? "unreadable" : (count == 0 ? "empty" : "ok")
+    return (bytes, count, status)
+  }
+
+  private func v060SafeCandidateStats(_ support: URL, _ root: URL) -> (bytes: Int64, count: Int, status: String) {
+    if v060IsSymlink(support) || v060IsSymlink(root) { return (0, 0, "restricted") }
+    var st = stat()
+    guard lstat(root.path, &st) == 0 else {
+      return errno == ENOENT ? (0, 0, "empty") : (0, 0, "unreadable")
+    }
+    if (st.st_mode & S_IFMT) != S_IFDIR { return (0, 0, "restricted") }
+    let baseReal = support.resolvingSymlinksInPath().path
+    let rootReal = root.resolvingSymlinksInPath().path
+    guard rootReal.hasPrefix(baseReal + "/") else { return (0, 0, "restricted") }
+    let nowSec = Date().timeIntervalSince1970
+    var bytes: Int64 = 0
+    var count = 0
+    var unreadable = false
+    var stack: [URL] = [root]
+    let fm = FileManager.default
+    while let cur = stack.popLast() {
+      if v060IsSymlink(cur) { continue }
+      guard let children = try? fm.contentsOfDirectory(at: cur, includingPropertiesForKeys: nil, options: []) else {
+        unreadable = true
+        continue
+      }
+      for child in children {
+        var cst = stat()
+        guard lstat(child.path, &cst) == 0 else { continue }
+        let kind = cst.st_mode & S_IFMT
+        if kind == S_IFLNK { continue }
+        let cReal = child.resolvingSymlinksInPath().path
+        guard cReal.hasPrefix(rootReal + "/") else { continue }
+        if kind == S_IFDIR {
+          stack.append(child)
+        } else if kind == S_IFREG {
+          if v060IsActiveTempName(child.lastPathComponent) { continue }
+          let mtime = TimeInterval(cst.st_mtimespec.tv_sec)
+          if nowSec - mtime < Self.v060ActiveGraceSec { continue }
+          bytes += Int64(cst.st_size)
+          count += 1
+        }
+      }
+    }
+    let status = (unreadable && count == 0) ? "unreadable" : (count == 0 ? "empty" : "ok")
+    return (bytes, count, status)
+  }
+
+  private func v060StorageSummary(_ workspace: String) throws -> [String: Any] {
+    let support = try supportDirectory()
+    let cleanScope = workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "local" : workspace.trimmingCharacters(in: .whitespacesAndNewlines)
+    let wsDigest = try? v060ScopeDigest(cleanScope)
+
+    let wsDocs: (bytes: Int64, count: Int, status: String) = wsDigest.map { v060FileStat(support.appendingPathComponent("moze_docs/\($0).json")) } ?? (bytes: 0, count: 0, status: "unreadable")
+    let wsFiles: (bytes: Int64, count: Int, status: String) = (cleanScope == "local") ? v060DirStatsSafe(support.appendingPathComponent("workspaces/default")) : (bytes: 0, count: 0, status: "unknown_remote")
+
+    let allDocs = v060DirStatsSafe(support.appendingPathComponent("moze_docs"))
+    let docExports = v060DirStatsSafe(support.appendingPathComponent("exports/moze_docs"))
+    let otherExports = v060DirStatsSafe(support.appendingPathComponent("exports"), excludeChildName: "moze_docs")
+    let handoffs = v060DirStatsSafe(support.appendingPathComponent("handoff"))
+    let models = v060DirStatsSafe(support.appendingPathComponent("models"))
+    let userWs: (bytes: Int64, count: Int, status: String) = (try? userWorkspaceRoot()).map { v060DirStatsSafe($0) } ?? (bytes: 0, count: 0, status: "empty")
+    let cacheRoot = support.appendingPathComponent(Self.v060CacheSubdir, isDirectory: true)
+    let cache = v060SafeCandidateStats(support, cacheRoot)
+
+    let protectedSpecs: [(String, String, String, String)] = [
+      ("previews", "previews", "Board & HTML previews", "预览文件（未确认空闲前跳过）"),
+      ("exports", "exports", "User exports & backups", "导出与备份文件"),
+      ("handoff", "handoff", "Handoff upload ledger", "交接回执记录"),
+      ("models", "models", "Local models", "本地模型文件"),
+      ("workspace-phone", "workspace-phone", "Local server data", "本地服务数据"),
+      ("phone-companion", "phone-companion", "Paired phone state", "配对设备状态"),
+    ]
+    var skippedCategories: [[String: Any]] = []
+    var protectedBytes: Int64 = 0
+    for (id, rel, en, zh) in protectedSpecs {
+      let s = v060DirStatsSafe(support.appendingPathComponent(rel))
+      if s.bytes > 0 || s.count > 0 || s.status == "unreadable" {
+        protectedBytes += s.bytes
+        skippedCategories.append([
+          "id": id,
+          "labelEn": en,
+          "labelZh": zh,
+          "bytes": s.bytes,
+          "count": s.count,
+          "status": s.status,
+          "reason": "protected_active_or_user_data",
+        ])
+      }
+    }
+
+    let docsTotalBytes = allDocs.bytes + docExports.bytes
+    let attachmentsBytes = otherExports.bytes + handoffs.bytes
+    let candidates: [[String: Any]] = [[
+      "id": Self.v060CacheSubdir,
+      "labelEn": "Rebuildable app cache",
+      "labelZh": "可重建应用缓存",
+      "bytes": cache.bytes,
+      "count": cache.count,
+      "status": cache.status,
+      "safeToClear": true,
+    ]]
+
+    return [
+      "schemaVersion": 2,
+      "workspace": cleanScope,
+      "workspaceStats": [
+        "docsBytes": wsDocs.bytes,
+        "docsCount": wsDocs.count,
+        "docsStatus": wsDocs.status,
+        "handoffsBytes": handoffs.bytes,
+        "handoffsCount": handoffs.count,
+        "handoffsStatus": handoffs.status,
+        "workspaceFilesBytes": wsFiles.bytes,
+        "workspaceFilesCount": wsFiles.count,
+        "workspaceFilesStatus": wsFiles.status,
+      ],
+      "deviceStats": [
+        "docsBytes": docsTotalBytes,
+        "docsCount": allDocs.count + docExports.count,
+        "docsStatus": v060CombineStatus(allDocs.status, docExports.status),
+        "attachmentsBytes": attachmentsBytes,
+        "attachmentsCount": otherExports.count + handoffs.count,
+        "attachmentsStatus": v060CombineStatus(otherExports.status, handoffs.status),
+        "modelsBytes": models.bytes,
+        "modelsCount": models.count,
+        "modelsStatus": models.status,
+        "userFilesBytes": userWs.bytes,
+        "userFilesCount": userWs.count,
+        "userFilesStatus": userWs.status,
+        "rebuildableCacheBytes": cache.bytes,
+        "rebuildableCacheCount": cache.count,
+        "rebuildableCacheStatus": cache.status,
+        "protectedCacheBytes": protectedBytes,
+      ],
+      "candidates": candidates,
+      "skippedCategories": skippedCategories,
+      "docsBytes": docsTotalBytes,
+      "docsCount": allDocs.count + docExports.count,
+      "attachmentsBytes": attachmentsBytes,
+      "attachmentsCount": otherExports.count + handoffs.count,
+      "rebuildableCacheBytes": cache.bytes,
+      "rebuildableCacheCount": cache.count,
+      "userFilesBytes": userWs.bytes,
+      "userFilesCount": userWs.count,
+      "totalBytes": docsTotalBytes + attachmentsBytes + models.bytes + userWs.bytes + cache.bytes + protectedBytes,
+    ]
+  }
+
+  private func v060ClearRebuildableCache() throws -> [String: Any] {
+    let support = try supportDirectory()
+    let root = support.appendingPathComponent(Self.v060CacheSubdir, isDirectory: true)
+    if v060IsSymlink(support) || v060IsSymlink(root) {
+      return ["schemaVersion": 2, "status": "restricted", "clearedBytes": 0, "clearedCount": 0, "skippedCount": 1, "failedCount": 0, "remainingBytes": 0, "remainingCount": 0]
+    }
+    var st = stat()
+    guard lstat(root.path, &st) == 0 else {
+      let empty = errno == ENOENT
+      return ["schemaVersion": 2, "status": empty ? "empty" : "unreadable", "clearedBytes": 0, "clearedCount": 0, "skippedCount": 0, "failedCount": empty ? 0 : 1, "remainingBytes": 0, "remainingCount": 0]
+    }
+    if (st.st_mode & S_IFMT) != S_IFDIR {
+      return ["schemaVersion": 2, "status": "restricted", "clearedBytes": 0, "clearedCount": 0, "skippedCount": 1, "failedCount": 0, "remainingBytes": 0, "remainingCount": 0]
+    }
+    let baseReal = support.resolvingSymlinksInPath().path
+    let rootReal = root.resolvingSymlinksInPath().path
+    guard rootReal.hasPrefix(baseReal + "/") else {
+      return ["schemaVersion": 2, "status": "restricted", "clearedBytes": 0, "clearedCount": 0, "skippedCount": 1, "failedCount": 0, "remainingBytes": 0, "remainingCount": 0]
+    }
+    let fm = FileManager.default
+    let nowSec = Date().timeIntervalSince1970
+    struct Snap { let url: URL; let size: Int64; let ino: UInt64; let dev: Int32; let mtimeSec: Int }
+    var snaps: [Snap] = []
+    var dirs: [URL] = []
+    var skipped = 0
+    var failed = 0
+    var stack: [URL] = [root]
+    while let cur = stack.popLast() {
+      if v060IsSymlink(cur) { skipped += 1; continue }
+      guard let children = try? fm.contentsOfDirectory(at: cur, includingPropertiesForKeys: nil, options: []) else {
+        failed += 1
+        continue
+      }
+      for child in children {
+        var cst = stat()
+        guard lstat(child.path, &cst) == 0 else { failed += 1; continue }
+        let kind = cst.st_mode & S_IFMT
+        if kind == S_IFLNK { skipped += 1; continue }
+        let cReal = child.resolvingSymlinksInPath().path
+        guard cReal.hasPrefix(rootReal + "/") else { skipped += 1; continue }
+        if kind == S_IFDIR {
+          dirs.append(child)
+          stack.append(child)
+        } else if kind == S_IFREG {
+          if v060IsActiveTempName(child.lastPathComponent) || (nowSec - TimeInterval(cst.st_mtimespec.tv_sec) < Self.v060ActiveGraceSec) {
+            skipped += 1
+            continue
+          }
+          snaps.append(Snap(url: child, size: Int64(cst.st_size), ino: UInt64(cst.st_ino), dev: cst.st_dev, mtimeSec: cst.st_mtimespec.tv_sec))
+        } else {
+          skipped += 1
+        }
+      }
+    }
+    var clearedBytes: Int64 = 0
+    var clearedCount = 0
+    for snap in snaps {
+      var rst = stat()
+      guard lstat(snap.url.path, &rst) == 0 else { skipped += 1; continue }
+      let kind = rst.st_mode & S_IFMT
+      if kind == S_IFLNK || kind != S_IFREG || UInt64(rst.st_ino) != snap.ino || rst.st_dev != snap.dev || Int64(rst.st_size) != snap.size || rst.st_mtimespec.tv_sec != snap.mtimeSec {
+        skipped += 1
+        continue
+      }
+      let cReal = snap.url.resolvingSymlinksInPath().path
+      guard cReal.hasPrefix(rootReal + "/") else { skipped += 1; continue }
+      if unlink(snap.url.path) == 0 {
+        clearedBytes += snap.size
+        clearedCount += 1
+      } else {
+        failed += 1
+      }
+    }
+    for d in dirs.sorted(by: { $0.pathComponents.count > $1.pathComponents.count }) {
+      if v060IsSymlink(d) { continue }
+      let dReal = d.resolvingSymlinksInPath().path
+      guard dReal.hasPrefix(rootReal + "/") else { continue }
+      if let contents = try? fm.contentsOfDirectory(atPath: d.path), contents.isEmpty {
+        rmdir(d.path)
+      }
+    }
+    let after = v060SafeCandidateStats(support, root)
+    let status = (failed > 0 && clearedCount > 0) ? "partial" : (failed > 0 ? "failed" : (clearedCount == 0 && skipped > 0 ? "skipped_only" : (clearedCount == 0 ? "empty" : "ok")))
+    return [
+      "schemaVersion": 2,
+      "status": status,
+      "clearedBytes": clearedBytes,
+      "clearedCount": clearedCount,
+      "skippedCount": skipped,
+      "failedCount": failed,
+      "remainingBytes": after.bytes,
+      "remainingCount": after.count,
+    ]
+  }
+}
+
+// MARK: - Moze 0.7.0 (700) platform host: intake/content, calendar, watch, delegation, voice, reminders
+
+final class MozeV070Host: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDelegate {
+  static let shared = MozeV070Host()
+
+  private let lock = NSLock()
+  private var eventSink: FlutterEventSink?
+  private var pendingEvents: [[String: Any]] = []
+  private let eventStore = EKEventStore()
+  private let workQueue = DispatchQueue(label: "app.moze.v070.host", qos: .userInitiated)
+  private let watchQueue = DispatchQueue(label: "app.moze.v070.watch", qos: .utility)
+  private var watchSources: [String: [DispatchSourceFileSystemObject]] = [:]
+  private var watchDebounces: [String: DispatchWorkItem] = [:]
+
+  // Speech / TTS state (single active session).
+  private var speechRecognizer: SFSpeechRecognizer?
+  private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var speechTask: SFSpeechRecognitionTask?
+  private var speechEngine: AVAudioEngine?
+  private var speechTapInstalled = false
+  private var speechSessionId: String?
+  private var speechTextOnly = false
+  private var speechListening = false
+  private var speechGeneration = 0
+  private var speechLastLevelAt: TimeInterval = 0
+  private var speechRouteObserver: NSObjectProtocol?
+  private var synth: AVSpeechSynthesizer?
+  private var speaking = false
+  private var speakingUtterance: AVSpeechUtterance?
+  private var speakingSessionId: String?
+  private var speechGuardsInstalled = false
+  private var speechEventObservers: [NSObjectProtocol] = []
+  private var speechOutputDeviceAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+  )
+  private var speechInputDeviceAddress = AudioObjectPropertyAddress(
+    mSelector: kAudioHardwarePropertyDefaultInputDevice,
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain
+  )
+  private var speechOutputDeviceListener: AudioObjectPropertyListenerBlock?
+  private var speechInputDeviceListener: AudioObjectPropertyListenerBlock?
+
+  // MARK: event stream
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    lock.lock()
+    eventSink = events
+    let queued = pendingEvents
+    pendingEvents.removeAll()
+    lock.unlock()
+    for item in queued { DispatchQueue.main.async { events(item) } }
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    lock.lock(); eventSink = nil; lock.unlock()
+    return nil
+  }
+
+  func emit(_ event: [String: Any]) {
+    lock.lock()
+    let sink = eventSink
+    if sink == nil {
+      if pendingEvents.count >= 256 { pendingEvents.removeFirst() }
+      pendingEvents.append(event)
+    }
+    lock.unlock()
+    if let sink {
+      DispatchQueue.main.async { sink(event) }
+    }
+  }
+
+  func handlesAsync(_ method: String) -> Bool {
+    return ["v070PickFiles", "v070PickDirectory", "v070RequestCalendarPermission", "v070SpeechPermission", "v070SpeechStart", "v070ReminderPermission"].contains(method)
+  }
+
+  // MARK: support paths
+  private func supportDir() -> URL? {
+    guard let path = try? MozeInstanceScope.dataDirectory(environment: ProcessInfo.processInfo.environment) else { return nil }
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+  }
+
+  private func inboxDir() -> URL? {
+    guard let base = supportDir() else { return nil }
+    let dir = base.appendingPathComponent("v070_inbox", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  private func v070Any(_ value: Any?) -> Any { value ?? NSNull() }
+
+  private func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func sha256File(_ url: URL) -> String? {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    while true {
+      let chunk = (try? handle.read(upToCount: 256 * 1024)) ?? nil
+      if let chunk, !chunk.isEmpty { hasher.update(data: chunk) } else { break }
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func safeLeaf(_ raw: String?, fallback: String) -> String {
+    var name = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if let slash = name.lastIndex(of: "/") { name = String(name[name.index(after: slash)...]) }
+    if let slash = name.lastIndex(of: "\\") { name = String(name[name.index(after: slash)...]) }
+    name = name.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    if name.isEmpty { name = fallback }
+    if name.utf8.count > 180 {
+      let ext = (name as NSString).pathExtension
+      let stem = (name as NSString).deletingPathExtension
+      name = String(stem.prefix(100)) + (ext.isEmpty ? "" : "." + String(ext.suffix(12)))
+    }
+    return name.isEmpty ? fallback : name
+  }
+
+  private func mimeFor(_ url: URL) -> String {
+    if let type = UTType(filenameExtension: url.pathExtension), let mime = type.preferredMIMEType { return mime }
+    return "application/octet-stream"
+  }
+
+  // MARK: async dispatch (file pickers, permissions, speech start)
+  func handleAsync(_ method: String, args: [String: Any], result: @escaping FlutterResult) {
+    switch method {
+    case "v070PickFiles":
+      pickFiles(source: (args["source"] as? String) ?? "files", result: result)
+    case "v070PickDirectory":
+      pickDirectory(purpose: (args["purpose"] as? String) ?? "watch", result: result)
+    case "v070RequestCalendarPermission":
+      DispatchQueue.main.async {
+        if #available(macOS 14.0, *) {
+          self.eventStore.requestFullAccessToEvents { _, _ in
+            DispatchQueue.main.async { result(self.calendarStatus()) }
+          }
+        } else {
+          self.eventStore.requestAccess(to: .event) { _, _ in
+            DispatchQueue.main.async { result(self.calendarStatus()) }
+          }
+        }
+      }
+    case "v070SpeechPermission":
+      DispatchQueue.main.async {
+        self.speechPermission(request: args["request"] as? Bool == true, result: result)
+      }
+    case "v070SpeechStart":
+      DispatchQueue.main.async {
+        result(self.startSpeech(args))
+      }
+    case "v070ReminderPermission":
+      reminderPermission(request: args["request"] as? Bool == true, result: result)
+    default:
+      result(FlutterError(code: "v070_unknown", message: "Unknown v070 method", details: nil))
+    }
+  }
+
+  // MARK: pickers
+  private func copyIntoInbox(_ source: URL, name: String?, maxBytes: Int64 = 120 * 1024 * 1024) -> [String: Any]? {
+    guard let inbox = inboxDir() else { return nil }
+    let fm = FileManager.default
+    let accessed = source.startAccessingSecurityScopedResource()
+    defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: source.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+    if let rv = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+       rv.isRegularFile == true, let size = rv.fileSize, Int64(size) <= maxBytes {
+      let dir = inbox.appendingPathComponent("pick_\(UUID().uuidString.prefix(8))", isDirectory: true)
+      do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let leaf = safeLeaf(name ?? source.lastPathComponent, fallback: "shared_file")
+        var target = dir.appendingPathComponent(leaf)
+        var n = 1
+        while fm.fileExists(atPath: target.path) {
+          n += 1
+          let ext = target.pathExtension
+          let stem = (leaf as NSString).deletingPathExtension
+          target = dir.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+        }
+        try fm.copyItem(at: source, to: target)
+        let sizeNow = (try? fm.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.int64Value ?? Int64(size)
+        guard let digest = sha256File(target) else { try? fm.removeItem(at: target); return nil }
+        return [
+          "path": target.path, "name": target.lastPathComponent, "mime": mimeFor(target),
+          "bytes": sizeNow, "sha256": digest, "sourceUri": source.absoluteString,
+        ]
+      } catch { return nil }
+    }
+    return nil
+  }
+
+  private func pickFiles(source: String, result: @escaping FlutterResult) {
+    if source == "clipboard" {
+      let pasteboard = NSPasteboard.general
+      let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+      if !urls.isEmpty {
+        workQueue.async {
+          let files = urls.prefix(20).compactMap { self.copyIntoInbox($0, name: nil) }
+          DispatchQueue.main.async {
+            if files.isEmpty {
+              result(["ok": false, "code": "file_unreadable",
+                      "error": "剪贴板中的文件无法读取或过大", "files": []])
+            } else {
+              result(["ok": true, "files": files])
+            }
+          }
+        }
+        return
+      }
+      var files: [[String: Any]] = []
+      let text = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let imageData: Data? = {
+        if let png = pasteboard.data(forType: .png) { return png }
+        guard let image = NSImage(pasteboard: pasteboard), let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+      }()
+      if let inbox = inboxDir(), let png = imageData, png.count <= 40 * 1024 * 1024 {
+        let dir = inbox.appendingPathComponent("paste_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        do {
+          try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          let target = dir.appendingPathComponent("clipboard.png")
+          try png.write(to: target, options: .atomic)
+          files.append(["path": target.path, "name": target.lastPathComponent, "mime": "image/png",
+                        "bytes": png.count, "sha256": sha256Hex(png), "sourceUri": "clipboard:"])
+        } catch {}
+      }
+      DispatchQueue.main.async {
+        if files.isEmpty && text.isEmpty, imageData != nil {
+          result(["ok": false, "code": "file_unreadable",
+                  "error": "剪贴板图片无法读取或过大", "files": []])
+        } else {
+          result(["ok": true, "files": files, "text": text])
+        }
+      }
+      return
+    }
+    DispatchQueue.main.async {
+      let panel = NSOpenPanel()
+      panel.canChooseFiles = true
+      panel.canChooseDirectories = false
+      panel.allowsMultipleSelection = true
+      panel.resolvesAliases = false
+      guard panel.runModal() == .OK, !panel.urls.isEmpty else {
+        result(["ok": true, "files": [], "cancelled": true])
+        return
+      }
+      let urls = Array(panel.urls.prefix(20))
+      self.workQueue.async {
+        let files = urls.compactMap { self.copyIntoInbox($0, name: nil) }
+        DispatchQueue.main.async {
+          if files.isEmpty {
+            result(["ok": false, "code": "file_unreadable",
+                    "error": "所选文件无法读取或过大", "files": []])
+          } else {
+            result(["ok": true, "files": files])
+          }
+        }
+      }
+    }
+  }
+
+  private func pickDirectory(purpose: String, result: @escaping FlutterResult) {
+    let allowed = ["watch", "share", "prepDoc"]
+    guard allowed.contains(purpose) else {
+      result(["ok": false, "code": "bad_purpose", "error": "未知目录用途"])
+      return
+    }
+    DispatchQueue.main.async {
+      let panel = NSOpenPanel()
+      panel.canChooseFiles = false
+      panel.canChooseDirectories = true
+      panel.allowsMultipleSelection = false
+      panel.canCreateDirectories = purpose == "prepDoc"
+      panel.resolvesAliases = false
+      guard panel.runModal() == .OK, let url = panel.url else {
+        result(["ok": false, "code": "cancelled"])
+        return
+      }
+      let key = self.v070DirKey(purpose)
+      MozeDefaults.shared.set(url.path, forKey: key)
+      if purpose == "watch" {
+        self.installWatchSources(root: url, grantId: self.v070GrantId("watch"))
+      }
+      result([
+        "ok": true, "grantId": self.v070GrantId(purpose), "label": url.lastPathComponent,
+        "purpose": purpose, "platform": "macos",
+      ])
+    }
+  }
+
+  private func v070DirKey(_ purpose: String) -> String {
+    switch purpose {
+    case "share": return "moze.v070.shareDir"
+    case "prepDoc": return "moze.v070.prepDir"
+    default: return "moze.v070.watchDir"
+    }
+  }
+
+  private func v070GrantId(_ purpose: String) -> String {
+    switch purpose {
+    case "share": return "mac_share"
+    case "prepDoc": return "mac_prep"
+    default: return "mac_watch"
+    }
+  }
+
+  private func v070GrantPurpose(_ grantId: String) -> String? {
+    switch grantId {
+    case "mac_share": return "share"
+    case "mac_prep": return "prepDoc"
+    case "mac_watch": return "watch"
+    default: return nil
+    }
+  }
+
+  // MARK: real filesystem observation (directory vnode sources)
+  /// Watches each directory in the user-selected tree with Dispatch vnode
+  /// sources. The callback only wakes the deterministic snapshot/diff path;
+  /// no file is read or previewed from the observer itself. Sources are
+  /// rebuilt after a change so newly created subdirectories are included.
+  private func installWatchSources(root: URL, grantId: String) {
+    stopWatchSources(grantId)
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+      return
+    }
+    var dirs: [URL] = [root]
+    if let enumerator = fm.enumerator(
+      at: root,
+      includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+      options: []
+    ) {
+      for case let url as URL in enumerator {
+        let rel = String(url.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
+        let depth = rel.split(separator: "/").count
+        if depth > 4 { enumerator.skipDescendants(); continue }
+        let leaf = url.lastPathComponent
+        if leaf.hasPrefix(".") { enumerator.skipDescendants(); continue }
+        guard let rv = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              rv.isDirectory == true, rv.isSymbolicLink != true else { continue }
+        dirs.append(url)
+        if dirs.count >= 160 { break }
+      }
+    }
+    var made: [DispatchSourceFileSystemObject] = []
+    for dir in dirs {
+      let fd = open(dir.path, O_EVTONLY)
+      guard fd >= 0 else { continue }
+      let source = DispatchSource.makeFileSystemObjectSource(
+        fileDescriptor: fd,
+        eventMask: [.write, .extend, .rename, .delete, .attrib],
+        queue: watchQueue
+      )
+      source.setEventHandler { [weak self] in
+        self?.scheduleWatchEmission(root: root, grantId: grantId)
+      }
+      source.setCancelHandler { close(fd) }
+      source.resume()
+      made.append(source)
+    }
+    lock.lock()
+    watchSources[grantId] = made
+    lock.unlock()
+  }
+
+  private func stopWatchSources(_ grantId: String) {
+    lock.lock()
+    let sources = watchSources.removeValue(forKey: grantId) ?? []
+    let pending = watchDebounces.removeValue(forKey: grantId)
+    lock.unlock()
+    pending?.cancel()
+    for source in sources {
+      source.cancel()
+    }
+  }
+
+  private func scheduleWatchEmission(root: URL, grantId: String) {
+    let item = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      let now = Int64(Date().timeIntervalSince1970 * 1000)
+      self.emit(["type": "watch", "grantId": grantId, "atMs": now])
+      // Rebuild after the burst settles so newly created folders are watched.
+      self.watchQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        guard let self else { return }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir),
+           isDir.boolValue, FileManager.default.isReadableFile(atPath: root.path) {
+          self.installWatchSources(root: root, grantId: grantId)
+        }
+      }
+    }
+    lock.lock()
+    watchDebounces[grantId]?.cancel()
+    watchDebounces[grantId] = item
+    lock.unlock()
+    watchQueue.asyncAfter(deadline: .now() + 0.28, execute: item)
+  }
+
+  // MARK: calendar (EventKit)
+  private func calendarStatus() -> [String: Any] {
+    var readGranted = false
+    var writeGranted = false
+    if #available(macOS 14.0, *) {
+      let status = EKEventStore.authorizationStatus(for: .event)
+      switch status {
+      case .fullAccess: readGranted = true; writeGranted = true
+      case .writeOnly: writeGranted = true
+      default: break
+      }
+    } else {
+      let status = EKEventStore.authorizationStatus(for: .event)
+      if status == .authorized { readGranted = true; writeGranted = true }
+    }
+    let reason: Any = !readGranted ? "read_permission_missing" : (!writeGranted ? "write_permission_missing" : (NSNull() as Any))
+    return [
+      "platform": "macos", "available": true, "readGranted": readGranted, "writeGranted": writeGranted,
+      "reason": reason,
+    ]
+  }
+
+  private func msDate(_ value: Any?) -> Int64 {
+    if let n = value as? NSNumber { return n.int64Value }
+    return 0
+  }
+
+  private func listCalendars() -> [String: Any] {
+    let st = calendarStatus()
+    guard st["readGranted"] as? Bool == true else {
+      return ["ok": false, "status": "permission_denied", "code": "permission_denied", "error": "未授权读取日历"]
+    }
+    let defaultId = eventStore.defaultCalendarForNewEvents?.calendarIdentifier
+    let calendars = eventStore.calendars(for: .event).map { cal -> [String: Any] in
+      [
+        "id": cal.calendarIdentifier, "name": cal.title, "account": cal.source.title,
+        "color": NSNull(), "readOnly": !cal.allowsContentModifications,
+        "primary": cal.calendarIdentifier == defaultId,
+      ]
+    }
+    return ["ok": true, "calendars": calendars]
+  }
+
+  private func readCalendar(_ args: [String: Any]) -> [String: Any] {
+    let st = calendarStatus()
+    guard st["readGranted"] as? Bool == true else {
+      return ["ok": false, "status": "permission_denied", "code": "permission_denied", "error": "未授权读取日历", "readGranted": false]
+    }
+    let fromMs = msDate(args["fromMs"]), toMs = msDate(args["toMs"])
+    guard fromMs > 0, toMs > fromMs else {
+      return ["ok": false, "status": "bad_range", "code": "bad_range", "error": "时间范围无效"]
+    }
+    let ids = (args["calendarIds"] as? [String]) ?? []
+    let all = eventStore.calendars(for: .event)
+    let calendars = ids.isEmpty ? nil : all.filter { ids.contains($0.calendarIdentifier) }
+    let start = Date(timeIntervalSince1970: Double(fromMs) / 1000.0)
+    let end = Date(timeIntervalSince1970: Double(toMs) / 1000.0)
+    let predicate = eventStore.predicateForEvents(withStart: start, end: end, calendars: calendars)
+    var out: [[String: Any]] = []
+    for event in eventStore.events(matching: predicate).sorted(by: { $0.startDate < $1.startDate }) {
+      if out.count >= 600 { break }
+      let s = Int64(event.startDate.timeIntervalSince1970 * 1000)
+      let e = max(s + 1, Int64(event.endDate.timeIntervalSince1970 * 1000))
+      let calId = event.calendar?.calendarIdentifier ?? ""
+      let evId = event.eventIdentifier ?? event.calendarItemIdentifier
+      let rrule = v070RruleString(from: event)
+      out.append([
+        "id": "cal_\(calId)_\(evId)_\(s)",
+        "eventId": evId, "calendarId": calId,
+        "title": (event.title ?? "").isEmpty ? "（无标题）" : (event.title ?? ""),
+        "startAtMs": s, "endAtMs": e, "allDay": event.isAllDay,
+        "location": v070Any(event.location),
+        "availability": event.availability == .free ? "free" : "busy",
+        "organizer": v070Any(event.organizer?.name),
+        "rrule": v070Any(rrule),
+        "recurring": event.hasRecurrenceRules || event.isDetached,
+        "description": v070Any(event.notes),
+        "dtstart": s, "timeZone": v070Any(event.timeZone?.identifier),
+        "source": "device",
+      ])
+    }
+    return ["ok": true, "events": out, "source": "device", "readAtMs": Int64(Date().timeIntervalSince1970 * 1000)]
+  }
+
+  private struct V070RecurrenceSpec {
+    let frequency: EKRecurrenceFrequency
+    let interval: Int
+    let weekdays: [EKWeekday]
+    let count: Int?
+    let until: Date?
+  }
+
+  private func v070WeekdayCode(_ weekday: EKWeekday) -> String {
+    switch weekday {
+    case .sunday: return "SU"
+    case .monday: return "MO"
+    case .tuesday: return "TU"
+    case .wednesday: return "WE"
+    case .thursday: return "TH"
+    case .friday: return "FR"
+    case .saturday: return "SA"
+    @unknown default: return ""
+    }
+  }
+
+  private func v070Weekday(from code: String) -> EKWeekday? {
+    switch code.uppercased() {
+    case "SU": return .sunday
+    case "MO": return .monday
+    case "TU": return .tuesday
+    case "WE": return .wednesday
+    case "TH": return .thursday
+    case "FR": return .friday
+    case "SA": return .saturday
+    default: return nil
+    }
+  }
+
+  private func v070RruleString(from event: EKEvent) -> String? {
+    guard let rule = event.recurrenceRules?.first else { return nil }
+    var parts: [String] = []
+    switch rule.frequency {
+    case .daily: parts.append("FREQ=DAILY")
+    case .weekly: parts.append("FREQ=WEEKLY")
+    case .monthly: parts.append("FREQ=MONTHLY")
+    case .yearly: parts.append("FREQ=YEARLY")
+    @unknown default: return nil
+    }
+    if rule.interval > 1 { parts.append("INTERVAL=\(rule.interval)") }
+    if let days = rule.daysOfTheWeek, !days.isEmpty {
+      let codes = days.map { v070WeekdayCode($0.dayOfTheWeek) }.filter { !$0.isEmpty }
+      if !codes.isEmpty { parts.append("BYDAY=\(codes.joined(separator: ","))") }
+    }
+    if let ending = rule.recurrenceEnd {
+      if ending.occurrenceCount > 0 {
+        parts.append("COUNT=\(ending.occurrenceCount)")
+      } else if let endDate = ending.endDate {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        parts.append("UNTIL=\(formatter.string(from: endDate))")
+      }
+    }
+    return parts.joined(separator: ";")
+  }
+
+  private func v070ParseRrule(_ raw: String?, timeZone: TimeZone) -> V070RecurrenceSpec? {
+    guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return nil
+    }
+    var fields: [String: String] = [:]
+    for segment in raw.split(separator: ";") {
+      let pieces = segment.split(separator: "=", maxSplits: 1)
+      if pieces.count == 2 {
+        fields[String(pieces[0]).uppercased()] =
+          String(pieces[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    let frequency: EKRecurrenceFrequency
+    switch (fields["FREQ"] ?? "").uppercased() {
+    case "DAILY": frequency = .daily
+    case "WEEKLY": frequency = .weekly
+    case "MONTHLY": frequency = .monthly
+    case "YEARLY": frequency = .yearly
+    default: return nil
+    }
+    let interval = max(1, min(366, Int(fields["INTERVAL"] ?? "") ?? 1))
+    var weekdays: [EKWeekday] = []
+    if let rawDays = fields["BYDAY"] {
+      for code in rawDays.split(separator: ",") {
+        if let day = v070Weekday(from: String(code)),
+           !weekdays.contains(where: { v070WeekdayCode($0) == v070WeekdayCode(day) }) {
+          weekdays.append(day)
+        }
+      }
+    }
+    let count = Int(fields["COUNT"] ?? "").flatMap { $0 >= 1 && $0 <= 999 ? $0 : nil }
+    var until: Date?
+    if let rawUntil = fields["UNTIL"], !rawUntil.isEmpty {
+      let formatter = DateFormatter()
+      formatter.locale = Locale(identifier: "en_US_POSIX")
+      formatter.timeZone = rawUntil.hasSuffix("Z")
+        ? TimeZone(secondsFromGMT: 0)
+        : timeZone
+      formatter.dateFormat = rawUntil.contains("T") ? "yyyyMMdd'T'HHmmssX" : "yyyyMMdd"
+      until = formatter.date(from: rawUntil)
+      if until == nil {
+        formatter.dateFormat = rawUntil.contains("T") ? "yyyyMMdd'T'HHmmss" : "yyyyMMdd"
+        until = formatter.date(from: rawUntil.replacingOccurrences(of: "Z", with: ""))
+      }
+    }
+    return V070RecurrenceSpec(
+      frequency: frequency,
+      interval: interval,
+      weekdays: weekdays,
+      count: count,
+      until: count == nil ? until : nil
+    )
+  }
+
+  private func v070SameRrule(
+    _ lhs: String?,
+    _ rhs: String?,
+    timeZone: TimeZone
+  ) -> Bool {
+    let a = lhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let b = rhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if a.isEmpty && b.isEmpty { return true }
+    guard let sa = v070ParseRrule(a, timeZone: timeZone),
+          let sb = v070ParseRrule(b, timeZone: timeZone) else {
+      return a.uppercased() == b.uppercased()
+    }
+    let daysA = sa.weekdays.map(v070WeekdayCode).sorted()
+    let daysB = sb.weekdays.map(v070WeekdayCode).sorted()
+    let untilMatches: Bool
+    if let ua = sa.until, let ub = sb.until {
+      untilMatches = abs(ua.timeIntervalSince(ub)) <= 1
+    } else {
+      untilMatches = sa.until == nil && sb.until == nil
+    }
+    return sa.frequency == sb.frequency &&
+      sa.interval == sb.interval &&
+      daysA == daysB &&
+      sa.count == sb.count &&
+      untilMatches
+  }
+
+  private func v070ApplyRrule(
+    _ event: EKEvent,
+    raw: String?,
+    timeZone: TimeZone
+  ) {
+    let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !trimmed.isEmpty, let spec = v070ParseRrule(trimmed, timeZone: timeZone) else {
+      event.recurrenceRules = nil
+      return
+    }
+    let ending: EKRecurrenceEnd?
+    if let count = spec.count {
+      ending = EKRecurrenceEnd(occurrenceCount: max(1, count))
+    } else if let until = spec.until {
+      ending = EKRecurrenceEnd(end: until)
+    } else {
+      ending = nil
+    }
+    let days: [EKRecurrenceDayOfWeek]? = spec.weekdays.isEmpty
+      ? nil
+      : spec.weekdays.map {
+          EKRecurrenceDayOfWeek(dayOfTheWeek: $0, weekNumber: 0)
+        }
+    let rule = EKRecurrenceRule(
+      recurrenceWith: spec.frequency,
+      interval: spec.interval,
+      daysOfTheWeek: days,
+      daysOfTheMonth: nil,
+      monthsOfTheYear: nil,
+      weeksOfTheYear: nil,
+      daysOfTheYear: nil,
+      setPositions: nil,
+      end: ending
+    )
+    event.recurrenceRules = [rule]
+  }
+
+  private func v070AlarmMinutes(_ event: EKEvent) -> [Int] {
+    let values = (event.alarms ?? []).compactMap { alarm -> Int? in
+      guard alarm.absoluteDate == nil else { return nil }
+      let minutes = Int((-alarm.relativeOffset / 60.0).rounded())
+      return minutes >= 0 && minutes <= 10080 ? minutes : nil
+    }
+    return Array(Set(values)).sorted()
+  }
+
+  private func v070ExpectedMismatch(
+    _ event: EKEvent,
+    _ args: [String: Any]
+  ) -> [String: Any]? {
+    let title = (event.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let start = Int64(event.startDate.timeIntervalSince1970 * 1000)
+    let end = Int64(event.endDate.timeIntervalSince1970 * 1000)
+    if let expectedTitle = args["expectedTitle"] as? String,
+       expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines) != title {
+      return [
+        "ok": false, "status": "conflict", "code": "conflict",
+        "reason": "external_change",
+        "error": "事件标题已被外部修改，停止旧写入",
+        "currentTitle": title, "currentStartAtMs": start, "currentEndAtMs": end,
+      ]
+    }
+    if let expectedStart = args["expectedStartAtMs"] as? NSNumber,
+       abs(start - expectedStart.int64Value) > 1000 {
+      return [
+        "ok": false, "status": "conflict", "code": "conflict",
+        "reason": "external_change",
+        "error": "事件开始时间已被外部修改，停止旧写入",
+        "currentTitle": title, "currentStartAtMs": start, "currentEndAtMs": end,
+      ]
+    }
+    if let expectedEnd = args["expectedEndAtMs"] as? NSNumber,
+       abs(end - expectedEnd.int64Value) > 1000 {
+      return [
+        "ok": false, "status": "conflict", "code": "conflict",
+        "reason": "external_change",
+        "error": "事件结束时间已被外部修改，停止旧写入",
+        "currentStartAtMs": start, "currentEndAtMs": end,
+      ]
+    }
+    if args["expectedLocation"] != nil {
+      let expectedLocation = ((args["expectedLocation"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let currentLocation = (event.location ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if expectedLocation != currentLocation {
+        return [
+          "ok": false, "status": "conflict", "code": "conflict",
+          "reason": "external_change",
+          "error": "事件地点已被外部修改，停止旧写入",
+          "currentLocation": currentLocation,
+        ]
+      }
+    }
+    if let expectedCalendar = args["expectedCalendarId"] as? String,
+       !expectedCalendar.isEmpty,
+       event.calendar?.calendarIdentifier != expectedCalendar {
+      return [
+        "ok": false, "status": "conflict", "code": "conflict",
+        "reason": "external_change",
+        "error": "事件已移动到其他系统日历，停止旧写入",
+        "currentCalendarId": event.calendar?.calendarIdentifier ?? "",
+      ]
+    }
+    if args["expectedRrule"] != nil {
+      let tz = event.timeZone ?? TimeZone.current
+      if !v070SameRrule(
+        v070RruleString(from: event),
+        args["expectedRrule"] as? String,
+        timeZone: tz
+      ) {
+        return [
+          "ok": false, "status": "conflict", "code": "conflict",
+          "reason": "external_change",
+          "error": "事件重复规则已被外部修改，停止旧写入",
+          "currentRrule": v070Any(v070RruleString(from: event)),
+        ]
+      }
+    }
+    return nil
+  }
+
+  private func verifyEvent(_ event: EKEvent?, expected: [String: Any]) -> [String: Any] {
+    guard let event else { return ["ok": false, "reason": "not_found"] }
+    let title = event.title ?? ""
+    let start = Int64(event.startDate.timeIntervalSince1970 * 1000)
+    let end = Int64(event.endDate.timeIntervalSince1970 * 1000)
+    let expTitle = expected["title"] as? String ?? ""
+    let expStart = msDate(expected["startAtMs"])
+    let expEnd = msDate(expected["endAtMs"])
+    let expLoc = expected["location"] as? String
+    var ok = title == expTitle && abs(start - expStart) <= 1000 && abs(end - expEnd) <= 1000
+    if let expLoc {
+      ok = ok &&
+        (event.location ?? "").trimmingCharacters(in: .whitespacesAndNewlines) ==
+        expLoc.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let expAllDay = expected["allDay"] as? Bool {
+      ok = ok && event.isAllDay == expAllDay
+    }
+    if let expCalendar = expected["calendarId"] as? String, !expCalendar.isEmpty {
+      ok = ok && event.calendar?.calendarIdentifier == expCalendar
+    }
+    if expected["rrule"] != nil {
+      ok = ok && v070SameRrule(
+        v070RruleString(from: event),
+        expected["rrule"] as? String,
+        timeZone: event.timeZone ?? TimeZone.current
+      )
+    }
+    if let expectedMinutes = expected["reminderMinutes"] as? [Any] {
+      let wanted = Array(Set(expectedMinutes.compactMap { ($0 as? NSNumber)?.intValue }
+        .filter { $0 >= 0 && $0 <= 10080 })).sorted()
+      ok = ok && v070AlarmMinutes(event) == wanted
+    }
+    let reason: Any = ok ? NSNull() : "readback_mismatch"
+    return [
+      "ok": ok, "eventId": v070Any(event.eventIdentifier ?? event.calendarItemIdentifier),
+      "title": title, "startAtMs": start, "endAtMs": end,
+      "location": v070Any(event.location),
+      "allDay": event.isAllDay,
+      "rrule": v070Any(v070RruleString(from: event)),
+      "calendarId": event.calendar?.calendarIdentifier ?? "",
+      "reminders": v070AlarmMinutes(event),
+      "reason": reason,
+    ]
+  }
+
+  private func v070FindOccurrence(
+    in store: EKEventStore,
+    master: EKEvent,
+    occurrenceStartMs: Int64
+  ) -> EKEvent? {
+    let target = Date(timeIntervalSince1970: Double(occurrenceStartMs) / 1000.0)
+    let duration = max(60, master.endDate.timeIntervalSince(master.startDate))
+    let calendars = master.calendar.map { [$0] }
+    let predicate = store.predicateForEvents(
+      withStart: target.addingTimeInterval(-2),
+      end: target.addingTimeInterval(duration + 2),
+      calendars: calendars
+    )
+    let candidates = store.events(matching: predicate).filter { candidate in
+      abs(candidate.startDate.timeIntervalSince(target)) <= 1.5 &&
+        (candidate.calendarItemIdentifier == master.calendarItemIdentifier ||
+          candidate.eventIdentifier == master.eventIdentifier)
+    }
+    return candidates.sorted {
+      abs($0.startDate.timeIntervalSince(target)) <
+        abs($1.startDate.timeIntervalSince(target))
+    }.first
+  }
+
+  private func v070VerifySavedOccurrence(
+    in store: EKEventStore,
+    preferredId: String?,
+    expectedStartMs: Int64,
+    calendar: EKCalendar,
+    expected: [String: Any]
+  ) -> [String: Any] {
+    if let preferredId, !preferredId.isEmpty,
+       let direct = store.event(withIdentifier: preferredId),
+       abs(Int64(direct.startDate.timeIntervalSince1970 * 1000) - expectedStartMs) <= 1000 {
+      return verifyEvent(direct, expected: expected)
+    }
+    let target = Date(timeIntervalSince1970: Double(expectedStartMs) / 1000.0)
+    let predicate = store.predicateForEvents(
+      withStart: target.addingTimeInterval(-2),
+      end: target.addingTimeInterval(3700),
+      calendars: [calendar]
+    )
+    let expectedTitle = (expected["title"] as? String ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let match = store.events(matching: predicate)
+      .filter {
+        abs($0.startDate.timeIntervalSince(target)) <= 1.5 &&
+          ($0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == expectedTitle
+      }
+      .sorted {
+        abs($0.startDate.timeIntervalSince(target)) <
+          abs($1.startDate.timeIntervalSince(target))
+      }
+      .first
+    return verifyEvent(match, expected: expected)
+  }
+
+  private func writeCalendar(_ args: [String: Any]) -> [String: Any] {
+    let st = calendarStatus()
+    guard st["readGranted"] as? Bool == true, st["writeGranted"] as? Bool == true else {
+      return ["ok": false, "status": "permission_denied", "code": "permission_denied", "error": "未授权写入系统日历"]
+    }
+    let action = (args["action"] as? String) ?? "create"
+    if action == "delete" {
+      guard let rawId = args["eventId"] as? String, let event = (eventStore.event(withIdentifier: rawId) ?? (eventStore.calendarItem(withIdentifier: rawId) as? EKEvent)) else {
+        return ["ok": false, "status": "conflict", "code": "conflict", "error": "事件已不存在"]
+      }
+      if let mismatch = v070ExpectedMismatch(event, args) {
+        return mismatch
+      }
+      let recurring = event.hasRecurrenceRules
+      let wholeSeries = args["wholeSeries"] as? Bool == true
+      let confirmedSingle = args["confirmedSingle"] as? Bool == true
+      if recurring && !wholeSeries && !confirmedSingle {
+        return [
+          "ok": false, "status": "requires_confirmation",
+          "code": "requires_confirmation", "reason": "recurring_series",
+          "error": "这是重复日程，请确认删除本次还是整个系列",
+        ]
+      }
+      if event.hasAttendees && args["confirmedShared"] as? Bool != true {
+        return ["ok": false, "status": "requires_confirmation", "code": "requires_confirmation", "reason": "shared_invite", "error": "这是多人邀请，请确认后再删除"]
+      }
+      if recurring && !wholeSeries {
+        guard let occurrenceMs = (args["occurrenceStartAtMs"] as? NSNumber)?.int64Value,
+              occurrenceMs > 0,
+              let occurrence = v070FindOccurrence(
+                in: eventStore,
+                master: event,
+                occurrenceStartMs: occurrenceMs
+              ) else {
+          return [
+            "ok": false, "status": "bad_occurrence", "code": "bad_occurrence",
+            "error": "找不到要取消的单次重复日程",
+          ]
+        }
+        let exceptionId = occurrence.eventIdentifier
+        do {
+          try eventStore.remove(occurrence, span: .thisEvent, commit: true)
+          let still = occurrenceMs > 0
+            ? v070FindOccurrence(
+                in: eventStore,
+                master: event,
+                occurrenceStartMs: occurrenceMs
+              )
+            : nil
+          if let still, still.status != .canceled {
+            return [
+              "ok": false, "status": "verified_failed",
+              "code": "verified_failed",
+              "error": "单次重复日程移除后仍可读回，未报告成功",
+            ]
+          }
+          return [
+            "ok": true, "status": "deleted", "eventId": rawId,
+            "exceptionEventId": v070Any(exceptionId),
+            "masterEventId": rawId, "occurrenceStartAtMs": occurrenceMs,
+            "recurring": true, "verified": ["ok": true],
+          ]
+        } catch {
+          return [
+            "ok": false, "status": "delete_failed", "code": "delete_failed",
+            "error": error.localizedDescription,
+          ]
+        }
+      }
+      let span: EKSpan = recurring ? .futureEvents : .thisEvent
+      do {
+        try eventStore.remove(event, span: span, commit: true)
+        let still = eventStore.event(withIdentifier: event.eventIdentifier ?? rawId)
+        if still != nil {
+          return [
+            "ok": false, "status": "verified_failed", "code": "verified_failed",
+            "error": "系统日历删除后仍可读回，未报告成功",
+          ]
+        }
+        return [
+          "ok": true, "status": "deleted", "eventId": rawId,
+          "verified": ["ok": true], "recurring": recurring,
+        ]
+      } catch {
+        return ["ok": false, "status": "delete_failed", "code": "delete_failed", "error": error.localizedDescription]
+      }
+    }
+    let startMs = msDate(args["startAtMs"]), endMs = msDate(args["endAtMs"])
+    let title = (args["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard startMs > 0, endMs > startMs, !title.isEmpty else {
+      return ["ok": false, "status": "bad_event", "code": "bad_event", "error": "日程标题或时间无效"]
+    }
+    let location = (args["location"] as? String ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let allDay = args["allDay"] as? Bool == true
+    let timeZone = (args["timeZone"] as? String).flatMap { TimeZone(identifier: $0) }
+      ?? TimeZone.current
+    let rrule = (args["rrule"] as? String ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let minutes = ((args["reminderMinutes"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 >= 0 && $0 <= 10080 }.prefix(8)
+    let expected: [String: Any] = [
+      "title": String(title.prefix(500)), "startAtMs": startMs, "endAtMs": endMs,
+      "location": location, "allDay": allDay, "rrule": rrule,
+      "reminderMinutes": Array(minutes),
+    ]
+    func apply(_ event: EKEvent, includeRecurrence: Bool = true) {
+      event.title = expected["title"] as? String
+      event.startDate = Date(timeIntervalSince1970: Double(startMs) / 1000.0)
+      event.endDate = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
+      event.isAllDay = allDay
+      event.location = location.isEmpty ? nil : location
+      if let desc = args["description"] as? String {
+        let normalized = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        event.notes = normalized.isEmpty ? nil : String(normalized.prefix(4000))
+      }
+      event.timeZone = timeZone
+      event.alarms = minutes.map { EKAlarm(relativeOffset: -Double($0) * 60.0) }
+      if includeRecurrence {
+        v070ApplyRrule(event, raw: rrule, timeZone: timeZone)
+      }
+    }
+    do {
+      if action == "create" {
+        guard let calId = args["calendarId"] as? String,
+              let cal = eventStore.calendars(for: .event).first(where: { $0.calendarIdentifier == calId }) else {
+          return ["ok": false, "status": "bad_event", "code": "bad_event", "error": "请选择可写的系统日历"]
+        }
+        let event = EKEvent(eventStore: eventStore)
+        event.calendar = cal
+        apply(event)
+        var verifyExpected = expected
+        verifyExpected["calendarId"] = cal.calendarIdentifier
+        try eventStore.save(event, span: .thisEvent, commit: true)
+        let verified = verifyEvent(eventStore.event(withIdentifier: event.eventIdentifier ?? ""), expected: verifyExpected)
+        if verified["ok"] as? Bool != true {
+          if let id = event.eventIdentifier, let saved = eventStore.event(withIdentifier: id) { try? eventStore.remove(saved, span: .thisEvent, commit: true) }
+          return ["ok": false, "status": "verified_failed", "code": "verified_failed", "error": "系统日历回读校验失败，未报告已保存", "verified": verified]
+        }
+        return [
+          "ok": true, "status": "saved",
+          "eventId": event.eventIdentifier ?? "",
+          "recurring": !rrule.isEmpty, "verified": verified,
+        ]
+      }
+      if action == "update" {
+        guard let rawId = args["eventId"] as? String, let event = (eventStore.event(withIdentifier: rawId) ?? (eventStore.calendarItem(withIdentifier: rawId) as? EKEvent)) else {
+          return ["ok": false, "status": "conflict", "code": "conflict", "error": "事件已不存在"]
+        }
+        if let mismatch = v070ExpectedMismatch(event, args) {
+          return mismatch
+        }
+        let existingRecurring = event.hasRecurrenceRules
+        let wholeSeries = args["wholeSeries"] as? Bool == true
+        let confirmedSingle = args["confirmedSingle"] as? Bool == true
+        if existingRecurring && !wholeSeries && !confirmedSingle {
+          return ["ok": false, "status": "requires_confirmation", "code": "requires_confirmation", "reason": "recurring_series", "error": "这是重复日程，请确认是只改本次还是整个系列"]
+        }
+        if event.hasAttendees && args["confirmedShared"] as? Bool != true {
+          return ["ok": false, "status": "requires_confirmation", "code": "requires_confirmation", "reason": "shared_invite", "error": "这是多人邀请，请确认后再修改"]
+        }
+        if existingRecurring && !wholeSeries {
+          guard let occurrenceMs = (args["occurrenceStartAtMs"] as? NSNumber)?.int64Value,
+                occurrenceMs > 0,
+                let occurrence = v070FindOccurrence(
+                  in: eventStore,
+                  master: event,
+                  occurrenceStartMs: occurrenceMs
+                ),
+                let calendar = occurrence.calendar else {
+            return [
+              "ok": false, "status": "bad_occurrence",
+              "code": "bad_occurrence",
+              "error": "找不到要修改的单次重复日程",
+            ]
+          }
+          apply(occurrence, includeRecurrence: false)
+          let preferredId = occurrence.eventIdentifier
+          try eventStore.save(occurrence, span: .thisEvent, commit: true)
+          let verified = v070VerifySavedOccurrence(
+            in: eventStore,
+            preferredId: occurrence.eventIdentifier ?? preferredId,
+            expectedStartMs: startMs,
+            calendar: calendar,
+            expected: expected
+          )
+          if verified["ok"] as? Bool != true {
+            return [
+              "ok": false, "status": "verified_failed",
+              "code": "verified_failed",
+              "error": "单次重复日程回读校验失败，未报告已保存",
+              "verified": verified,
+            ]
+          }
+          return [
+            "ok": true, "status": "saved", "eventId": rawId,
+            "exceptionEventId": occurrence.eventIdentifier ?? "",
+            "masterEventId": rawId, "occurrenceStartAtMs": occurrenceMs,
+            "recurring": true, "verified": verified,
+          ]
+        }
+        apply(event)
+        var verifyExpected = expected
+        verifyExpected["calendarId"] = event.calendar?.calendarIdentifier ?? ""
+        let span: EKSpan = (existingRecurring || !rrule.isEmpty) ? .futureEvents : .thisEvent
+        try eventStore.save(event, span: span, commit: true)
+        let verified = verifyEvent((eventStore.event(withIdentifier: event.eventIdentifier ?? "") ?? (eventStore.calendarItem(withIdentifier: event.calendarItemIdentifier) as? EKEvent)), expected: verifyExpected)
+        if verified["ok"] as? Bool != true {
+          return ["ok": false, "status": "verified_failed", "code": "verified_failed", "error": "系统日历回读校验失败，未报告已保存", "verified": verified]
+        }
+        return [
+          "ok": true, "status": "saved",
+          "eventId": event.eventIdentifier ?? rawId,
+          "recurring": !rrule.isEmpty, "verified": verified,
+        ]
+      }
+      return ["ok": false, "status": "bad_action", "code": "bad_action", "error": "未知日历操作"]
+    } catch {
+      return ["ok": false, "status": action == "update" ? "conflict" : "write_failed", "code": "write_failed", "error": error.localizedDescription]
+    }
+  }
+
+  // MARK: local content analyze (text/PDF/offline OCR)
+  private func analyzeContent(_ args: [String: Any]) -> [String: Any] {
+    let path = args["path"] as? String ?? ""
+    let url = URL(fileURLWithPath: path)
+    let name = safeLeaf((args["name"] as? String)?.isEmpty == false ? args["name"] as? String : url.lastPathComponent, fallback: "file")
+    let authorizedRoots = [inboxDir()?.path, FileManager.default.temporaryDirectory.path].compactMap { $0 }
+    let standardized = url.standardizedFileURL.path
+    guard authorizedRoots.contains(where: { standardized.hasPrefix($0 + "/") }),
+          let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+          values.isRegularFile == true else {
+      return ["ok": false, "kind": "error", "errorCode": "file_unreadable", "error": "文件不可读或不在允许的目录内"]
+    }
+    let size = Int64(values.fileSize ?? 0)
+    guard size <= 120 * 1024 * 1024, let digest = sha256File(url) else {
+      return ["ok": false, "kind": "error", "errorCode": "file_unreadable", "error": "文件不可读或过大"]
+    }
+    let mime = mimeFor(url)
+    let ext = url.pathExtension.lowercased()
+    var base: [String: Any] = [
+      "ok": true, "path": url.path, "name": name, "mime": mime, "bytes": size, "sha256": digest,
+    ]
+    let textLike = mime.hasPrefix("text/") || ["txt", "md", "csv", "json", "log", "xml", "ics", "yaml", "yml"].contains(ext)
+    if textLike {
+      let data = (try? Data(contentsOf: url)) ?? Data()
+      let clipped = data.prefix(512 * 1024)
+      var text = String(data: clipped, encoding: .utf8) ?? String(data: clipped, encoding: .isoLatin1) ?? ""
+      if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+      text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      base["kind"] = "text"; base["text"] = text
+      base["pages"] = [["page": 1, "text": text]]
+      if data.count > 512 * 1024 { base["truncated"] = true }
+      return base
+    }
+    if mime == "application/pdf" || ext == "pdf" {
+      if let pdf = PDFDocument(url: url) {
+        var pages: [[String: Any]] = []
+        var all: [String] = []
+        for index in 0..<min(pdf.pageCount, 80) {
+          let text = (pdf.page(at: index)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+          if !text.isEmpty { pages.append(["page": index + 1, "text": text]); all.append(text) }
+        }
+        let joined = all.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !joined.isEmpty {
+          base["kind"] = "pdf"; base["text"] = joined; base["pages"] = pages
+        } else {
+          base["kind"] = "pdf_no_text"; base["text"] = ""; base["pages"] = []
+          base["errorCode"] = "pdf_no_text"; base["error"] = "PDF 未提取到可用文字，已保留原件供手动填写"
+        }
+      } else {
+        base["kind"] = "pdf_no_text"; base["text"] = ""; base["pages"] = []
+        base["errorCode"] = "pdf_no_text"; base["error"] = "PDF 无法解析，已保留原件供手动填写"
+      }
+      return base
+    }
+    if mime.hasPrefix("image/") || ["png", "jpg", "jpeg", "webp", "heic", "bmp", "tiff"].contains(ext) {
+      guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+              kCGImageSourceCreateThumbnailFromImageAlways: true,
+              kCGImageSourceCreateThumbnailWithTransform: true,
+              kCGImageSourceThumbnailMaxPixelSize: 2600,
+            ] as CFDictionary) else {
+        base["kind"] = "image_no_text"; base["text"] = ""
+        base["errorCode"] = "ocr_unavailable"; base["error"] = "无法读取图片，已保留原件供手动填写"
+        return base
+      }
+      let request = VNRecognizeTextRequest()
+      request.recognitionLevel = .accurate
+      request.usesLanguageCorrection = true
+      request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+      do {
+        try handler.perform([request])
+        let observations = request.results ?? []
+        let width = Double(cgImage.width), height = Double(cgImage.height)
+        var regions: [[String: Any]] = []
+        var lines: [String] = []
+        for obs in observations {
+          guard let candidate = obs.topCandidates(1).first else { continue }
+          let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+          if text.isEmpty { continue }
+          lines.append(text)
+          let box = obs.boundingBox
+          regions.append([
+            "text": text,
+            "left": Double(box.minX) * width,
+            "top": (1.0 - Double(box.maxY)) * height,
+            "right": Double(box.maxX) * width,
+            "bottom": (1.0 - Double(box.minY)) * height,
+            "page": 1,
+          ])
+        }
+        let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if joined.isEmpty {
+          base["kind"] = "image_no_text"; base["text"] = ""
+          base["errorCode"] = "ocr_no_text"; base["error"] = "图片中未识别到可用文字，已保留原件供手动填写"
+        } else {
+          base["kind"] = "image_ocr"; base["text"] = joined; base["regions"] = regions
+          base["ocrEngine"] = "macos_vision_on_device"
+          base["ocrWidth"] = cgImage.width; base["ocrHeight"] = cgImage.height
+        }
+      } catch {
+        base["kind"] = "image_no_text"; base["text"] = ""
+        base["errorCode"] = "ocr_unavailable"; base["error"] = "离线图片文字识别不可用，已保留原件供手动填写"
+      }
+      return base
+    }
+    base["kind"] = "binary"; base["text"] = ""
+    return base
+  }
+
+  // MARK: watch snapshot
+  private func openWatchOriginal(_ args: [String: Any]) -> [String: Any] {
+    let grantId = args["grantId"] as? String ?? ""
+    guard let purpose = v070GrantPurpose(grantId), purpose == "watch" else {
+      return ["ok": false, "code": "missing", "error": "监听目录授权不存在"]
+    }
+    guard let rootPath = MozeDefaults.shared.string(forKey: v070DirKey("watch")),
+          !rootPath.isEmpty else {
+      return ["ok": false, "code": "missing", "error": "尚未选择监听的目录"]
+    }
+    let raw = (args["relativePath"] as? String ?? "").replacingOccurrences(of: "\\", with: "/")
+    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty, clean.count <= 1024, !clean.hasPrefix("/") else {
+      return ["ok": false, "code": "bad_path", "error": "原件路径无效"]
+    }
+    let parts = clean.split(separator: "/").map(String.init)
+    guard !parts.isEmpty, parts.count <= 8,
+          !parts.contains(where: { $0 == "." || $0 == ".." || $0.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) }) else {
+      return ["ok": false, "code": "bad_path", "error": "原件路径无效"]
+    }
+    let fm = FileManager.default
+    let root = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
+    guard fm.fileExists(atPath: root.path), fm.isReadableFile(atPath: root.path) else {
+      return ["ok": false, "code": "permission_revoked", "error": "目录权限已撤销，无法打开原件"]
+    }
+    let target = root.appendingPathComponent(clean).standardizedFileURL
+    let rootPrefix = root.resolvingSymlinksInPath().path + "/"
+    let resolved = target.resolvingSymlinksInPath().standardizedFileURL
+    guard resolved.path.hasPrefix(rootPrefix) else {
+      return ["ok": false, "code": "bad_path", "error": "原件不在已授权监听目录内"]
+    }
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), !isDir.boolValue,
+          fm.isReadableFile(atPath: resolved.path) else {
+      return ["ok": false, "code": "not_found", "error": "原件已移动、改名或不可读"]
+    }
+    let opened = v070OnMainSync { NSWorkspace.shared.open(resolved) }
+    if opened {
+      return ["ok": true, "opened": true]
+    }
+    return ["ok": false, "code": "no_handler", "error": "系统没有可用应用打开此文件"]
+  }
+
+  private func watchSnapshot(_ args: [String: Any]) -> [String: Any] {
+    let grantId = args["grantId"] as? String ?? "mac_watch"
+    guard let purpose = v070GrantPurpose(grantId), purpose == "watch" else {
+      return ["ok": false, "code": "missing", "error": "监听目录不存在", "granted": false, "files": []]
+    }
+    guard let path = MozeDefaults.shared.string(forKey: v070DirKey("watch")), !path.isEmpty else {
+      return ["ok": false, "code": "missing", "error": "尚未选择监听的目录", "granted": false, "files": []]
+    }
+    let root = URL(fileURLWithPath: path, isDirectory: true)
+    var isDir: ObjCBool = false
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+      stopWatchSources(grantId)
+      return ["ok": false, "code": "permission_revoked", "error": "监听目录已不可用或权限已撤销", "granted": false, "files": []]
+    }
+    guard fm.isReadableFile(atPath: root.path) else {
+      stopWatchSources(grantId)
+      return ["ok": false, "code": "permission_revoked", "error": "目录权限已撤销，停止读取和预览", "granted": false, "files": []]
+    }
+    installWatchSources(root: root, grantId: grantId)
+    var files: [[String: Any]] = []
+    var truncated = false
+    let rootPath = root.standardizedFileURL.path + "/"
+    if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey], options: [], errorHandler: { _, _ in true }) {
+      for case let url as URL in enumerator {
+        let rel = String(url.standardizedFileURL.path.dropFirst(rootPath.count))
+        let depth = rel.split(separator: "/").count
+        if depth > 4 { enumerator.skipDescendants(); continue }
+        let leaf = url.lastPathComponent
+        if leaf.hasPrefix(".") || leaf.lowercased().hasSuffix(".tmp") || leaf.lowercased().hasSuffix(".part") { continue }
+        guard let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+              rv.isRegularFile == true, rv.isSymbolicLink != true, let size = rv.fileSize, size <= 120 * 1024 * 1024 else { continue }
+        if files.count >= 200 { truncated = true; break }
+        guard let digest = sha256File(url) else { continue }
+        let mime = mimeFor(url)
+        let lower = leaf.lowercased()
+        let textLike = mime.hasPrefix("text/") || mime == "application/json" || lower.hasSuffix(".csv") || lower.hasSuffix(".txt") || lower.hasSuffix(".md")
+        var content: Any = NSNull()
+        if textLike, let handle = try? FileHandle(forReadingFrom: url) {
+          defer { try? handle.close() }
+          let data = (try? handle.read(upToCount: 512 * 1024)) ?? Data()
+          var text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+          if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+          content = text
+        }
+        let modified = Int64((rv.contentModificationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970 * 1000)
+        files.append([
+          "path": rel, "name": leaf, "relativePath": rel, "modifiedMs": modified,
+          "bytes": size, "mime": mime, "content": content, "version": digest, "sha256": digest,
+        ])
+      }
+    }
+    files.sort { ($0["path"] as? String ?? "") < ($1["path"] as? String ?? "") }
+    return [
+      "ok": true, "granted": true, "files": files, "truncated": truncated,
+      "checkedAtMs": Int64(Date().timeIntervalSince1970 * 1000), "label": root.lastPathComponent,
+    ]
+  }
+
+  // MARK: delegation (share dir candidates -> phone; phone -> prep doc)
+  private func shareDir() -> URL? {
+    guard let path = MozeDefaults.shared.string(forKey: v070DirKey("share")), !path.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+    return url
+  }
+
+  private func prepDir() -> URL? {
+    guard let path = MozeDefaults.shared.string(forKey: v070DirKey("prepDoc")), !path.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+    return url
+  }
+
+  private func candidateId(_ rel: String) -> String {
+    "cand_" + String(sha256Hex(Data(rel.utf8)).prefix(16))
+  }
+
+  private func listShareCandidates(name: String?) -> [[String: Any]] {
+    guard let root = shareDir() else { return [] }
+    let fm = FileManager.default
+    let rootPath = root.standardizedFileURL.path + "/"
+    var out: [[String: Any]] = []
+    let wanted = name?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey], options: [], errorHandler: { _, _ in true }) {
+      for case let url as URL in enumerator {
+        let rel = String(url.standardizedFileURL.path.dropFirst(rootPath.count))
+        if rel.split(separator: "/").count > 3 { enumerator.skipDescendants(); continue }
+        let leaf = url.lastPathComponent
+        if leaf.hasPrefix(".") { continue }
+        if let wanted, !wanted.isEmpty, !leaf.lowercased().contains(wanted) { continue }
+        guard let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+              rv.isRegularFile == true, rv.isSymbolicLink != true, let size = rv.fileSize, size <= 250 * 1024 * 1024 else { continue }
+        if out.count >= 20 { break }
+        guard let digest = sha256File(url) else { continue }
+        let modified = Int64((rv.contentModificationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970 * 1000)
+        out.append([
+          "id": candidateId(rel), "name": leaf, "relativePath": rel, "bytes": size,
+          "modifiedMs": modified, "sha256": digest, "version": digest,
+          "mime": mimeFor(url),
+        ])
+      }
+    }
+    out.sort { ($0["relativePath"] as? String ?? "") < ($1["relativePath"] as? String ?? "") }
+    return out
+  }
+
+  private func delegateList(name: String?) -> [String: Any] {
+    guard let root = shareDir() else {
+      return ["ok": false, "status": "needs_directory", "code": "needs_directory",
+              "error": "请先在 Mac 端选择要共享的目录", "candidates": []]
+    }
+    return ["ok": true, "status": "listed", "sharedDirLabel": root.lastPathComponent,
+            "candidates": listShareCandidates(name: name)]
+  }
+
+  private func delegateRead(_ body: [String: Any]) -> [String: Any] {
+    guard let root = shareDir() else {
+      return ["ok": false, "status": "needs_directory", "error": "共享目录尚未选择或不可用"]
+    }
+    guard let cid = body["candidateId"] as? String, cid.hasPrefix("cand_"),
+          let offset = (body["offset"] as? NSNumber)?.int64Value, offset >= 0,
+          let maxBytes = (body["maxBytes"] as? NSNumber)?.int64Value, maxBytes > 0 else {
+      return ["ok": false, "status": "invalid", "error": "读取参数无效"]
+    }
+    let limit = min(maxBytes, 262_144)
+    // Resolve only by re-enumerating the user-selected directory; never accept a path.
+    guard let found = listShareCandidates(name: nil).first(where: { ($0["id"] as? String) == cid }),
+          let rel = found["relativePath"] as? String,
+          let sha = found["sha256"] as? String,
+          let size = found["bytes"] as? Int64 else {
+      return ["ok": false, "status": "not_found", "error": "候选文件已变化或不存在"]
+    }
+    let url = root.appendingPathComponent(rel)
+    guard url.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/"),
+          let handle = try? FileHandle(forReadingFrom: url) else {
+      return ["ok": false, "status": "not_found", "error": "文件不可读"]
+    }
+    defer { try? handle.close() }
+    do {
+      try handle.seek(toOffset: UInt64(offset))
+      let chunk = try handle.read(upToCount: Int(min(limit, max(Int64(0), size - offset)))) ?? Data()
+      if chunk.isEmpty && offset < size { return ["ok": false, "status": "failed", "error": "读取分块失败"] }
+      return [
+        "ok": true, "status": "chunk", "candidateId": cid, "name": found["name"] ?? "",
+        "size": size, "sha256": sha, "offset": offset,
+        "nextOffset": offset + Int64(chunk.count),
+        "chunkBase64": chunk.base64EncodedString(),
+      ]
+    } catch {
+      return ["ok": false, "status": "failed", "error": error.localizedDescription]
+    }
+  }
+
+  private func prepReceiptsFile() -> URL? {
+    guard let base = supportDir() else { return nil }
+    return base.appendingPathComponent("moze_v070_prep_receipts.json")
+  }
+
+  private func loadPrepReceipts() -> [String: [String: Any]] {
+    guard let file = prepReceiptsFile(), let data = try? Data(contentsOf: file),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else { return [:] }
+    return obj
+  }
+
+  private func savePrepReceipts(_ receipts: [String: [String: Any]]) -> Bool {
+    guard let file = prepReceiptsFile(), let data = try? JSONSerialization.data(withJSONObject: receipts, options: [.sortedKeys]) else { return false }
+    return (try? data.write(to: file, options: .atomic)) != nil
+  }
+
+  private func delegateCreatePrepDoc(_ body: [String: Any]) -> [String: Any] {
+    guard let dir = prepDir() else {
+      return ["ok": false, "status": "needs_directory", "code": "needs_directory",
+              "error": "请先在 Mac 端选择保存会前清单的目录"]
+    }
+    let planId = body["planId"] as? String ?? ""
+    guard planId.range(of: #"^[A-Za-z0-9_.:-]{4,64}$"#, options: .regularExpression) != nil else {
+      return ["ok": false, "status": "invalid", "error": "计划编号无效"]
+    }
+    let title = (body["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let content = body["content"] as? String ?? ""
+    let fileName = safeLeaf(body["fileName"] as? String, fallback: "会前清单.md")
+    guard !title.isEmpty, title.count <= 200, !content.isEmpty, content.utf8.count <= 300 * 1024,
+          fileName.lowercased().hasSuffix(".md"), !fileName.lowercased().hasSuffix(".part") else {
+      return ["ok": false, "status": "invalid", "error": "会前清单参数无效"]
+    }
+    let data = Data(content.utf8)
+    let digest = sha256Hex(data)
+    let dirPath = dir.standardizedFileURL.path + "/"
+    lock.lock()
+    defer { lock.unlock() }
+    var receipts = loadPrepReceipts()
+    if let prior = receipts[planId], let relName = prior["fileName"] as? String, let priorSha = prior["sha256"] as? String {
+      let priorUrl = dir.appendingPathComponent(relName)
+      if priorUrl.standardizedFileURL.path.hasPrefix(dirPath), let onDisk = try? Data(contentsOf: priorUrl), sha256Hex(onDisk) == priorSha {
+        return [
+          "ok": true, "status": "existing", "existing": true, "planId": planId,
+          "fileName": relName, "location": priorUrl.path, "targetDirLabel": dir.lastPathComponent,
+          "sha256": priorSha, "bytes": onDisk.count,
+        ]
+      }
+      if priorUrl.standardizedFileURL.path.hasPrefix(dirPath), FileManager.default.fileExists(atPath: priorUrl.path) {
+        return ["ok": false, "status": "needs_verify", "code": "needs_verify",
+          "error": "已有回执与磁盘文件不一致，停在待核对，不会重复写入"]
+      }
+      // Missing prior output: verify failed; do not silently duplicate unless caller retries explicitly.
+      return ["ok": false, "status": "needs_verify", "code": "needs_verify",
+        "error": "之前写入的清单已不在目录中，请核对后再决定是否重写"]
+    }
+    var target = dir.appendingPathComponent(fileName)
+    if FileManager.default.fileExists(atPath: target.path) {
+      if let existing = try? Data(contentsOf: target), sha256Hex(existing) == digest {
+        receipts[planId] = ["fileName": target.lastPathComponent, "sha256": digest, "bytes": existing.count, "createdAtMs": Int64(Date().timeIntervalSince1970 * 1000)]
+        _ = savePrepReceipts(receipts)
+        return ["ok": true, "status": "existing", "existing": true, "planId": planId,
+                "fileName": target.lastPathComponent, "location": target.path,
+                "targetDirLabel": dir.lastPathComponent, "sha256": digest, "bytes": existing.count]
+      }
+      let stem = (fileName as NSString).deletingPathExtension
+      let ext = (fileName as NSString).pathExtension
+      var n = 1
+      repeat {
+        n += 1
+        let nextName = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
+        target = dir.appendingPathComponent(nextName)
+      } while FileManager.default.fileExists(atPath: target.path) && n < 100
+      if FileManager.default.fileExists(atPath: target.path) {
+        return ["ok": false, "status": "conflict", "error": "目标目录同名文件过多"]
+      }
+    }
+    do {
+      try data.write(to: target, options: [.withoutOverwriting, .atomic])
+      guard let readBack = try? Data(contentsOf: target), readBack == data else {
+        try? FileManager.default.removeItem(at: target)
+        return ["ok": false, "status": "verified_failed", "error": "文件回读校验失败"]
+      }
+      let receipt: [String: Any] = [
+        "fileName": target.lastPathComponent, "sha256": digest, "bytes": readBack.count,
+        "createdAtMs": Int64(Date().timeIntervalSince1970 * 1000),
+      ]
+      receipts[planId] = receipt
+      guard savePrepReceipts(receipts) else {
+        return ["ok": false, "status": "verified_failed", "error": "回执保存失败，已写入文件但未确认完成"]
+      }
+      return [
+        "ok": true, "status": "created", "existing": false, "planId": planId,
+        "fileName": target.lastPathComponent, "location": target.path,
+        "targetDirLabel": dir.lastPathComponent, "sha256": digest, "bytes": readBack.count,
+      ]
+    } catch {
+      return ["ok": false, "status": "write_failed", "error": error.localizedDescription]
+    }
+  }
+
+  private func delegateVerify(_ body: [String: Any]) -> [String: Any] {
+    let planId = body["planId"] as? String ?? ""
+    guard let dir = prepDir() else { return ["ok": false, "status": "needs_directory"] }
+    lock.lock(); let receipts = loadPrepReceipts(); lock.unlock()
+    guard let prior = receipts[planId], let name = prior["fileName"] as? String, let sha = prior["sha256"] as? String else {
+      return ["ok": false, "status": "not_found"]
+    }
+    let url = dir.appendingPathComponent(name)
+    guard url.standardizedFileURL.path.hasPrefix(dir.standardizedFileURL.path + "/"),
+          let data = try? Data(contentsOf: url) else {
+      return ["ok": false, "status": "not_found", "error": "清单文件已不在原位置"]
+    }
+    let now = sha256Hex(data)
+    return ["ok": now == sha, "status": now == sha ? "verified" : "replaced", "planId": planId,
+            "fileName": name, "location": url.path, "sha256": now, "bytes": data.count]
+  }
+
+  /// Companion desktop `/delegate` endpoint (called only through the
+  /// authenticated, file-grant-checked proxy).
+  func desktopDelegate(_ body: [String: Any]) -> [String: Any] {
+    let action = body["action"] as? String ?? ""
+    switch action {
+    case "list": return delegateList(name: body["name"] as? String)
+    case "read": return delegateRead(body)
+    case "createPrepDoc": return delegateCreatePrepDoc(body)
+    case "verify": return delegateVerify(body)
+    case "status":
+      return ["ok": true, "sharedDir": v070Any(shareDir()?.lastPathComponent),
+              "prepDir": v070Any(prepDir()?.lastPathComponent)]
+    default: return ["ok": false, "status": "unsupported", "error": "未知委托动作"]
+    }
+  }
+
+  private func fileAction(_ args: [String: Any]) -> [String: Any] {
+    let action = args["action"] as? String ?? "open"
+    let path = args["path"] as? String ?? ""
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    var roots = [FileManager.default.temporaryDirectory.standardizedFileURL.path]
+    if let inbox = inboxDir() { roots.append(inbox.standardizedFileURL.path) }
+    if let prep = prepDir() { roots.append(prep.standardizedFileURL.path) }
+    guard roots.contains(where: { url.path.hasPrefix($0 + "/") }),
+          let rv = try? url.resourceValues(forKeys: [.isRegularFileKey]), rv.isRegularFile == true else {
+      return ["ok": false, "status": "invalid", "error": "文件不在此功能可打开的目录内"]
+    }
+    let ok: Bool
+    if action == "locate" {
+      handoffPerformOnMainSync { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+      ok = true
+    } else {
+      ok = handoffOpenOnMacSync(url) == "opened"
+    }
+    return ["ok": ok, "status": ok ? (action == "locate" ? "located" : "opened") : "failed", "name": url.lastPathComponent]
+  }
+
+  // MARK: reminders (local notifications + timers)
+  private func v070RemindersFile() -> URL? {
+    supportDir()?.appendingPathComponent("moze_v070_reminders.json")
+  }
+
+  private func syncReminders(_ rawItems: [Any]) -> [String: Any] {
+    var active: [[String: Any]] = []
+    for item in rawItems {
+      guard let map = item as? [String: Any] else { continue }
+      let status = map["status"] as? String ?? ""
+      if status == "done" || status == "cancelled" || status == "completed" { continue }
+      guard let id = (map["reminderId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+            let due = (map["dueAtMs"] as? NSNumber)?.int64Value, due > 0 else { continue }
+      var kept = map
+      kept["reminderId"] = id
+      kept["dueAtMs"] = due
+      kept["_v070"] = true
+      active.append(kept)
+    }
+    guard let file = v070RemindersFile() else {
+      return ["granted": false, "platform": "macos", "reason": "support_directory_unavailable", "synced": 0]
+    }
+    let oldIds: [String] = (try? Data(contentsOf: file))
+      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }?
+      .compactMap { $0["reminderId"] as? String } ?? []
+    let newIds = Set(active.compactMap { $0["reminderId"] as? String })
+    for stale in oldIds where !newIds.contains(stale) {
+      MozeFrontendBridge.shared.cancelV070ReminderTimer(stale)
+    }
+    do {
+      let data = try JSONSerialization.data(withJSONObject: active, options: [.sortedKeys])
+      try data.write(to: file, options: .atomic)
+    } catch {
+      return [
+        "ok": false, "granted": false, "status": "persist_failed",
+        "platform": "macos", "synced": 0,
+        "error": "本地提醒清单保存失败：\(error.localizedDescription)",
+      ]
+    }
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    let notifAllowed: Bool
+    let status = v070NotificationSync(timeout: 1.5)
+    notifAllowed = status ?? false
+    for item in active {
+      guard let id = item["reminderId"] as? String, let due = (item["dueAtMs"] as? NSNumber)?.int64Value else { continue }
+      if due > nowMs {
+        MozeFrontendBridge.shared.armV070ReminderTimer(reminderId: id, dueAtMs: due, args: item, storeFile: file)
+      }
+    }
+    let reason: Any = status == nil
+      ? "notification_status_unavailable"
+      : (notifAllowed ? (NSNull() as Any) : "system_notifications_disabled")
+    return ["granted": notifAllowed, "platform": "macos", "synced": active.count, "reason": reason]
+  }
+
+  private func v070NotificationSync(timeout: TimeInterval) -> Bool? {
+    let sem = DispatchSemaphore(value: 0)
+    var allowed = false
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      sem.signal()
+    }
+    if sem.wait(timeout: .now() + timeout) == .success { return allowed }
+    return nil
+  }
+
+  private func v070ReminderPermissionState() -> [String: Any] {
+    if MozeInstanceScope.isQaIsolated() || Bundle.main.bundleURL.pathExtension != "app" ||
+        Bundle.main.bundleIdentifier == nil {
+      return [
+        "granted": false, "exactAlarmAllowed": false, "platform": "macos",
+        "reason": "qa_isolated_in_app_only",
+      ]
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var granted = false
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      granted = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 1.5)
+    return [
+      "granted": granted,
+      "exactAlarmAllowed": granted,
+      "platform": "macos",
+      "reason": granted ? NSNull() : "system_notifications_disabled",
+    ]
+  }
+
+  private func reminderPermission(request: Bool, result: @escaping FlutterResult) {
+    let state = v070ReminderPermissionState()
+    guard request, state["reason"] as? String != "qa_isolated_in_app_only" else {
+      result(state)
+      return
+    }
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+      DispatchQueue.main.async {
+        result(self.v070ReminderPermissionState())
+      }
+    }
+  }
+
+  // MARK: sync method switch (called from MozeFrontendBridge.handle on worker queue)
+  func handleSync(_ method: String, args: [String: Any]) throws -> Any? {
+    switch method {
+    case "v070TakePendingShare": return ["ok": true, "events": []]
+    case "v070AckShare": return ["ok": true]
+    case "v070ContentAnalyze": return analyzeContent(args)
+    case "v070WatchSnapshot": return watchSnapshot(args)
+    case "v070WatchOpen": return openWatchOriginal(args)
+    case "v070WatchRelease":
+      let grantId = args["grantId"] as? String ?? "mac_watch"
+      if let purpose = v070GrantPurpose(grantId) {
+        stopWatchSources(grantId)
+        MozeDefaults.shared.removeObject(forKey: v070DirKey(purpose))
+        return ["ok": true]
+      }
+      return ["ok": false]
+    case "v070CalendarStatus": return calendarStatus()
+    case "v070ListCalendars": return listCalendars()
+    case "v070ReadCalendar": return readCalendar(args)
+    case "v070WriteCalendarEvent": return writeCalendar(args)
+    case "v070DelegateList": return delegateList(name: args["name"] as? String)
+    case "v070DelegateFetch":
+      return ["ok": false, "status": "not_supported", "error": "Mac 端不需要从自身取文件"]
+    case "v070DelegatePrepDoc": return delegateCreatePrepDoc(args)
+    case "v070DelegateVerify": return delegateVerify(args)
+    case "v070ComputerCapabilities":
+      return [
+        "ok": false, "status": "unsupported",
+        "error": "macOS 端负责向已配对手机提供能力，不需要再向另一台 Mac 委托。",
+      ]
+    case "v070FileAction": return fileAction(args)
+    case "v070SpeechPermission":
+      return v070OnMainSync { self.speechPermissionState(request: false) }
+    case "v070SpeechStart":
+      return v070OnMainSync { self.startSpeech(args) }
+    case "v070SpeechStop":
+      let reason = args["reason"] as? String ?? "user"
+      v070OnMainSync { self.stopSpeechInternal(reason: reason, emit: true, stopTts: true) }
+      return ["ok": true]
+    case "v070Speak":
+      return v070OnMainSync { self.speak(args) }
+    case "v070StopSpeaking":
+      let sid = args["sessionId"] as? String
+      let reply = v070OnMainSync { () -> [String: Any] in
+        if let sid, !sid.isEmpty, let current = self.speechSessionId, sid != current {
+          return ["ok": true, "stopped": false, "stale": true]
+        }
+        self.stopTts()
+        return ["ok": true, "stopped": true]
+      }
+      return reply
+    case "v070SyncReminders":
+      return syncReminders((args["items"] as? [Any]) ?? [])
+    case "v070ReminderPermission":
+      return v070ReminderPermissionState()
+    case "v070PickFiles", "v070PickDirectory", "v070RequestCalendarPermission":
+      // Async methods are intercepted before the general dispatcher; keep
+      // parity cases honest if called directly.
+      return ["ok": false, "code": "async_only", "error": "此方法需要在主线程异步调用"]
+    default:
+      return ["ok": false, "code": "unsupported", "error": "不支持的方法"]
+    }
+  }
+
+  private func v070OnMainSync<T>(_ block: @escaping () -> T) -> T {
+    if Thread.isMainThread { return block() }
+    let sem = DispatchSemaphore(value: 0)
+    var value: T!
+    DispatchQueue.main.async {
+      value = block()
+      sem.signal()
+    }
+    sem.wait()
+    return value
+  }
+
+  // MARK: speech permissions + recognition + TTS (implemented below)
+  /// 在触碰任何 TCC 受保护接口前先核对当前运行 bundle 的 Info.plist 用途说明。
+  /// TCC 对缺失 key 的进程直接 SIGABRT（不可捕获），此自检把硬崩溃降级为可控错误返回。
+  private func speechUsageKeysPresent() -> (mic: Bool, speech: Bool) {
+    let dict = Bundle.main.infoDictionary ?? [:]
+    let micStr = (dict["NSMicrophoneUsageDescription"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let spStr = (dict["NSSpeechRecognitionUsageDescription"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return (mic: !micStr.isEmpty, speech: !spStr.isEmpty)
+  }
+
+  /// 纯只读探测麦克风输入设备是否可用（不启动引擎、不弹权限框）。
+  private func audioInputAvailable() -> Bool {
+    let engine = AVAudioEngine()
+    let format = engine.inputNode.outputFormat(forBus: 0)
+    return format.sampleRate > 0 && format.channelCount > 0
+  }
+
+  func speechPermissionState(request: Bool) -> [String: Any] {
+    let keys = speechUsageKeysPresent()
+    let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+    let micGranted = micStatus == .authorized
+    // 只有 usage description 存在时才查询语音识别授权状态，绝不触碰可能触发 TCC 崩溃的路径
+    let speechStatus: SFSpeechRecognizerAuthorizationStatus = keys.speech ? SFSpeechRecognizer.authorizationStatus() : .denied
+    let locale = Locale(identifier: Locale.preferredLanguages.first ?? "zh-CN")
+    let recognizer = SFSpeechRecognizer(locale: locale)
+    let available = keys.speech && recognizer?.isAvailable == true
+    let onDevice = available && recognizer?.supportsOnDeviceRecognition == true
+    let speechAllowed = keys.speech && speechStatus == .authorized
+    let inputAvailable = audioInputAvailable()
+    let reason: Any = !keys.speech || !keys.mic
+      ? "missing_usage_description"
+      : (!micGranted
+        ? "microphone_permission_missing"
+        : (!speechAllowed
+          ? "speech_permission_missing"
+          : (!inputAvailable
+            ? "audio_input_unavailable"
+            : (!available ? "speech_engine_unavailable" : (!onDevice ? "network_engine_consent_required" : (NSNull() as Any))))))
+    return [
+      "platform": "macos",
+      "micGranted": micGranted,
+      "micPermissionStatus": micStatus.rawValue,
+      "speechStatus": speechStatus.rawValue,
+      "speechAuthorized": speechAllowed,
+      "speechAvailable": available,
+      "onDeviceAvailable": onDevice,
+      "audioInputAvailable": inputAvailable,
+      "micUsageKeyPresent": keys.mic,
+      "speechUsageKeyPresent": keys.speech,
+      "requiresNetworkConsent": available && !onDevice,
+      "engine": onDevice ? "macos_speech_on_device" : (available ? "macos_speech_system" : "unavailable"),
+      "supportsButtonBargeIn": true,
+      "supportsNaturalBargeIn": false,
+      "localTtsOnly": true,
+      "reason": reason,
+    ]
+  }
+
+  /// 必须在主线程调用；先麦克风后语音识别串行请求，避免并发弹窗竞态。
+  private func speechPermission(request: Bool, result: @escaping FlutterResult) {
+    precondition(Thread.isMainThread, "speechPermission must run on main thread")
+    if !request {
+      result(speechPermissionState(request: false)); return
+    }
+    let keys = speechUsageKeysPresent()
+    if !keys.mic || !keys.speech {
+      var state = speechPermissionState(request: false)
+      state["requestCompleted"] = false
+      state["error"] = "missing_usage_description"
+      result(state)
+      return
+    }
+
+    let requestSpeechStage: () -> Void = {
+      if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+        SFSpeechRecognizer.requestAuthorization { status in
+          DispatchQueue.main.async {
+            var state = self.speechPermissionState(request: false)
+            state["requestCompleted"] = true
+            state["speechRequestStatus"] = status.rawValue
+            result(state)
+          }
+        }
+      } else {
+        var state = self.speechPermissionState(request: false)
+        state["requestCompleted"] = true
+        result(state)
+      }
+    }
+
+    if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+      AVCaptureDevice.requestAccess(for: .audio) { granted in
+        DispatchQueue.main.async {
+          _ = granted
+          requestSpeechStage()
+        }
+      }
+    } else {
+      requestSpeechStage()
+    }
+  }
+
+  private func startSpeech(_ args: [String: Any]) -> [String: Any] {
+    installSpeechGuards()
+    let sid = (args["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let safeSid = sid.isEmpty || sid.count > 80 ? UUID().uuidString : sid
+    let localeTag = (args["locale"] as? String)?.isEmpty == false ? (args["locale"] as! String) : (Locale.preferredLanguages.first ?? "zh-CN")
+    let allowNetwork = args["allowNetwork"] as? Bool == true
+    let textOnly = args["textOnly"] as? Bool == true
+    let perm = speechPermissionState(request: false)
+    guard perm["micUsageKeyPresent"] as? Bool == true, perm["speechUsageKeyPresent"] as? Bool == true else {
+      return ["ok": false, "code": "missing_usage_description",
+              "error": "应用包缺少麦克风或语音识别用途说明，已阻止触发系统隐私权限崩溃"]
+    }
+    guard perm["audioInputAvailable"] as? Bool == true else {
+      return ["ok": false, "code": "audio_unavailable", "error": "未检测到可用的麦克风输入设备"]
+    }
+    guard perm["micGranted"] as? Bool == true else {
+      return ["ok": false, "code": "permission_denied", "error": "未授予麦克风权限"]
+    }
+    guard perm["speechAuthorized"] as? Bool == true else {
+      return ["ok": false, "code": "permission_denied", "error": "未授予语音识别权限"]
+    }
+    guard perm["speechAvailable"] as? Bool == true else {
+      return ["ok": false, "code": "engine_unavailable", "error": "本机语音识别服务不可用，请改用文字输入"]
+    }
+    let onDevice = perm["onDeviceAvailable"] as? Bool == true
+    if !onDevice && !allowNetwork {
+      return ["ok": false, "code": "network_consent_required",
+              "error": "本机离线语音识别不可用；系统识别服务可能联网。请先明确同意，或改用文字输入。"]
+    }
+    stopSpeechInternal(reason: "replaced", emit: true, stopTts: true)
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeTag)), recognizer.isAvailable else {
+      return ["ok": false, "code": "engine_unavailable", "error": "当前语言的语音识别不可用"]
+    }
+    speechSessionId = safeSid
+    speechListening = true
+    speechTextOnly = textOnly
+    let token = speechGeneration
+    speechRecognizer = recognizer
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    request.requiresOnDeviceRecognition = onDevice
+    request.taskHint = .dictation
+    speechRequest = request
+    let engine = AVAudioEngine()
+    speechEngine = engine
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0 else {
+      stopSpeechInternal(reason: "audio_unavailable", emit: true, stopTts: false)
+      return ["ok": false, "code": "audio_unavailable", "error": "没有可用的麦克风输入"]
+    }
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+      guard let self, self.speechListening, self.speechSessionId == safeSid, self.speechGeneration == token else { return }
+      request.append(buffer)
+      if let channels = buffer.floatChannelData {
+        let frames = Int(buffer.frameLength)
+        let channel = channels[0]
+        var sum: Float = 0
+        for i in 0..<frames { let v = channel[i]; sum += v * v }
+        let rms = frames > 0 ? sqrt(sum / Float(frames)) : 0
+        let level = max(0.0, min(1.0, Double(rms) * 12.0))
+        let now = Date().timeIntervalSince1970
+        if now - self.speechLastLevelAt >= 0.08 {
+          self.speechLastLevelAt = now
+          self.emit(["type": "speech", "sessionId": safeSid, "event": "level", "level": level])
+        }
+      }
+    }
+    speechTapInstalled = true
+    do {
+      engine.prepare()
+      try engine.start()
+    } catch {
+      stopSpeechInternal(reason: "audio_error", emit: true, stopTts: false)
+      return ["ok": false, "code": "audio_error", "error": error.localizedDescription]
+    }
+    speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+      DispatchQueue.main.async {
+        guard let self, self.speechListening, self.speechSessionId == safeSid, self.speechGeneration == token else { return }
+        if let result {
+          let text = result.bestTranscription.formattedString
+          if result.isFinal {
+            self.cleanupSpeechAudio()
+            self.emit(["type": "speech", "sessionId": safeSid, "event": "final", "text": text, "textOnly": textOnly])
+          } else if !text.isEmpty {
+            self.emit(["type": "speech", "sessionId": safeSid, "event": "partial", "text": text])
+          }
+        } else if error != nil {
+          self.emit(["type": "speech", "sessionId": safeSid, "event": "error", "error": "recognition_failed",
+                     "recoverable": false])
+          self.cleanupSpeechAudio()
+        }
+      }
+    }
+    speechRouteObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+      guard let self, self.speechListening || self.speaking else { return }
+      self.stopSpeechInternal(reason: "route_changed", emit: true, stopTts: true)
+    }
+    emit(["type": "speech", "sessionId": safeSid, "event": "ready"])
+    return [
+      "ok": true, "sessionId": safeSid,
+      "engine": onDevice ? "macos_speech_on_device" : "macos_speech_system",
+      "onDevice": onDevice, "textOnly": textOnly,
+    ]
+  }
+
+  private func cleanupSpeechAudio() {
+    speechListening = false
+    speechGeneration += 1
+    if let observer = speechRouteObserver {
+      NotificationCenter.default.removeObserver(observer)
+      speechRouteObserver = nil
+    }
+    if let engine = speechEngine {
+      if speechTapInstalled { engine.inputNode.removeTap(onBus: 0) }
+      speechTapInstalled = false
+      engine.stop()
+    }
+    speechEngine = nil
+    speechRequest?.endAudio()
+    speechRequest = nil
+    speechTask?.cancel()
+    speechTask = nil
+    speechRecognizer = nil
+  }
+
+  private func stopSpeechInternal(reason: String, emit shouldEmit: Bool, stopTts: Bool) {
+    let sid = speechSessionId
+    let wasActive = sid != nil
+    cleanupSpeechAudio()
+    if stopTts {
+      stopTtsInternal()
+      speaking = false
+    }
+    if shouldEmit && wasActive, let sid {
+      emit(["type": "speech", "sessionId": sid, "event": "stopped", "reason": reason])
+    }
+    speechSessionId = nil
+  }
+
+  private func speak(_ args: [String: Any]) -> [String: Any] {
+    installSpeechGuards()
+    let sid = args["sessionId"] as? String ?? speechSessionId ?? ""
+    let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty { return ["ok": false, "code": "empty_text", "error": "没有可朗读内容"] }
+    guard let current = speechSessionId, !current.isEmpty, sid == current else {
+      return ["ok": false, "code": "stale_session", "error": "语音会话已结束"]
+    }
+    let localeTag = (args["locale"] as? String)?.isEmpty == false ? (args["locale"] as! String) : (Locale.preferredLanguages.first ?? "zh-CN")
+    if synth == nil {
+      let s = AVSpeechSynthesizer()
+      s.delegate = self
+      synth = s
+    }
+    guard let synth else { return ["ok": false, "code": "tts_unavailable", "error": "系统朗读不可用"] }
+    let utterance = AVSpeechUtterance(string: String(text.prefix(4000)))
+    guard let voice = AVSpeechSynthesisVoice(language: localeTag)
+      ?? AVSpeechSynthesisVoice(language: Locale.preferredLanguages.first ?? "zh-CN")
+    else {
+      return ["ok": false, "code": "tts_unavailable", "error": "没有本机可用的朗读语音，未上传文本"]
+    }
+    utterance.voice = voice
+    utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+    speakingUtterance = utterance
+    speakingSessionId = sid
+    speaking = true
+    synth.stopSpeaking(at: .immediate)
+    synth.speak(utterance)
+    return ["ok": true, "engine": "macos_avspeech", "sessionId": sid, "local": true]
+  }
+
+  private func stopTts() {
+    speakingUtterance = nil
+    speakingSessionId = nil
+    speaking = false
+    synth?.stopSpeaking(at: .immediate)
+    if let sid = speechSessionId {
+      emit(["type": "speech", "sessionId": sid, "event": "speakDone", "interrupted": true])
+    }
+  }
+
+  private func stopTtsInternal() {
+    speakingUtterance = nil
+    speakingSessionId = nil
+    speaking = false
+    synth?.stopSpeaking(at: .immediate)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    guard utterance === speakingUtterance, let sid = speakingSessionId else { return }
+    emit(["type": "speech", "sessionId": sid, "event": "speakStart"])
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    guard utterance === speakingUtterance, let sid = speakingSessionId else { return }
+    speakingUtterance = nil
+    speakingSessionId = nil
+    speaking = false
+    emit(["type": "speech", "sessionId": sid, "event": "speakDone"])
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    guard utterance === speakingUtterance, let sid = speakingSessionId else { return }
+    speakingUtterance = nil
+    speakingSessionId = nil
+    speaking = false
+    emit(["type": "speech", "sessionId": sid, "event": "speakDone", "interrupted": true, "cancelled": true])
+  }
+
+  private func installSpeechGuards() {
+    if speechGuardsInstalled { return }
+    speechGuardsInstalled = true
+    let workspaceCenter = NSWorkspace.shared.notificationCenter
+    for name in [
+      NSWorkspace.willSleepNotification,
+      NSWorkspace.screensDidSleepNotification,
+      NSWorkspace.sessionDidResignActiveNotification,
+    ] {
+      speechEventObservers.append(
+        workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+          self?.stopSpeechForSystemInterruption(reason: "lock")
+        }
+      )
+    }
+    speechEventObservers.append(
+      NotificationCenter.default.addObserver(
+        forName: NSApplication.willResignActiveNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        self?.stopSpeechForSystemInterruption(reason: "background")
+      }
+    )
+    speechEventObservers.append(
+      DistributedNotificationCenter.default().addObserver(
+        forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+      ) { [weak self] _ in
+        self?.stopSpeechForSystemInterruption(reason: "lock")
+      }
+    )
+    let outputListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+      DispatchQueue.main.async {
+        self?.stopSpeechForSystemInterruption(reason: "route_changed")
+      }
+    }
+    let inputListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+      DispatchQueue.main.async {
+        self?.stopSpeechForSystemInterruption(reason: "route_changed")
+      }
+    }
+    if AudioObjectAddPropertyListenerBlock(
+      AudioObjectID(kAudioObjectSystemObject),
+      &speechOutputDeviceAddress,
+      DispatchQueue.main,
+      outputListener
+    ) == noErr {
+      speechOutputDeviceListener = outputListener
+    }
+    if AudioObjectAddPropertyListenerBlock(
+      AudioObjectID(kAudioObjectSystemObject),
+      &speechInputDeviceAddress,
+      DispatchQueue.main,
+      inputListener
+    ) == noErr {
+      speechInputDeviceListener = inputListener
+    }
+  }
+
+  private func stopSpeechForSystemInterruption(reason: String) {
+    guard speechListening || speaking || speechSessionId != nil else { return }
+    stopSpeechInternal(reason: reason, emit: true, stopTts: true)
+  }
+}
+
+extension MozeFrontendBridge {
+  func armV070ReminderTimer(reminderId: String, dueAtMs: Int64, args: [String: Any], storeFile: URL) {
+    v060ArmReminderTimer(reminderId: reminderId, dueAtMs: dueAtMs, args: args, storeFile: storeFile)
+  }
+
+  func cancelV070ReminderTimer(_ reminderId: String) {
+    macLaunchLock.lock()
+    macReminderTimers.removeValue(forKey: reminderId)?.cancel()
+    macLaunchLock.unlock()
+    UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["followup:\(reminderId)"])
+    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["followup:\(reminderId)"])
+  }
+}

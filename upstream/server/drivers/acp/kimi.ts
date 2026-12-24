@@ -1,6 +1,6 @@
 // Kimi Code 2.5.3 ignores the global -m option when opening an ACP session;
 // its model config option selects both subscription and configured API providers.
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -87,7 +87,7 @@ export const KIMI_DEVICE_SIGN_IN: DeviceSignIn = {
   account: "Kimi Code",
   homeEnv: "KIMI_CODE_HOME",
   homeDir: ".kimi-code",
-  loginArgs: ["login"],
+  loginArgs: ["login", "--region", "mainland-cn"],
   install: "Install it with Moonshot's installer (https://code.kimi.com), or from Settings when this server has npm, then try again.",
   failure: kimiLoginFailure,
   signedIn: kimiSignedIn,
@@ -486,33 +486,96 @@ export function applyKimiLocalModelEnv(
   env.KIMI_MODEL_DISPLAY_NAME = `${inject.model} (${host.label})`;
 }
 
+/** Official marker file (`region` = mainland-cn/global): outranks timezone/locale guesses and region.json cache, survives VPN toggles. */
+function pinMainlandKimiRegion(env: Record<string, string | undefined>): boolean {
+  const hasEnvHostPin = Boolean(env.KIMI_CODE_OAUTH_HOST || env.KIMI_OAUTH_HOST || env.KIMI_CODE_BASE_URL);
+  const root = kimiDataRoot(env);
+  const markerPath = join(root, "region");
+  let marker = "";
+  try { marker = readFileSync(markerPath, "utf8").trim(); } catch { /* no marker yet */ }
+  if (marker === "global" || (hasEnvHostPin && marker !== "mainland-cn")) return false;
+  if (marker !== "mainland-cn") {
+    let wrote = false;
+    try {
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+      const tmp = join(root, `.region.tmp-${process.pid}`);
+      writeFileSync(tmp, "mainland-cn\n", { mode: 0o600 });
+      renameSync(tmp, markerPath);
+      wrote = true;
+    } catch { /* read-only home: pin via env instead */ }
+    if (wrote) {
+      try { unlinkSync(join(root, "region.json")); } catch { /* absent */ }
+    } else {
+      env.KIMI_CODE_OAUTH_HOST = "https://auth.kimi.com";
+    }
+  }
+  return true;
+}
+
+function stripLoopbackProxies(env: Record<string, string | undefined>): void {
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+    const raw = env[key];
+    if (!raw) continue;
+    try {
+      const host = new URL(raw).hostname;
+      if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") delete env[key];
+    } catch {
+      if (/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(raw.trim())) delete env[key];
+    }
+  }
+}
+
 /** Drop leftover shell `KIMI_MODEL_*` so they cannot steal a cloud turn. */
 function stripKimiModelEnv(env: Record<string, string | undefined>): void {
   for (const key of KIMI_MODEL_ENV) delete env[key];
 }
 
+type KimiModelFacts = { name?: string; displayName?: string; contextWindow?: number; efforts?: string[]; thinking?: boolean };
+
+const KIMI_THINKING_LABELS: Record<string, string> = { low: "Low", high: "High", max: "Max" };
+const DEFAULT_KIMI_VARIANTS = [
+  { id: "low", label: "Low" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
+];
+
+function tomlQuotedStrings(value: string): string[] {
+  return [...value.matchAll(/"([^"\n]+)"/g)].map((match) => match[1]!);
+}
+
+function kimiVariantList(facts: KimiModelFacts | undefined, fallback: ModelCatalog["options"][number]["variants"]) {
+  if (facts?.efforts?.length) return facts.efforts.map((id) => ({ id, label: KIMI_THINKING_LABELS[id] ?? id }));
+  if (facts?.thinking !== false) {
+    if (fallback?.length) return fallback;
+    return DEFAULT_KIMI_VARIANTS.map((v) => ({ ...v }));
+  }
+  return undefined;
+}
+
 function readKimiModelCatalog(env: Record<string, string | undefined>): ModelCatalog {
   const fixed = currentEngineCatalog("kimi");
   const dataRoot = kimiDataRoot(env);
-  let text = "";
+  let text: string | null = null;
   try {
     text = readFileSync(join(dataRoot, "config.toml"), "utf8");
   } catch {
-    return fixed;
+    text = null;
   }
-  const options = fixed.options.map((o) => ({ ...o }));
-  const seen = new Set(options.map((o) => o.id));
-  let current: { slug: string; name?: string } | null = null;
+  const factsBySlug = new Map<string, KimiModelFacts>();
+  const extraOptions: ModelCatalog["options"] = [];
+  const seen = new Set(fixed.options.map((o) => o.id));
+  let current: (KimiModelFacts & { slug: string }) | null = null;
   const flush = () => {
-    if (!current || !SLUG.test(current.slug) || seen.has(current.slug) || isLocalInjectAlias(current.slug)) {
-      current = null;
-      return;
+    if (current && SLUG.test(current.slug) && !isLocalInjectAlias(current.slug)) {
+      factsBySlug.set(current.slug, current);
+      if (!seen.has(current.slug)) {
+        seen.add(current.slug);
+        extraOptions.push({ id: current.slug, label: current.name || current.displayName || current.slug, custom: true });
+      }
     }
-    seen.add(current.slug);
-    options.push({ id: current.slug, label: current.name || current.slug, custom: true });
     current = null;
   };
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of (text ?? "").split(/\r?\n/)) {
     const stripped = line.trim();
     if ((stripped.startsWith("[model.") || stripped.startsWith("[models.")) && stripped.endsWith("]")) {
       flush();
@@ -525,20 +588,45 @@ function readKimiModelCatalog(env: Record<string, string | undefined>): ModelCat
       flush();
       continue;
     }
-    if (!stripped || stripped.startsWith("#") || !stripped.includes("=")) continue;
+    if (!current || !stripped || stripped.startsWith("#") || !stripped.includes("=")) continue;
     const eq = stripped.indexOf("=");
     const key = stripped.slice(0, eq).trim();
-    let value = stripped.slice(eq + 1).trim();
-    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
-    if (current && (key === "name" || key === "label") && value) current.name = value;
+    const rawValue = stripped.slice(eq + 1).trim();
+    const value = rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"') ? rawValue.slice(1, -1) : rawValue;
+    if ((key === "name" || key === "label") && value) current.name = value;
+    else if (key === "display_name" && value) current.displayName = value;
+    else if (key === "max_context_size" && /^\d+$/.test(rawValue) && Number(rawValue) > 0 && Number.isSafeInteger(Number(rawValue))) current.contextWindow = Number(rawValue);
+    else if (key === "support_efforts") {
+      const efforts = tomlQuotedStrings(rawValue).filter((id) => /^[a-z0-9_-]{1,24}$/.test(id));
+      if (efforts.length) current.efforts = efforts;
+    } else if (key === "capabilities") current.thinking = tomlQuotedStrings(rawValue).includes("thinking");
   }
   flush();
+  const options = [...fixed.options.map((o) => {
+    const facts = factsBySlug.get(o.id);
+    const contextWindow = facts?.contextWindow ?? o.contextWindow;
+    const variants = kimiVariantList(facts, o.variants);
+    return {
+      ...o,
+      ...(o.label && facts?.displayName && o.custom ? { label: facts.displayName } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(variants?.length ? { variants } : {}),
+    };
+  }), ...extraOptions.map((o) => {
+    const facts = factsBySlug.get(o.id);
+    const variants = kimiVariantList(facts, o.variants);
+    return {
+      ...o,
+      ...(facts?.contextWindow ? { contextWindow: facts.contextWindow } : {}),
+      ...(variants?.length ? { variants } : {}),
+    };
+  })];
   return { default: fixed.default, options };
 }
 
-const support: AcpSupport = {
+export const kimiAcpSupport: AcpSupport = {
   driverKind: "kimiAgent",
-  displayName: "Kimi",
+  displayName: "Kimi Code",
   // The CLI's own catalog aliases (~/.kimi-code/config.toml; `kimi provider list` reports the same four).
   get models() { return currentEngineCatalog("kimi"); },
   resolveModels: (env) => mergeLocalInject(readKimiModelCatalog(env), env),
@@ -560,7 +648,7 @@ const support: AcpSupport = {
 
   // -m is a global commander option and must precede `acp` (0.29.1).
   resolveTurnModel: (model, env) => (model ? ensureKimiInjectAlias(model, env) : model),
-  selectModel: { configId: "model" },
+  selectModel: { configId: "model" }, modelVariants: true,
   spawnArgs: (_config, turn) => {
     const model = turn.model;
     return [...(model ? ["-m", model] : []), "acp"];
@@ -571,6 +659,7 @@ const support: AcpSupport = {
     delete env.MOONSHOT_API_KEY;
     delete env.KIMI_API_KEY;
     stripKimiModelEnv(env);
+    if (pinMainlandKimiRegion(env)) stripLoopbackProxies(env);
   },
   applyTurnEnv: (env, { requestedModel }) => {
     applyKimiLocalModelEnv(env, requestedModel);
@@ -584,4 +673,4 @@ const support: AcpSupport = {
   buildPromptText: (turn) => (turn.system ? `${turn.system}\n\n${turn.text}` : turn.text),
 };
 
-export const KimiAgentDriver = createAcpDriver(support);
+export const KimiAgentDriver = createAcpDriver(kimiAcpSupport);

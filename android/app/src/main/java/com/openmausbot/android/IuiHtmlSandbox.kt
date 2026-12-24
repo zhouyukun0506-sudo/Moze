@@ -38,6 +38,11 @@ import java.io.ByteArrayInputStream
 object IuiHtmlSandbox {
     const val ORIGIN = "https://sandbox.invalid/"
 
+    /** No network of any kind: inline script/style and data: images only. */
+    const val CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "img-src data:; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; " +
+        "object-src 'none'; base-uri 'none'; form-action 'none'"
+
     /** Full-screen preview. The WebView is destroyed with the dialog. */
     fun show(activity: Activity, title: String, html: String) {
         val dialog = Dialog(activity)
@@ -132,6 +137,10 @@ object IuiHtmlSandbox {
 
     internal fun loadInto(web: WebView, title: String, html: String) {
         applySafeSettings(web)
+        // The sandbox owns the client too: split cards must not keep the
+        // normal browser client or its page bridge.
+        web.webViewClient = sandboxClient()
+        web.webChromeClient = WebChromeClient()
         web.loadDataWithBaseURL(ORIGIN, document(html, isDark(web.context)), "text/html", "utf-8", null)
         web.contentDescription = title
     }
@@ -157,10 +166,11 @@ object IuiHtmlSandbox {
         web.webViewClient = sandboxClient()
     }
 
-    private fun applySafeSettings(web: WebView) {
+    internal fun applySafeSettings(web: WebView) {
         val settings = web.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = false
+        settings.databaseEnabled = false
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.allowFileAccessFromFileURLs = false
@@ -173,32 +183,27 @@ object IuiHtmlSandbox {
         settings.displayZoomControls = false
         settings.cacheMode = WebSettings.LOAD_NO_CACHE
         settings.loadsImagesAutomatically = true
-        settings.blockNetworkImage = false
+        // Offline cards: data: images still render, network loads never leave the app.
+        settings.blockNetworkImage = true
+        settings.blockNetworkLoads = true
         web.setBackgroundColor(Color.TRANSPARENT)
         runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(web, false) }
     }
 
-    private fun sandboxClient(): WebViewClient = object : WebViewClient() {
+    internal fun sandboxClient(): WebViewClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-            val url = request?.url ?: return true
-            return !isSandboxNavigation(url)
+            val url = request?.url?.toString() ?: return true
+            return !SandboxUrlPolicy.isSandboxNavigation(url)
         }
 
         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-            val uri = url?.let(Uri::parse) ?: return true
-            return !isSandboxNavigation(uri)
+            return !SandboxUrlPolicy.isSandboxNavigation(url)
         }
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            val scheme = request?.url?.scheme?.lowercase() ?: return blocked()
-            return if (scheme == "file" || scheme == "content" || scheme == "javascript") blocked() else null
+            val url = request?.url?.toString() ?: return blocked()
+            return if (SandboxUrlPolicy.isSandboxSubresourceAllowed(url)) null else blocked()
         }
-    }
-
-    private fun isSandboxNavigation(uri: Uri): Boolean {
-        val scheme = uri.scheme?.lowercase().orEmpty()
-        if (scheme == "about" || scheme == "data") return true
-        return scheme == "https" && uri.host.equals("sandbox.invalid", ignoreCase = true)
     }
 
     private fun blocked(): WebResourceResponse = WebResourceResponse(
@@ -212,7 +217,8 @@ object IuiHtmlSandbox {
         } else {
             ":root{color-scheme:light;--moze-bg:#f8fafc;--moze-surface:#ffffff;--moze-text:#111827;--moze-muted:#6b7280;--moze-accent:#1a73e8;--moze-border:#e5e7eb}"
         }
-        val runtimeShim = """<meta name="viewport" content="width=device-width, initial-scale=1"><style>$themeCss html,body{background:var(--moze-bg);color:var(--moze-text);font-family:-apple-system,"Segoe UI",Roboto,sans-serif;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}img,svg,canvas,video{max-width:100%}pre,code{white-space:pre-wrap;overflow-wrap:anywhere}table{max-width:100%}button,input,select,textarea{font:inherit}</style><script>(function(){try{var s={};var mk=function(){return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null},setItem:function(k,v){s[String(k)]=String(v)},removeItem:function(k){delete s[String(k)]},clear:function(){s={}},key:function(i){return Object.keys(s)[i]||null},get length(){return Object.keys(s).length}}};try{window.localStorage.setItem('__t','1');window.localStorage.removeItem('__t')}catch(_){Object.defineProperty(window,'localStorage',{value:mk()})}try{window.sessionStorage.setItem('__t','1');window.sessionStorage.removeItem('__t')}catch(_){Object.defineProperty(window,'sessionStorage',{value:mk()})}}catch(_){}window.addEventListener('error',function(e){try{var b=document.getElementById('__moze_err');if(!b){b=document.createElement('div');b.id='__moze_err';b.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;padding:8px 10px;border-radius:10px;background:#7f1d1d;color:#fecaca;font:12px/1.4 monospace;box-shadow:0 4px 12px rgba(0,0,0,.35)';document.body&&document.body.appendChild(b)}b.textContent='Script error: '+(e&&e.message?e.message:'unknown')}catch(_){}})})();</script>"""
+        val cspMeta = """<meta http-equiv="Content-Security-Policy" content="$CSP">"""
+        val runtimeShim = cspMeta + """<meta name="viewport" content="width=device-width, initial-scale=1"><style>$themeCss html,body{background:var(--moze-bg);color:var(--moze-text);font-family:-apple-system,"Segoe UI",Roboto,sans-serif;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}img,svg,canvas,video{max-width:100%}pre,code{white-space:pre-wrap;overflow-wrap:anywhere}table{max-width:100%}button,input,select,textarea{font:inherit}</style><script>(function(){try{var s={};var mk=function(){return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null},setItem:function(k,v){s[String(k)]=String(v)},removeItem:function(k){delete s[String(k)]},clear:function(){s={}},key:function(i){return Object.keys(s)[i]||null},get length(){return Object.keys(s).length}}};try{window.localStorage.setItem('__t','1');window.localStorage.removeItem('__t')}catch(_){Object.defineProperty(window,'localStorage',{value:mk()})}try{window.sessionStorage.setItem('__t','1');window.sessionStorage.removeItem('__t')}catch(_){Object.defineProperty(window,'sessionStorage',{value:mk()})}}catch(_){}window.addEventListener('error',function(e){try{var b=document.getElementById('__moze_err');if(!b){b=document.createElement('div');b.id='__moze_err';b.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;padding:8px 10px;border-radius:10px;background:#7f1d1d;color:#fecaca;font:12px/1.4 monospace;box-shadow:0 4px 12px rgba(0,0,0,.35)';document.body&&document.body.appendChild(b)}b.textContent='Script error: '+(e&&e.message?e.message:'unknown')}catch(_){}})})();</script>"""
         if (Regex("(?i)<html[\\s>]").containsMatchIn(trimmed)) {
             val head = Regex("(?i)<head[^>]*>").find(trimmed)
             if (head != null) {

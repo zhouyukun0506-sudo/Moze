@@ -238,6 +238,45 @@ describe("on the desktop app, where main shows the banner so its click outlives 
   });
 });
 
+describe("exact run identifiers on desktop banners", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  function installBridge() {
+    const installed = installNotification("granted");
+    const show = vi.fn(async () => true);
+    vi.stubGlobal("window", { focus: vi.fn(), ogb: { desktopNotifications: { show } } });
+    return { ...installed, show };
+  }
+
+  it("forwards the frame's turn, notice and message ids to main and back on click", async () => {
+    const { show } = installBridge();
+    const onOpen = vi.fn();
+    const noticeFrame: NotifyFrame = { ...frame, id: "notice-77", turnId: "turn-42", messageId: "msg-7" };
+    showNotification(noticeFrame, onOpen);
+    await flush();
+    expect(show).toHaveBeenCalledWith(expect.objectContaining({
+      botId: "bot-1", threadId: "thread-1", turnId: "turn-42", noticeId: "notice-77", messageId: "msg-7",
+    }));
+    expect(show.mock.calls[0]![0]).not.toHaveProperty("runId");
+
+    const { notices } = installNotification("granted");
+    showNotification(noticeFrame, onOpen);
+    notices[0]!.onclick?.();
+    expect(onOpen).toHaveBeenCalledWith({
+      botId: "bot-1", threadId: "thread-1", turnId: "turn-42", noticeId: "notice-77", messageId: "msg-7",
+    });
+  });
+
+  it("never invents identifiers for a legacy frame without them", async () => {
+    const { show } = installBridge();
+    showNotification(frame, vi.fn());
+    await flush();
+    const payload = show.mock.calls[0]![0];
+    expect(payload).not.toHaveProperty("turnId");
+    expect(payload).not.toHaveProperty("noticeId");
+    expect(payload).not.toHaveProperty("messageId");
+  });
+});
+
 describe("notification sounds", () => {
   it("lets the platform play its sound by default", () => {
     const { notices } = installNotification("granted");

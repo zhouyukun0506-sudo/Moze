@@ -21,6 +21,7 @@ import 'moze_primitives.dart';
 import 'moze_product_components.dart';
 import 'moze_settings_layout.dart';
 import 'moze_theme.dart';
+import '../core/moze_diagnostics_log.dart';
 
 String _t(BuildContext context, String en, String zh) =>
     Localizations.localeOf(context).languageCode == 'zh' ? zh : en;
@@ -709,9 +710,10 @@ class _FontSheetState extends State<_FontSheet> {
       choices = await mozeFrontendChannel
           .invokeListMethod<String>('getAppearanceFonts')
           .timeout(const Duration(seconds: 4));
-    } catch (_) {
-      /* A platform without a font catalog keeps the bundled families. */
-    }
+    } catch (e, st) {
+          /* A platform without a font catalog keeps the bundled families. */
+          mozeLog.warn('moze_appearance_editor', 'caught exception in moze_appearance_editor.Duration', e, st);
+        }
     if (mounted) {
       setState(() => _fonts = {
             ...MozeAppearance.fonts,

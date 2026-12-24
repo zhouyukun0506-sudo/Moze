@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../core/moze_diagnostics_log.dart';
 
 /// Dart sends just the visible composer rectangle and a registration number.
 /// File selection, confirmation and local upload stay on the AppKit side.
@@ -154,9 +155,10 @@ class _MozeComposerDropTargetState extends State<MozeComposerDropTarget> {
             _pending == id) {
           return true;
         }
-      } catch (_) {
-        // Unknown workspace, gone route, or bridge failure: refuse by default.
-      }
+      } catch (e, st) {
+          // Unknown workspace, gone route, or bridge failure: refuse by default.
+          mozeLog.warn('moze_desktop_chat_drop', 'caught exception in moze_desktop_chat_drop.inside', e, st);
+        }
       if (_pending == id) _pending = null;
       return false;
     }

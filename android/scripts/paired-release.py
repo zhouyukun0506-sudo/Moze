@@ -29,6 +29,27 @@ INPUTS = {
 IGNORE = {".git", ".dart_tool", ".gradle", "build", "dist-server", "node_modules", "__pycache__", ".DS_Store",
           "Resources", "ephemeral", "local.properties", "xcuserdata"}
 EXCLUDED_EXT = {".pem", ".p12", ".jks", ".key", ".keystore", ".log", ".pyc"}
+APPROVED_COMPANION_OVERLAYS = {
+    "companion-overlay-500.json",
+    "companion-overlay-501.json",
+    "companion-overlay-503.json",
+    "companion-overlay-504.json",
+    "companion-overlay-505.json",
+    "companion-overlay-506.json",
+    "companion-overlay-507.json",
+    "companion-overlay-508.json",
+    "companion-overlay-509.json",
+    "companion-overlay-600.json",
+    "companion-overlay-601.json",
+    "companion-overlay-602.json",
+    "companion-overlay-700.json",
+    "companion-overlay-800.json",
+    "companion-overlay-801.json",
+    "companion-overlay-802.json",
+    "companion-overlay-803.json",
+    "companion-overlay-804.json",
+    "companion-overlay-805.json",
+}
 
 
 def version(value):
@@ -99,8 +120,7 @@ def declared_inputs(root, parts=None):
                                "pnpm-workspace.yaml", "vite.config.ts")
     if parts is None and pair(root).get("companionOverlay"):
         overlay = pair(root)["companionOverlay"]
-        require(overlay in {"companion-overlay-500.json", "companion-overlay-501.json",
-                            "companion-overlay-503.json", "companion-overlay-504.json"}, "unrecognised Companion overlay")
+        require(overlay in APPROVED_COMPANION_OVERLAYS, "unrecognised Companion overlay")
         inputs["android"] += ("release/" + overlay,)
     if parts is None and (root / "android/release" / pair(root).get("runtimeLock", "runtime-lock.json")).is_file():
         inputs['upstream'] += ('index.html', 'rail.html', 'public', 'LICENSE', 'NOTICE', 'LICENSING.md', 'third_party')

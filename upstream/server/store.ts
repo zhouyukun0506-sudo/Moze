@@ -44,7 +44,7 @@ import { lastMessageId, messagesBefore } from "./thread-history.ts";
 import { titleFromMessage, UNTITLED_TASK } from "./thread-title.ts";
 import { buildTask, threadTitleFrom, unreadTargetTask, UNTITLED_THREAD, type NewThreadLevel } from "./task-record.ts";
 import { repairLegacyWorkThreads } from "./legacy-work-threads.ts";
-import { createBotFork, createGroupFork } from "./store-forks.ts";
+import { createBotFork, createGroupFork, forkHistoryStatus } from "./store-forks.ts";
 import { branchLeafFrom } from "../shared/conversation-branch.ts";
 import { createThreadBotIndex } from "./thread-bot-index.ts";
 import { afterNewLine } from "./room-thread-close.ts";
@@ -969,13 +969,39 @@ export class Store {
     return task;
   }
 
-  forkGroupTask(groupId: string, sourceThreadId: string, messageId: string | undefined): GroupTaskRecord | null {
+  forkGroupTask(
+    groupId: string,
+    sourceThreadId: string,
+    messageId: string | undefined,
+    options?: { title?: string; clientRequestId?: string; onDeduplicated?: () => void; onUnsettled?: () => void },
+  ): GroupTaskRecord | null {
     const group = this.group(groupId);
     const source = this.groupTaskByThread(groupId, sourceThreadId);
     if (!group || !source) return null;
-    const task = createGroupFork(source, this.activePath(sourceThreadId), messageId,
-      (created) => this.commitGroupChange(group, "the forked thread", () => { group.tasks = [created, ...(group.tasks ?? [])]; }));
-    if (task) this.emit({ type: "group", groupId });
+    const reqKey = options?.clientRequestId
+      ? `group:${groupId}:${sourceThreadId}:${messageId ?? "latest"}:${options.clientRequestId}`
+      : undefined;
+    if (reqKey) {
+      const existingId = mdb.findForkRequest(reqKey);
+      const existing = existingId ? this.groupTaskByThread(groupId, existingId) : undefined;
+      if (existing) {
+        options?.onDeduplicated?.();
+        return existing;
+      }
+    }
+    const path = this.activePath(sourceThreadId);
+    const status = forkHistoryStatus(path, messageId);
+    if (!status.ok) {
+      if (status.reason === "not_settled") options?.onUnsettled?.();
+      return null;
+    }
+    const task = createGroupFork(source, path, messageId,
+      (created) => this.commitGroupChange(group, "the forked thread", () => { group.tasks = [created, ...(group.tasks ?? [])]; }),
+      options?.title !== undefined ? { title: options.title } : undefined);
+    if (task) {
+      if (reqKey) mdb.saveForkRequest(reqKey, task.threadId);
+      this.emit({ type: "group", groupId });
+    }
     return task;
   }
 
@@ -2147,15 +2173,42 @@ export class Store {
     return task;
   }
 
-  forkTask(botId: string, sourceThreadId: string, messageId: string | undefined, branchLeafId?: string): TaskRecord | null {
+  forkTask(
+    botId: string,
+    sourceThreadId: string,
+    messageId: string | undefined,
+    branchLeafId?: string,
+    options?: { title?: string; clientRequestId?: string; onDeduplicated?: () => void; onUnsettled?: () => void },
+  ): TaskRecord | null {
     const bot = this.own(botId);
     const source = this.taskByThread(botId, sourceThreadId);
     if (!bot || !source) return null;
+    const reqKey = options?.clientRequestId
+      ? `bot:${botId}:${sourceThreadId}:${branchLeafId ?? ""}:${messageId ?? "latest"}:${options.clientRequestId}`
+      : undefined;
+    if (reqKey) {
+      const existingId = mdb.findForkRequest(reqKey);
+      const existing = existingId ? this.taskByThread(botId, existingId) : undefined;
+      if (existing) {
+        options?.onDeduplicated?.();
+        return existing;
+      }
+    }
+    const path = this.activePath(sourceThreadId, branchLeafId);
+    const status = forkHistoryStatus(path, messageId);
+    if (!status.ok) {
+      if (status.reason === "not_settled") options?.onUnsettled?.();
+      return null;
+    }
     const sourceView = this.projectBotForTask(botId, sourceThreadId)!;
-    const task = createBotFork(bot, source, this.activePath(sourceThreadId, branchLeafId), messageId,
+    const task = createBotFork(bot, source, path, messageId,
       { mode: approvalModeFor(sourceView), alwaysAllow: sourceView.alwaysAllow ?? [] },
-      (created) => this.commitBotChange(bot, "the forked thread", () => { bot.tasks = [created, ...(bot.tasks ?? [])]; }));
-    if (task) this.emit({ type: "bot", botId });
+      (created) => this.commitBotChange(bot, "the forked thread", () => { bot.tasks = [created, ...(bot.tasks ?? [])]; }),
+      options?.title !== undefined ? { title: options.title } : undefined);
+    if (task) {
+      if (reqKey) mdb.saveForkRequest(reqKey, task.threadId);
+      this.emit({ type: "bot", botId });
+    }
     return task;
   }
 

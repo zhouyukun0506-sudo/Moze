@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
-import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -14,9 +13,11 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * A diagnostic archive a person can actually send: harness and server logs,
- * the last status snapshot, and a short version summary. It is written to the
- * app cache and handed to the Android Share Sheet through [FileProvider], so no
+ * A redacted diagnostic archive a person can actually send: only allowlisted
+ * version, client, service-status and error-category summaries from
+ * [DiagnosticsRedactor]. Raw logs, messages, credentials, device identifiers
+ * and file paths are never copied into the archive. It is written to the app
+ * cache and handed to the Android Share Sheet through [FileProvider], so no
  * storage permission is needed and nothing leaves the phone unasked.
  */
 object DiagnosticsExporter {
@@ -41,41 +42,54 @@ object DiagnosticsExporter {
         return archive
     }
 
+    private fun snapshot(context: Context, env: AppEnv): DiagnosticsSnapshot {
+        val status = runCatching { HarnessStatusStore.read(context) }.getOrNull()
+        val health = runCatching { BackendClient.health(BackendClient.storedToken(context)) }.getOrNull()
+        val workspacePath = runCatching {
+            WorkspaceStore(context).active().dir.absolutePath
+        }.getOrNull().orEmpty()
+        val logLines = runCatching {
+            env.tail(env.harnessLog, 80) + env.tail(env.serverLog, 80)
+        }.getOrDefault(emptyList())
+        return DiagnosticsSnapshot(
+            appVersionName = BuildConfig.VERSION_NAME,
+            appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            platform = "android",
+            osVersion = android.os.Build.VERSION.RELEASE.orEmpty(),
+            sdk = android.os.Build.VERSION.SDK_INT.toString(),
+            byoOnly = BuildConfig.BYO_LOCAL_LLM_ONLY,
+            sourceCommit = DiagnosticsRedactor.sourceCommit(System.getenv()),
+            serverVersion = health?.optString("version")?.takeIf { it.isNotBlank() },
+            serverReachable = health != null,
+            harnessPhase = status?.phase?.wire,
+            harnessUpdatedAt = status?.updatedAt,
+            harnessMessage = status?.message,
+            recentLogLines = logLines,
+            dataDir = env.dataDir.absolutePath,
+            workspacePath = workspacePath,
+            deviceManufacturer = android.os.Build.MANUFACTURER.orEmpty(),
+            deviceModel = android.os.Build.MODEL.orEmpty(),
+        )
+    }
+
+    /** Whitelisted, already-redacted diagnostics preview for the About screen. */
+    fun preview(context: Context): Map<String, Any?> {
+        val env = AppEnv(context)
+        return DiagnosticsRedactor.previewMap(snapshot(context, env))
+    }
+
     private fun writeArchive(context: Context, env: AppEnv, archive: File) {
+        // Only allowlisted summaries are archived. Raw logs, status messages,
+        // device names and file paths are never copied into the archive.
+        val snapshot = snapshot(context, env)
         ZipOutputStream(archive.outputStream().buffered()).use { zip ->
-            fun add(name: String, file: File) {
-                if (!file.isFile) return
+            fun addText(name: String, text: String) {
                 zip.putNextEntry(ZipEntry(name))
-                file.inputStream().use { it.copyTo(zip) }
+                zip.write(text.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
             }
-            add("harness.log", env.harnessLog)
-            add("server.log", env.serverLog)
-            add("status.json", File(env.logsDir, "status.json"))
-            val summary = JSONObject().apply {
-                put("app", "openmausbot-android")
-                put("appVersionName", BuildConfig.VERSION_NAME)
-                put("appVersionCode", BuildConfig.VERSION_CODE)
-                put("androidSdk", android.os.Build.VERSION.SDK_INT)
-                put("androidRelease", android.os.Build.VERSION.RELEASE)
-                put("device", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
-                put("port", BackendClient.PORT)
-                put("dataDir", env.dataDir.absolutePath)
-                put("workspace", WorkspaceStore(context).active().dir.absolutePath)
-                val status = HarnessStatusStore.read(context)
-                if (status != null) put("harness", JSONObject().apply {
-                    put("phase", status.phase.wire)
-                    put("message", status.message)
-                    put("pid", status.pid)
-                    put("updatedAt", status.updatedAt)
-                })
-                val health = BackendClient.health(BackendClient.storedToken(context))
-                if (health != null) put("health", health)
-                put("createdAt", Date().time)
-            }
-            zip.putNextEntry(ZipEntry("summary.json"))
-            zip.write(summary.toString(2).toByteArray(Charsets.UTF_8))
-            zip.closeEntry()
+            addText("summary.json", DiagnosticsRedactor.summaryJson(snapshot))
+            addText("logs-summary.json", DiagnosticsRedactor.logsSummaryJson(snapshot))
         }
     }
 

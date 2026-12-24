@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../core/moze_diagnostics_log.dart';
 import 'dart:convert';
 
 import 'package:cupertino_ui/cupertino_ui.dart' as cupertino;
@@ -19,6 +20,7 @@ import 'moze_anchored_menu.dart';
 import 'm502_phonechat_content.dart' show MozePairedMessageContent;
 import 'moze_theme.dart';
 import 'moze_appearance.dart';
+import '../moze_selectable_text.dart';
 import 'paired_phone_workspace.dart'
     show
         PairedPhoneRow,
@@ -317,7 +319,10 @@ class _DeckState extends State<MozeDesktopDeck>
           width <= 740) {
         setState(() => _preferredWidth = width.toDouble());
       }
-    } catch (_) {/* Older hosts continue to use the adaptive width. */}
+    } catch (e, st) {
+          /* Older hosts continue to use the adaptive width. */
+          mozeLog.warn('moze_desktop_tools', 'caught exception in moze_desktop_tools.toDouble', e, st);
+        }
   }
 
   void _resize(double? value, {bool persist = false}) {
@@ -331,7 +336,10 @@ class _DeckState extends State<MozeDesktopDeck>
     try {
       await _command('writeCompareWidth', {'width': value ?? 0.0})
           .timeout(_deadline);
-    } catch (_) {/* Keep the in-memory value when the host is too old. */}
+    } catch (e, st) {
+          /* Keep the in-memory value when the host is too old. */
+          mozeLog.warn('moze_desktop_tools', 'caught exception in moze_desktop_tools.timeout', e, st);
+        }
   }
 
   static _DeckState? _owner;
@@ -399,7 +407,10 @@ class _DeckState extends State<MozeDesktopDeck>
       if (now == _order && result.isNotEmpty) {
         setState(() => _external.addAll(result.whereType<String>()));
       }
-    } catch (_) {/* Older hosts can keep using the main editor. */}
+    } catch (e, st) {
+          /* Older hosts can keep using the main editor. */
+          mozeLog.warn('moze_desktop_tools', 'caught exception in moze_desktop_tools.addAll', e, st);
+        }
   }
 
   Future<Object?> _native(MethodCall call) async {
@@ -478,9 +489,10 @@ class _DeckState extends State<MozeDesktopDeck>
         if (_canList) 'running': count,
         'tasks': tasks,
       }).timeout(_deadline);
-    } catch (_) {
-      // The native status line ages out instead of preserving a false "online".
-    } finally {
+    } catch (e, st) {
+          // The native status line ages out instead of preserving a false "online".
+          mozeLog.warn('moze_desktop_tools', 'caught exception in moze_desktop_tools.timeout', e, st);
+        } finally {
       _refreshing = false;
     }
   }
@@ -770,7 +782,7 @@ class _DeckState extends State<MozeDesktopDeck>
     final detached = active != null && _external.contains(active.identity);
     final opening = active != null && _opening == active.identity;
     final textScale = MediaQuery.textScalerOf(context).scale(14);
-    final bar = textScale.clamp(18.0, 40.0).toDouble() + 26;
+    final bar = textScale.clamp(18.0, 40.0).toDouble() + 34;
     return CallbackShortcuts(
       bindings: {
         if (_tabs.length > 1 && active != null)
@@ -864,7 +876,6 @@ class _DeckState extends State<MozeDesktopDeck>
                       ],
                       SizedBox(width: compact ? 2 : 6),
                     ]))),
-            MozeStyle.divider(context),
           ],
           Expanded(
               child: AnimatedBuilder(

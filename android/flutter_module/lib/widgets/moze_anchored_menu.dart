@@ -9,6 +9,8 @@ import 'package:flutter/rendering.dart' show RenderTransform;
 import 'package:flutter/scheduler.dart' show SchedulerPhase, timeDilation;
 import 'package:material_ui/material_ui.dart';
 
+import 'moze_liquid_surface.dart';
+
 final _menus = Expando<_MozeMenuRoute<dynamic>>('Moze menu per navigator');
 
 /// A short command menu; use a full route for long selectors. Pass the actual
@@ -267,34 +269,33 @@ class _AnchoredSurfaceState extends State<_AnchoredSurface> {
     // of the unfolding transform. Avoid Material's dark elevation tint.
     final density = scheme.brightness == Brightness.dark ? 3.0 : 1.0;
     final body = RepaintBoundary(
-      child: DecoratedBox(
-          decoration: ShapeDecoration(shape: AppShape.xl, shadows: [
-            BoxShadow(
-                color: scheme.shadow.withValues(alpha: .05 * density),
-                blurRadius: 10,
-                offset: const Offset(0, 2)),
-            BoxShadow(
-                color: scheme.shadow.withValues(alpha: .04 * density),
-                blurRadius: 30,
-                offset: const Offset(0, 4)),
-          ]),
-          child: Material(
-            color: SurfaceLevel.floatingOf(scheme).colorOf(scheme),
-            shape: AppShape.xl,
-            clipBehavior: Clip.antiAlias,
-            child: Semantics(
-              role: SemanticsRole.menu,
-              scopesRoute: true,
-              namesRoute: true,
-              explicitChildNodes: true,
-              label: widget.label,
-              child: SingleChildScrollView(
-                primary: false,
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: ListBody(children: widget.items),
-              ),
-            ),
-          )),
+      child: MozeLiquidSurface(
+        shape: AppShape.xl,
+        color: SurfaceLevel.floatingOf(scheme).colorOf(scheme),
+        style: mozeGlassStyle(scheme, menu: true),
+        shadows: [
+          BoxShadow(
+              color: scheme.shadow.withValues(alpha: .05 * density),
+              blurRadius: 10,
+              offset: const Offset(0, 2)),
+          BoxShadow(
+              color: scheme.shadow.withValues(alpha: .04 * density),
+              blurRadius: 30,
+              offset: const Offset(0, 4)),
+        ],
+        child: Semantics(
+          role: SemanticsRole.menu,
+          scopesRoute: true,
+          namesRoute: true,
+          explicitChildNodes: true,
+          label: widget.label,
+          child: SingleChildScrollView(
+            primary: false,
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: ListBody(children: widget.items),
+          ),
+        ),
+      ),
     );
     return LayoutBuilder(builder: (context, constraints) {
       final width = constraints.maxWidth;
@@ -309,13 +310,18 @@ class _AnchoredSurfaceState extends State<_AnchoredSurface> {
               .toDouble());
       final right = width - insets.right;
       final bottom = height - insets.bottom;
-      final above = anchor.top - insets.top - 4;
-      final below = bottom - anchor.bottom - 4;
-      final up = above > below;
+      final above = anchor.top - insets.top - 6;
+      final below = bottom - anchor.bottom - 6;
+      final up = above >= below;
       final space = up ? above : below;
-      // A full-width/height row is also a valid context-menu trigger.
-      final overlap = space < math.min(112, usableHeight);
-      final maxHeight = overlap ? usableHeight : math.min(space, usableHeight);
+      // Only allow overlap when a giant trigger covers the viewport or there
+      // is literally not enough room on either side for even one menu item.
+      final compactTrigger = anchor.height <= 64;
+      final overlap = compactTrigger
+          ? space < math.min(56.0, usableHeight)
+          : space < math.min(112, usableHeight);
+      final maxHeight =
+          overlap ? usableHeight : math.max(56.0, math.min(space, usableHeight));
       final roomRight = right - anchor.left;
       final roomLeft = anchor.right - insets.left;
       final alignRight = roomRight < menuWidth && roomLeft >= menuWidth
@@ -328,7 +334,7 @@ class _AnchoredSurfaceState extends State<_AnchoredSurface> {
           .toDouble();
       final edge = overlap
           ? (up ? bottom : insets.top)
-          : (up ? anchor.top - 4 : anchor.bottom + 4)
+          : (up ? anchor.top - 6 : anchor.bottom + 6)
               .clamp(insets.top, bottom)
               .toDouble();
       // Convert the trigger into the menu's edge-relative space. The actual

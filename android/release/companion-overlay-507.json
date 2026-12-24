@@ -1,0 +1,46 @@
+{
+  "upstream/companion/src/control.ts": {
+    "before": "74c3680d6bc901b6977d79160c08033ad6b815e9365e24a43126844b101bdb34",
+    "after": "75380e21cfcde0cf737c193233260944de12ec7d8e65ae7cfaff619d946b945d"
+  },
+  "upstream/companion/src/devices.ts": {
+    "before": "3e23b44fbc8530f1d0acb07afa7e85722123577dd6826635b87b3b0b18d2f447",
+    "after": "a1e3f584d0bb0615717cdedc619f0bd180f0c1468999e71024e4969e35a84a85"
+  },
+  "upstream/companion/src/index.ts": {
+    "before": "c377764acafa2a6112f11e71566e39035654b166545b6959a6a38f26aea376e9",
+    "after": "842d59823d53067c03a692284a547c0cffe5c0cc7e73c016f8f90b2940906b1a"
+  },
+  "upstream/companion/src/phone-relay.ts": {
+    "before": null,
+    "after": "e6059182ea7d99cf7ceb07d2314f681c44896a4fdb66c8c7ee48a37a8ed8f8be"
+  },
+  "upstream/companion/src/phone-workspace-snapshot.ts": {
+    "before": null,
+    "after": "b3229cc65b74c96f35a10d06d8d27cbe091ebc43b2e68b14714830e5e12ffcfc"
+  },
+  "upstream/companion/src/proxy.ts": {
+    "before": "bc6f63cba548f60168e7c6ef03e86a61c6aa00da4596419ebc7a1bcc64ad330e",
+    "after": "5aa4f63802c341721e7a3c982e42f4039785b225d6f99748807746d72e308177"
+  },
+  "upstream/companion/test/pairing-feedback.test.ts": {
+    "before": null,
+    "after": "7b1e86d8a19f06e7fcf72612e255f1561e43a1eba01026a6a7eacb3c244f9a7b"
+  },
+  "upstream/companion/test/phone-delegation.test.ts": {
+    "before": null,
+    "after": "71fff4134834b05bf28a1c3d3af843129eb4fc15d2ebf3d53e147ff8ee5a6c4b"
+  },
+  "upstream/companion/test/phone-relay.test.ts": {
+    "before": null,
+    "after": "0b870d06e9084cf974be435d4b6c3c71b26b83e63cc89a3728738f5deeb2b44d"
+  },
+  "upstream/companion/test/phone-workspace-snapshot.test.ts": {
+    "before": null,
+    "after": "baa59e1247beb289e15cfe6b3d1448ad615b124609082c7255aaa12cc7fdad4a"
+  },
+  "upstream/companion/test/phone-long-poll.test.ts": {
+    "before": null,
+    "after": "5fbd188bceb2d7c7217e8fbdb723334c081935c211a8c560de7ea56e8e66a25c"
+  }
+}

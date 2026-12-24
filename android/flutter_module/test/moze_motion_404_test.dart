@@ -105,7 +105,7 @@ void main() {
     expect(t.getTopLeft(find.byKey(_body)).dy, closeTo(mid, .001));
     await t.pumpWidget(row('abc', reduced: true));
     final end = t.getTopLeft(find.byKey(_body)).dy;
-    expect(end, closeTo(start - 5, .001));
+    expect(end, closeTo(start - kMozeMessageArrivalRise, .001));
     await t.pumpWidget(row('abcd'));
     expect(t.getTopLeft(find.byKey(_body)).dy, end);
   });
@@ -165,7 +165,7 @@ void main() {
     handle.dispose();
     final rect = t.getRect(find.byType(SingleChildScrollView));
     expect(rect.left, closeTo(110, .01));
-    expect(rect.top, closeTo(104, .01));
+    expect(rect.top, closeTo(106, .01));
     await t.sendKeyEvent(LogicalKeyboardKey.escape);
     await t.pumpAndSettle();
     expect(await first, isNull);

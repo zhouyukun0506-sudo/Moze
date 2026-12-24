@@ -259,6 +259,11 @@ describe("moze local llm dual-mode", () => {
       mode: "both",
       endpoint: fakeLlama.url,
       autoHumanize: true,
+      externalConsent: {
+        endpoint: fakeLlama.url,
+        contextTurns: 6,
+        autoHumanize: true,
+      },
     });
     expect(saved.status).toBe(200);
     expect(saved.body.config.allowRemoteEndpoint).toBe(false);
@@ -296,6 +301,64 @@ describe("moze local llm dual-mode", () => {
     const humanizerOnly = await call("PUT", "/api/moze/local-llm/config", { mode: "humanizer" });
     expect(humanizerOnly.status).toBe(200);
     expect(appConfig.instances?.[LOCAL_LLM_INSTANCE_ID]?.hidden).toBe(true);
+  });
+
+  it("exposes self-check reason and external consent, blocking humanize until confirmed and keeping originals for revert", async () => {
+    const fakeLlama = await createFakeLlamaServer();
+    const initial: Message[] = [
+      { id: "u1", role: "user", kind: "text", text: "部署老失败", at: 1 },
+      { id: "m1", role: "bot", kind: "text", text: "当然可以，请先检查端口和权限，希望能帮到您。", at: 2 },
+    ];
+    const { call, store } = await createHarness(OWNER, initial);
+    const saved = await call("PUT", "/api/moze/local-llm/config", {
+      mode: "both",
+      endpoint: fakeLlama.url,
+      autoHumanize: true,
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body).toMatchObject({
+      externalService: true,
+      externalConsentValid: false,
+      externalConsentRequired: true,
+      health: { reachable: true, reason: "ok" },
+    });
+    const config = await call("GET", "/api/moze/local-llm/config");
+    expect(config.body).toMatchObject({
+      externalService: true,
+      externalConsentRequired: true,
+      health: { reason: "ok", models: ["human-friend-q35-4b"] },
+    });
+    const refused = await call("POST", "/api/moze/local-llm/messages/humanize", {
+      threadId: "t1",
+      messageId: "m1",
+    });
+    expect(refused.status).toBe(409);
+    expect(fakeLlama.calls.some((entry) => entry.url === "/v1/chat/completions")).toBe(false);
+    expect(store.rows[1]!.text).toBe(initial[1]!.text);
+    expect(store.patches).toHaveLength(0);
+
+    const confirmed = await call("PUT", "/api/moze/local-llm/config", {
+      externalConsent: { endpoint: fakeLlama.url, contextTurns: 6, autoHumanize: true },
+    });
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body).toMatchObject({
+      externalConsentValid: true,
+      externalConsentRequired: false,
+      config: { externalConsent: { endpoint: fakeLlama.url, contextTurns: 6, autoHumanize: true } },
+    });
+    const humanized = await call("POST", "/api/moze/local-llm/messages/humanize", {
+      threadId: "t1",
+      messageId: "m1",
+    });
+    expect(humanized.status).toBe(200);
+    expect(humanized.body.message.humanized.originalText).toBe(initial[1]!.text);
+    const reverted = await call("POST", "/api/moze/local-llm/messages/revert", {
+      threadId: "t1",
+      messageId: "m1",
+    });
+    expect(reverted.status).toBe(200);
+    expect(reverted.body.message.text).toBe(initial[1]!.text);
+    expect(reverted.body.message.humanized).toBeUndefined();
   });
 
   it("rolls back local config to the previous settings when syncInstance fails on PUT", async () => {
@@ -409,7 +472,12 @@ describe("moze local llm dual-mode", () => {
       { id: "m1", role: "bot", kind: "text", text: "当然可以，请参考 https://example.com/fix，希望能帮到您！", at: 4 },
     ];
     const { call, store } = await createHarness(OWNER, initial);
-    await call("PUT", "/api/moze/local-llm/config", { endpoint: url, streamHumanize: true, humanizerContextTurns: 4 });
+    await call("PUT", "/api/moze/local-llm/config", {
+      endpoint: url,
+      streamHumanize: true,
+      humanizerContextTurns: 4,
+      externalConsent: { endpoint: url, contextTurns: 4, autoHumanize: true },
+    });
 
     const ctx = buildHumanizerContext(initial, "m1", 4);
     expect(ctx).toContain("用户：今天上线老报错");

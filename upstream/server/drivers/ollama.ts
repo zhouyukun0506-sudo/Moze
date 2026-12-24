@@ -2,6 +2,7 @@
 // details, /api/version answers with a version, and /api/show names a model's capabilities ("tools", "vision") from
 // v0.6.4. A default install takes no key on these routes or on the OpenAI-compatible ones under /v1.
 import type { LocalModel, LocalModelThinking as OllamaThinking, OllamaState, OllamaStatus } from "../../shared/local-model.ts";
+import { qaIsolated } from "../env-path.ts";
 import { isContextName } from "./ollama-context.ts";
 
 export const OLLAMA_PORT = "11434";
@@ -114,6 +115,9 @@ export interface ProbeOptions {
 /** Never throws. */
 export async function probeOllama(url: string, options: ProbeOptions = {}): Promise<OllamaStatus> {
   const origin = ollamaOrigin(url);
+  if (qaIsolated() && !options.fetchImpl && OLLAMA_LOCAL_URLS.includes(origin)) {
+    return { state: "not-running", url: origin, models: [] };
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 2_000;
   const headers = options.key ? { authorization: `Bearer ${options.key}` } : undefined;
@@ -167,6 +171,9 @@ const RANK: Record<OllamaState, number> = { ready: 0, "no-models": 1, unreachabl
 
 /** Ollama on this computer, or at an address someone set: the first that runs, else the most telling answer. */
 export async function findOllama(urls: readonly string[] = [], options: ProbeOptions = {}): Promise<OllamaStatus> {
+  if (qaIsolated() && !options.fetchImpl && urls.length === 0) {
+    return { state: "not-running", url: ollamaOrigin(OLLAMA_LOCAL_URLS[0]!), models: [] };
+  }
   const origins = [...new Set([...urls, ...(options.localUrls ?? OLLAMA_LOCAL_URLS)].map(ollamaOrigin))];
   const found = await Promise.all(origins.map((origin) => probeOllama(origin, options)));
   return found.reduce((best, status) => RANK[status.state] < RANK[best.state] ? status : best);

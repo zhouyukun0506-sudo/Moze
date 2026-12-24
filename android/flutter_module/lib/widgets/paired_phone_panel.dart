@@ -2,20 +2,46 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_icon.dart';
 import '../core/moze_bridge.dart' show mozeT;
+import '../device_contact.dart';
+import 'moze_device_contact.dart';
 import 'moze_product_components.dart';
 import 'moze_settings_layout.dart';
 
 /// A phone identity belongs to the Companion registry, not the app's web
 /// sessions. A bad row must never turn the whole list into "nothing paired".
 class PairedPhone {
-  const PairedPhone._(this.id, this.name, this.model, this.connected,
-      this.pending, this.lastSeen);
+  const PairedPhone._(
+      this.id,
+      this.name,
+      this.model,
+      this.connected,
+      this.pending,
+      this.lastSeen,
+      this.cloudDesktopAccess,
+      this.browserControlAccess,
+      this.desktopViewAccess,
+      this.desktopControlAccess,
+      this.desktopFileAccess,
+      this.desktopExecAccess,
+      this.continuationHandoffAccess,
+      this.capabilitiesConfirmed);
   final String id;
   final String name;
   final String model;
   final bool connected;
   final bool pending;
   final DateTime? lastSeen;
+  final bool cloudDesktopAccess;
+  final bool browserControlAccess;
+  final bool desktopViewAccess;
+  final bool desktopControlAccess;
+  final bool desktopFileAccess;
+  final bool desktopExecAccess;
+  final bool continuationHandoffAccess;
+
+  /// True when the phone confirmed the fine-grained per-device protocol. Older
+  /// phones stay restricted on the new desktop grants and see an upgrade hint.
+  final bool capabilitiesConfirmed;
 
   static final _id = RegExp(r'^[A-Za-z0-9_-]{1,128}$');
   static final _controls = RegExp(
@@ -37,6 +63,9 @@ class PairedPhone {
       final date = row['lastSeenAt'];
       final name = _label(row['name']);
       final model = _label(row['modelName']);
+      final version = row['capabilitiesVersion'];
+      final confirmed = row['capabilitiesConfirmed'] == true ||
+          (version is num && version >= 2);
       result.add(PairedPhone._(
           id,
           name.isNotEmpty ? name : model,
@@ -45,7 +74,15 @@ class PairedPhone {
           row['pending'] == true,
           date is int && date > 0 && date < 8640000000000000
               ? DateTime.fromMillisecondsSinceEpoch(date)
-              : null));
+              : null,
+          row['cloudDesktopAccess'] == true,
+          row['browserControlAccess'] == true,
+          row['desktopViewAccess'] == true,
+          row['desktopControlAccess'] == true,
+          row['desktopFileAccess'] == true,
+          row['desktopExecAccess'] == true,
+          row['continuationHandoffAccess'] == true,
+          confirmed));
     }
     return result;
   }
@@ -57,6 +94,8 @@ class PairedPhonePanel extends StatelessWidget {
     required this.busy,
     required this.onRefresh,
     required this.onChange,
+    this.onSetCapability,
+    this.clock,
     super.key,
   });
 
@@ -66,9 +105,17 @@ class PairedPhonePanel extends StatelessWidget {
   final VoidCallback onRefresh;
   final void Function(PairedPhone row, String? newName) onChange;
 
+  /// Changes one per-device grant without touching the pairing. Capability
+  /// keys match the host bridge: viewScreen, controlInput, fileTransfer,
+  /// cloudDesktop, browserControl, commandExecution.
+  final void Function(PairedPhone row, String capability, bool allowed)?
+      onSetCapability;
+  final DateTime Function()? clock;
+
   @override
   Widget build(BuildContext context) {
     final rows = phones;
+    final now = (clock ?? DateTime.now)();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -102,16 +149,28 @@ class PairedPhonePanel extends StatelessWidget {
               children: [
                 for (final phone in rows) ...[
                   if (phone != rows.first) MozeStyle.divider(context),
-                  _phone(context, phone),
+                  _phone(context, phone, now),
                 ],
               ],
+            ),
+          ),
+        if (rows != null && rows.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text(
+              mozeT(
+                  context,
+                  'Online, readable workspace, file access and desktop control are confirmed separately; stale or missing receipts show as not yet verified.',
+                  '设备在线、工作区可读、文件可访问、桌面可控分别确认；回执过期或缺失时显示“尚未核实”。'),
+              key: const ValueKey('paired-phone-capability-note'),
+              style: MozeStyle.metadata(context),
             ),
           ),
       ],
     );
   }
 
-  Widget _phone(BuildContext context, PairedPhone phone) {
+  Widget _phone(BuildContext context, PairedPhone phone, DateTime now) {
     final date = phone.lastSeen;
     final material = MaterialLocalizations.of(context);
     final active = date == null
@@ -147,6 +206,24 @@ class PairedPhonePanel extends StatelessWidget {
                       : MozeTone.neutral,
               detail: phone.pending ? null : active,
             ),
+            const SizedBox(height: 4),
+            MozeDeviceContactStrip(
+              contact: MozeDeviceContact.forPairedPhone(
+                deviceKey: phone.id,
+                connected: phone.connected,
+                pending: phone.pending,
+                lastSeenAt: phone.lastSeen,
+                capabilitiesConfirmed: phone.capabilitiesConfirmed,
+                fileAccess: phone.desktopFileAccess,
+                desktopControlAccess: phone.desktopControlAccess,
+                desktopAvailable: phone.desktopViewAccess ||
+                    phone.desktopControlAccess ||
+                    phone.desktopFileAccess,
+                now: now,
+              ),
+              clock: clock,
+            ),
+            if (onSetCapability != null) _capabilities(context, phone),
           ],
         ),
         action: Wrap(
@@ -167,6 +244,125 @@ class PairedPhonePanel extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _capabilities(BuildContext context, PairedPhone phone) {
+    final scheme = Theme.of(context).colorScheme;
+    final legacy = !phone.capabilitiesConfirmed;
+    final items = <(String, String, bool, bool)>[
+      (
+        'viewScreen',
+        mozeT(context, 'View screen', '查看画面'),
+        phone.desktopViewAccess,
+        true,
+      ),
+      (
+        'controlInput',
+        mozeT(context, 'Control input', '控制输入'),
+        phone.desktopControlAccess,
+        true,
+      ),
+      (
+        'fileTransfer',
+        mozeT(context, 'File transfer', '文件传输'),
+        phone.desktopFileAccess,
+        true,
+      ),
+      (
+        'cloudDesktop',
+        mozeT(context, 'Assistant: Cloud desktop', '助手：云端桌面'),
+        phone.cloudDesktopAccess,
+        false,
+      ),
+      (
+        'browserControl',
+        mozeT(context, 'Assistant: Browser control', '助手：浏览器控制'),
+        phone.browserControlAccess,
+        false,
+      ),
+      (
+        'commandExecution',
+        mozeT(context, 'Assistant: Command execution', '助手：命令执行'),
+        phone.desktopExecAccess,
+        true,
+      ),
+      (
+        'continuationHandoff',
+        mozeT(context, 'Continuation handoff', '跨端接力'),
+        phone.continuationHandoffAccess,
+        true,
+      ),
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (legacy)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text(
+                mozeT(
+                    context,
+                    'This phone cannot confirm per-item permissions. Update Moze on your phone; desktop access stays off until then.',
+                    '此手机客户端无法确认逐项权限，请在手机上更新 Moze；更新前 Mac 桌面权限保持关闭。'),
+                key: ValueKey('phone-capabilities-legacy-${phone.id}'),
+                style: MozeStyle.metadata(context),
+              ),
+            ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final (key, label, allowed, gated) in items)
+                _capabilityButton(context, scheme, phone, key, label, allowed,
+                    locked: gated && legacy && !allowed),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              mozeT(
+                  context,
+                  'Revoking a permission keeps this phone paired and keeps projects and conversations.',
+                  '撤销权限不会解除配对，也不会删除项目或对话。'),
+              style: MozeStyle.metadata(context),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _capabilityButton(
+    BuildContext context,
+    ColorScheme scheme,
+    PairedPhone phone,
+    String key,
+    String label,
+    bool allowed, {
+    required bool locked,
+  }) {
+    final blocked = busy || onSetCapability == null || locked || phone.pending;
+    return OutlinedButton.icon(
+      key: ValueKey('phone-capability-${phone.id}-$key'),
+      onPressed: blocked ? null : () => onSetCapability!(phone, key, !allowed),
+      style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        minimumSize: const Size(0, 32),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        foregroundColor: allowed ? scheme.primary : scheme.onSurfaceVariant,
+      ),
+      icon: AppIcon(
+        allowed ? Icons.check_circle_outline : Icons.radio_button_unchecked,
+        size: 16,
+      ),
+      label: Text(
+        '$label · ${allowed ? mozeT(context, 'Allowed', '已允许') : mozeT(context, 'Off', '未允许')}',
+        style: Theme.of(context).textTheme.labelMedium,
       ),
     );
   }
@@ -233,8 +429,8 @@ class PairedPhonePanel extends StatelessWidget {
         title: Text(mozeT(context, 'Revoke pairing?', '撤销配对？')),
         content: Text(mozeT(
             context,
-            'Disconnect $name from this Mac. Pair again to reconnect.',
-            '“$name”将与这台 Mac 断开，再次连接时需要重新配对。')),
+            'Revokes this Mac pairing for $name so old requests and active connections stop immediately. This Mac’s workspaces, drafts, saved files and other paired devices stay unchanged. Pair again to reconnect.',
+            '会立即从这台 Mac 撤销“$name”的配对，旧请求与已有连接都会停止，再次连接需重新配对。本机工作区、草稿、已保存文件以及其他已配对设备均不受影响。')),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(dialog),

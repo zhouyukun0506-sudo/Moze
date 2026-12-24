@@ -10,6 +10,8 @@ import 'package:xterm/xterm.dart';
 
 import 'widgets/moze_product_components.dart';
 import 'widgets/moze_product_motion.dart';
+import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _pty = MethodChannel('com.openmausbot.android/cli-tools');
 const _maxTabs = 4;
@@ -154,9 +156,12 @@ class _PtyTab {
   Future<void> _stop(String session) async {
     try {
       await _pty.invokeMethod<void>('ptyStop', {'id': session});
-    } on PlatformException catch (_) {
-      // The channel host may itself already be tearing down.
-    } on MissingPluginException catch (_) {}
+    } on PlatformException catch (e, st) {
+          // The channel host may itself already be tearing down.
+          mozeLog.warn('interactive_terminal', 'caught exception in interactive_terminal._stop', e, st);
+        } on MissingPluginException catch (e, st) {
+          mozeLog.warn('interactive_terminal', 'caught exception in interactive_terminal._stop', e, st);
+        }
   }
 
   // The engine and PTY stay alive on route changes. Retry only the pending
@@ -585,7 +590,7 @@ class _InteractiveTerminalState extends State<InteractiveTerminal> {
                       ? t('Starting directory', '启动目录')
                       : t('Last shell report', '终端上次报告的目录')),
                   content: SingleChildScrollView(
-                      child: SelectableText(
+                      child: MozeSelectableText(
                           '${tab.reportedPath ?? tab.cwd ?? t("Active workspace at launch", "启动时的工作区")}\n\n${t("Run pwd in the shell to see its current directory.", "在 shell 输入 pwd 查看当前目录。")}')),
                   actions: [
                     TextButton(

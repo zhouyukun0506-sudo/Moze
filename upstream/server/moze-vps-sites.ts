@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
@@ -255,12 +255,40 @@ export function resolveSiteFiles(args: {
   }
 
   if (typeof args.sourceDir === "string" && args.sourceDir.trim()) {
+    const raw = args.sourceDir.trim();
+    if (raw.includes("\0")) throw new VpsSitesError(400, "source_dir must not contain null bytes.");
+    // Explicitly selected project folder only: never absolute paths, traversal,
+    // hidden folders or a path escaping the granted roots through symlinks.
+    if (isAbsolute(raw) || /^[A-Za-z]:/u.test(raw) || raw.startsWith("\\")) {
+      throw new VpsSitesError(403, "source_dir must be a relative folder inside your workspace.");
+    }
+    const segments = raw.replace(/[\\/]+$/u, "").split(/[\\/]+/u);
+    if (segments.some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith("."))) {
+      throw new VpsSitesError(403, "source_dir must be a visible relative folder without '..' or hidden names.");
+    }
+    const roots = (args.allowedRoots ?? []).map((root) => root.trim()).filter(Boolean);
+    if (roots.length === 0) {
+      throw new VpsSitesError(403, "source_dir requires an explicitly authorized workspace folder.");
+    }
     const base = args.cwd?.trim() || process.cwd();
-    const resolved = resolve(base, args.sourceDir.trim());
-    if (args.allowedRoots && args.allowedRoots.length > 0 && !args.allowedRoots.some((root) => isInsideRoot(resolved, root))) {
+    const resolved = resolve(base, raw);
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(resolved);
+    } catch {
+      throw new VpsSitesError(400, `Source directory does not exist: ${raw}`);
+    }
+    const realRoots = roots.flatMap((root) => {
+      try {
+        return [realpathSync(root)];
+      } catch {
+        return [];
+      }
+    });
+    if (realRoots.length === 0 || !realRoots.some((root) => isInsideRoot(realTarget, root))) {
       throw new VpsSitesError(403, "source_dir must stay inside your allowed workspace folder.");
     }
-    return collectDirectoryFiles(resolved);
+    return collectDirectoryFiles(realTarget);
   }
 
   throw new VpsSitesError(400, "Provide either files or source_dir.");
@@ -321,7 +349,7 @@ export function createMozeVpsSites(dataDir: string) {
     if (!token) {
       throw new VpsSitesError(400, "A VPS control token is required.");
     }
-    const label = parsed.data.label !== undefined ? parsed.data.label : (config?.label ?? "Example VPS");
+    const label = parsed.data.label !== undefined ? parsed.data.label : (config?.label ?? "VPS");
     persist({ endpoint, token, label, updatedAt: Date.now() });
     return getPublicConfig();
   }

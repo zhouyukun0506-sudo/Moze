@@ -8,6 +8,8 @@ import 'package:fl_clash/ui/shape.dart';
 import 'package:fl_clash/ui/surface.dart';
 import 'app_icon.dart';
 import 'widgets/moze_settings_layout.dart';
+import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
 
 /// Dedicated Android-only channel handled by `MozeCliTerminalChannel.kt`.
 ///
@@ -212,9 +214,10 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
           .invokeMapMethod<String, Object?>('terminalHistory'));
       if (!mounted) return;
       setState(() => _history = _safeHistory(history['items']));
-    } catch (_) {
-      // History is a convenience; a read failure never blocks running commands.
-    }
+    } catch (e, st) {
+          // History is a convenience; a read failure never blocks running commands.
+          mozeLog.warn('cli_terminal_page', 'caught exception in cli_terminal_page._safeHistory', e, st);
+        }
   }
 
   bool _opening = false;
@@ -380,7 +383,7 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
                                   errorText: message)),
                         const SizedBox(height: 12),
                         if (_cwd != null)
-                          SelectableText(_cwd!, style: MozeStyle.metadata(ctx)),
+                          MozeSelectableText(_cwd!, style: MozeStyle.metadata(ctx)),
                         if (operation == 'ci')
                           Text(
                               _t(
@@ -555,16 +558,19 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
   Future<void> _cancel() async {
     try {
       await _cliChannel.invokeMethod<Object?>('cancelCommand');
-    } catch (_) {
-      // The running future reports the outcome either way.
-    }
+    } catch (e, st) {
+          // The running future reports the outcome either way.
+          mozeLog.warn('cli_terminal_page', 'caught exception in cli_terminal_page._cancel', e, st);
+        }
   }
 
   Future<void> _clearHistory() async {
     try {
       await _cliChannel.invokeMethod<Object?>('clearTerminalHistory');
       if (mounted) setState(() => _history = const []);
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('cli_terminal_page', 'caught exception in cli_terminal_page.setState', e, st);
+        }
   }
 
   // ------------------------------------------------------------ JS CLIs
@@ -957,7 +963,7 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
       padding: const EdgeInsets.only(top: 4),
       child: SettingsDetail(
         key,
-        SelectableText(value,
+        MozeSelectableText(value,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 fontFamily: mono ? 'monospace' : null)),
       ),
@@ -1317,7 +1323,7 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
           ),
         if (stdout.isNotEmpty) ...[
           const SizedBox(height: 8),
-          SelectableText(
+          MozeSelectableText(
             stdout,
             key: const ValueKey('cli-stdout'),
             style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
@@ -1325,7 +1331,7 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
         ],
         if (stderr.isNotEmpty) ...[
           const SizedBox(height: 8),
-          SelectableText(
+          MozeSelectableText(
             stderr,
             key: const ValueKey('cli-stderr'),
             style: TextStyle(

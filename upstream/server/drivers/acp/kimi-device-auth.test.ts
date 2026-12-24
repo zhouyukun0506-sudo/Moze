@@ -137,7 +137,7 @@ describe.skipIf(process.platform === "win32")("Kimi Code sign-in with a device c
     expect(existsSync(credential())).toBe(true);
     expect((await instance.snapshot()).authenticated).toBe(true);
     const logins = calls().filter((call) => call.args[0] === "login");
-    expect(logins).toEqual([{ args: ["login"], home, kimiHome: join(home, ".kimi-code"), moonshotKey: null }]);
+    expect(logins).toEqual([{ args: ["login", "--region", "mainland-cn"], home, kimiHome: join(home, ".kimi-code"), moonshotKey: null }]);
   });
 
   it("signs in to the instance's own KIMI_CODE_HOME, and reads it there", async () => {

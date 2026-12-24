@@ -1,0 +1,138 @@
+name: macOS community test
+run-name: macOS community ${{ github.run_number }} · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: community-macos-test-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+
+jobs:
+  build:
+    if: github.event.repository.private && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/test/'))
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Require a GitHub-hosted runner
+        run: test "${{ runner.environment }}" = github-hosted
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check Apple Silicon and Xcode
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.4.0'
+          package-manager-cache: false
+      - name: Install pinned macOS tools
+        run: |
+          npm install --global pnpm@10.33.0 --ignore-scripts --no-audit --no-fund
+          git clone --quiet --depth=1 --branch 3.50.1 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = ae9b586f34a8443573f82ef57c3bf914a908cbf7
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --macos
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.pnpm-store-gha-mac-comm
+          key: pnpm-mac-comm-26.4-${{ hashFiles('upstream/pnpm-lock.yaml') }}
+          restore-keys: pnpm-mac-comm-26.4-
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/mac-build/node-v26.4.0-darwin-arm64.tar.xz
+          key: community-node-darwin-arm64-26.4.0
+      - name: Run Community Mac icon and edition checks
+        run: |
+          python3 -B tools/bootstrap-public-inputs.py
+          python3 -B tools/check-community-mac-icons.py
+          python3 -B tools/test-community-mac-icons.py
+      - name: Stage official Node and two reproducible Community backends
+        run: |
+          CACHE_DIR="$RUNNER_TEMP/mac-build"
+          mkdir -p "$CACHE_DIR"
+          NODE_TAR="$CACHE_DIR/node-v26.4.0-darwin-arm64.tar.xz"
+          if [ ! -s "$NODE_TAR" ]; then
+            curl -fsSL -o "$NODE_TAR.part" "https://nodejs.org/dist/v26.4.0/node-v26.4.0-darwin-arm64.tar.xz"
+            mv "$NODE_TAR.part" "$NODE_TAR"
+          fi
+          echo "bef4c7e75087c029835f519a7ba640eba52fa617fadb3a9049828ff3b45b57dd  $NODE_TAR" | shasum -a 256 -c -
+          (cd upstream && pnpm install --store-dir ~/.pnpm-store-gha-mac-comm --frozen-lockfile --ignore-scripts && pnpm build:server)
+          rm -rf "$RUNNER_TEMP/backend-a" "$RUNNER_TEMP/backend-b" "$RUNNER_TEMP/mac-stage"
+          cp -R upstream/dist-server "$RUNNER_TEMP/backend-a"
+          rm -rf upstream/dist-server
+          (cd upstream && pnpm build:server)
+          cp -R upstream/dist-server "$RUNNER_TEMP/backend-b"
+          python3 -B tools/stage-community-macos-inputs.py \
+            --node-tar "$NODE_TAR" \
+            --backend-a "$RUNNER_TEMP/backend-a" \
+            --backend-b "$RUNNER_TEMP/backend-b" \
+            --companion-src upstream/companion/src \
+            --out "$RUNNER_TEMP/mac-stage"
+          RES="android/macos_host/macos/Runner/Resources"
+          mkdir -p "$RES"
+          rm -rf "$RES/runtime" "$RES/server" "$RES/companion"
+          cp -R "$RUNNER_TEMP/mac-stage/Resources/." "$RES/"
+          rm -f android/release/community-runtime-lock.json
+          python3 - "$PWD" <<'PY'
+          import json, runpy, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          guard = runpy.run_path(str(root / "android/scripts/community-runtime.py"))
+          got = guard["summarize_platform"](root, "mac")
+          ev = {
+              "platform": "mac",
+              "freshBuild": True,
+              "publishable": False,
+              "profile": "community-byo",
+              "expectedInputs": got,
+          }
+          Path("/tmp/ev-mac-ci.json").write_text(json.dumps(ev, indent=2, sort_keys=True) + "\n")
+          PY
+          python3 -B android/scripts/community-runtime.py --root . record-candidate mac --evidence /tmp/ev-mac-ci.json
+          python3 -B android/scripts/community-runtime.py --root . check mac
+      - name: Run macOS host tests and build unsigned Debug and Release apps
+        working-directory: android/macos_host
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter test --no-pub --concurrency=3 -r expanded
+          mkdir -p "$RUNNER_TEMP/artifact" "$RUNNER_TEMP/mac-build"
+          for CFG in Debug Release; do
+            if [ "$CFG" = "Debug" ]; then
+              flutter build macos --config-only --debug
+            else
+              flutter build macos --config-only --release
+            fi
+            DD="$RUNNER_TEMP/mac-build/DerivedData-$CFG"
+            xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration "$CFG" \
+              -derivedDataPath "$DD" \
+              -destination 'generic/platform=macOS' \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= CODE_SIGN_ENTITLEMENTS= build
+            APP="$DD/Build/Products/$CFG/Moze.app"
+            test -d "$APP"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist"
+            "$APP/Contents/MacOS/Moze" --moze-build-probe-v1
+            ditto -c -k --keepParent --norsrc "$APP" "$RUNNER_TEMP/artifact/Moze-Community-macOS-$CFG-unsigned.zip"
+          done
+          (cd "$RUNNER_TEMP/artifact" && shasum -a 256 *.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/artifact/source-commit.txt"
+      - name: Verify Community macOS archive exclusions
+        run: |
+          for z in "$RUNNER_TEMP"/artifact/*.zip; do
+            python3 -B android/scripts/community-runtime.py archive-exclusion "$z"
+          done
+      - name: Upload unsigned Community macOS artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Moze-Community-macOS-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

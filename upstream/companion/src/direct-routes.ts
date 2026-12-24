@@ -96,12 +96,21 @@ export function routedAddresses(addresses: string[] = lanAddresses(), routes = c
  * Security: the device port binds every interface, so a connection is answered only when both ends are private and it
  * arrived on a way in that is on: on the tailnet interface from a tailnet peer with Tailscale on, or on a private LAN
  * address from a private LAN peer with Same Wi-Fi on. A public peer is refused on any way in.
+ *
+ * Loopback is NOT a way in by default: an SSH/VPS reverse tunnel arrives from 127.0.0.1 on both ends and must not
+ * inherit local trust. Callers opt in only for an already-encrypted listener or a local test rig.
  */
-export function acceptsConnection(localAddress: string | undefined, remoteAddress: string | undefined, routes = current, tailnet = tailnetInterfaceAddresses()): boolean {
+export function acceptsConnection(
+  localAddress: string | undefined,
+  remoteAddress: string | undefined,
+  routes = current,
+  tailnet = tailnetInterfaceAddresses(),
+  options: { allowLoopback?: boolean } = {},
+): boolean {
   if (!localAddress || !remoteAddress) return false;
   const local = bare(localAddress);
   const remote = bare(remoteAddress);
-  if (isLoopback(local)) return isLoopback(remote);
+  if (isLoopback(local) || isLoopback(remote)) return options.allowLoopback === true && isLoopback(local) && isLoopback(remote);
   if (isTailnetAddress(local, tailnet)) return routes.tailscale && inTailscaleRange(remote);
   return routes.wifi && isPrivateLanAddress(local) && isPrivateLanAddress(remote) && !isLoopback(remote);
 }

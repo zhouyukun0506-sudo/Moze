@@ -50,13 +50,31 @@ SRC_ROOT="$ROOT_DIR/sources/node"
 STAGE_DIR="$ROOT_DIR/staged/jniLibs/$ABI"
 DOWNLOADS_DIR="$SRC_ROOT/downloads"
 
-JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
-# NOTE: use the /usr/bin xcrun shims, not `xcrun --find clang`. The latter
-# returns the Xcode toolchain binary, which does not add the macOS SDK to the
-# header search path when invoked directly.
-HOST_CC="${HOST_CC:-/usr/bin/clang}"
-HOST_CXX="${HOST_CXX:-/usr/bin/clang++}"
-HOST_AR="${HOST_AR:-/usr/bin/ar}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+case "$(uname -s)" in
+  Darwin)
+    NDK_HOST_TAG="darwin-x86_64"
+    GYP_HOST_OS="darwin"
+    HOST_CC="${HOST_CC:-/usr/bin/clang}"
+    HOST_CXX="${HOST_CXX:-/usr/bin/clang++}"
+    HOST_AR="${HOST_AR:-/usr/bin/ar}"
+    HOST_LINK_WRAPPER="$SCRIPT_DIR/host-link-wrapper.sh"
+    HOST_AR_WRAPPER="$SCRIPT_DIR/host-ar-wrapper.sh"
+    ;;
+  Linux)
+    NDK_HOST_TAG="linux-x86_64"
+    GYP_HOST_OS="linux"
+    HOST_CC="${HOST_CC:-$(command -v gcc || command -v clang)}"
+    HOST_CXX="${HOST_CXX:-$(command -v g++ || command -v clang++)}"
+    HOST_AR="${HOST_AR:-$(command -v ar)}"
+    HOST_LINK_WRAPPER="$HOST_CXX"
+    HOST_AR_WRAPPER="$HOST_AR"
+    ;;
+  *)
+    echo "Unsupported host OS: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
 
 # 16 KB page size support is mandatory for Android 15+ devices.
 LINKER_FLAGS="-Wl,-z,max-page-size=16384"
@@ -99,11 +117,7 @@ done
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
-HOST_TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/darwin-x86_64"
-# GYP emits GNU-ld style flags for every target because the target OS is
-# Android; host tools must still link with Apple's ld64.
-HOST_LINK_WRAPPER="$SCRIPT_DIR/host-link-wrapper.sh"
-HOST_AR_WRAPPER="$SCRIPT_DIR/host-ar-wrapper.sh"
+HOST_TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
 CLANG="$HOST_TOOLCHAIN/bin/${TOOLCHAIN_PREFIX}${ANDROID_API}-clang"
 CLANGXX="$HOST_TOOLCHAIN/bin/${TOOLCHAIN_PREFIX}${ANDROID_API}-clang++"
 LLVM_AR="$HOST_TOOLCHAIN/bin/llvm-ar"
@@ -119,7 +133,13 @@ export LC_ALL=C
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-sha256_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 
 need_toolchain() {
   [ -x "$CLANG" ] || die "NDK clang not found: $CLANG (set ANDROID_NDK)"
@@ -210,7 +230,7 @@ configure_node() {
   local src="$SRC_ROOT/node-v$version"
   local stamp="$src/.omb-configure.stamp"
   local want patch_hash
-  patch_hash="$(cat "$ROOT_DIR"/patches/node/*.patch 2>/dev/null | shasum -a 256 | awk '{print $1}')"
+  patch_hash="$(cat "$ROOT_DIR"/patches/node/*.patch 2>/dev/null | (sha256sum 2>/dev/null || shasum -a 256) | awk '{print $1}')"
   want="node=$version ndk=$ANDROID_NDK api=$ANDROID_API cpu=$DEST_CPU libcxx=$LINK_LIBCXX patches=$patch_hash"
 
   if [ "$FORCE_RECONFIGURE" -eq 0 ] && [ -f "$stamp" ] && [ -f "$src/out/Makefile" ]; then
@@ -236,7 +256,7 @@ configure_node() {
       ldflags="$ldflags -static-libstdc++"
     fi
     export LDFLAGS="$ldflags"
-    export GYP_DEFINES="target_arch=$DEST_CPU v8_target_arch=$DEST_CPU android_target_arch=$DEST_CPU host_os=darwin OS=android android_ndk_path=$ANDROID_NDK"
+    export GYP_DEFINES="target_arch=$DEST_CPU v8_target_arch=$DEST_CPU android_target_arch=$DEST_CPU host_os=$GYP_HOST_OS OS=android android_ndk_path=$ANDROID_NDK"
 
     ./configure \
       --dest-cpu="$DEST_CPU" \

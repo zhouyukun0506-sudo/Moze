@@ -30,7 +30,7 @@ upstream hardened its loopback gate.
 | | |
 |---|---|
 | **Pairing** | A high-entropy QR credential plus a six-digit manual fallback, valid two minutes and single-use. Redeeming either returns a device token stored only as a SHA-256 digest. A phone re-pairing may send the token it already holds (`replacesToken`): that device is replaced, not added to, and the new one starts with a fresh pairing's grants. At 20 devices a new pairing is refused with `pairing_device_limit`. |
-| **Authorisation** | Every request needs that token. Computer access — the cloud desktop, and seeing or taking control of the Local VM — is a separate per-device capability, off by default. A rebinding page cannot obtain either. |
+| **Authorisation** | Every request needs that token. Computer access — the cloud desktop, and seeing or taking control of the Local VM — is a separate per-device capability, off by default. The embedded Mac desktop (`/api/companion/desktop/*`) is split into independent per-device grants, all off by default: **view screen** (info, health, frame, stream, h264, windows, permission prompts), **control input** (input, window focus), and **file transfer** (upload). Assistant operations are separate grants too: cloud desktop, browser control, and command execution (`/exec`, off by default and requiring a desktop or assistant grant on top of its own). Revoking one grant leaves the others and the pairing intact; revoking control closes only control streams and immediately tells the desktop server to release held mouse/keys. Phones confirm the fine-grained protocol at pairing and with the `x-moze-client-capabilities: 2` header; legacy phones that cannot confirm stay restricted on the fine-grained desktop surface with a `403 client_upgrade_required` upgrade hint, while their explicit cloud desktop and browser control grants keep working. Every sensitive request is re-checked per device and capability at the host; a refusal never reaches the desktop, harness or network. |
 | **The allowlist** | Default deny, per method and path (`src/routes.ts`). Bot PATCH accepts only reading state, pins, colour, mascot and avatar image or framing fields; the harness rejects other fields before applying any change. A new bot may carry only its name, profile, look and model; asking for anything else (approval level, computer, folder, Chief of Staff, peers, tools, department, preset) is refused and no bot is made. General room PATCH stays closed, and approval grants use narrow verbs. A new harness route stays closed to devices until it is explicitly listed. |
 | **Scrubbing** | `resumeCursors` — the harness's own provider session ids — never reach a device, whether or not the harness still sends them. |
 | **Discovery** | Bonjour, so a phone finds the computer by name instead of by typed address. |
@@ -38,32 +38,36 @@ upstream hardened its loopback gate.
 
 ## Transport security
 
-The optional hosted route uses certificate-validated HTTPS. Direct routes use
-plain HTTP, and the device token travels in a header on every request. Where a
-direct route is safe depends on how the phone reaches the computer:
+The optional hosted route uses certificate-validated HTTPS. The desktop app
+also enables the pinned direct TLS listener by setting `OMB_COMPANION_TLS=1`:
+the companion creates a persistent ECDSA P-256 self-signed certificate in its
+data directory (`tls-key.pem`, `tls-cert.pem`, 0600) and serves the direct
+device port over HTTPS with that identity. Phones pin the SHA-256 certificate
+fingerprint shown in pairing/QR and the control state.
 
-- **Over hosted HTTPS** — the recommended remote route — TLS encrypts and
-  authenticates the connection through the outbound desktop connector.
+- **Direct TLS (`OMB_COMPANION_TLS=1`)** — the direct listener speaks HTTPS;
+  the QR, copied address, endpoint list and control page all derive the same
+  `https` protocol and certificate identity. If TLS initialization fails, the
+  companion **fails closed**: it keeps the local control page and local
+  harness work available, shows the error, and does not bind the device
+  listener or fall back to plaintext HTTP.
+- **Certificate change** — a regenerated or replaced certificate records the
+  previous fingerprint and surfaces an identity-change notice. Existing
+  phones keep failing their old pin until the owner verifies the new
+  fingerprint and re-pairs them (`POST /tls/reverify` clears the notice after
+  re-pairing).
+- **Standalone without TLS** — direct routes are plain HTTP and intended for
+  trusted LAN/tailnet use only. Plaintext loopback connections are refused on
+  the direct listener by default so an SSH/VPS reverse tunnel does not inherit
+  local trust; loopback is accepted only on the encrypted listener (or the
+  documented local test rig). The phone never submits credential envelopes
+  over plaintext LAN/Bonjour HTTP.
+- **Hosted HTTPS** — TLS encrypts and authenticates the connection through
+  the outbound desktop connector.
 
-- **Over a tailnet** — the recommended direct route away from home — every
-  packet is inside WireGuard before it touches a network, so
-  the connection is encrypted and authenticated end to end despite the `http`
-  in the URL.
-- **Over a LAN** it is cleartext on that network. Trust it as far as you trust
-  everyone on the wifi: fine at home, not fine on a café or conference network.
-  Pair over the tailnet there instead.
-
-The phone never submits credential envelopes over LAN or Bonjour HTTP. That
-operation requires hosted HTTPS or Tailscale so its reusable device token is
-protected as well as the HPKE-encrypted value. Ordinary local chat and approval
-traffic keep the documented trusted-network behavior above.
-
-Turning on TLS is not a drop-in improvement. A certificate for a LAN address
-is one nothing can validate, so it would have to be pinned at pairing and
-re-pinned whenever the sidecar regenerated it — real machinery, whose benefit
-on the tailnet path is zero. Pinned TLS is what this would need before it could
-claim to protect the LAN path; until then the LAN path is documented as
-trusted-network-only rather than described as something it is not.
+Model settings, VPS site configuration/publishing and other release
+configuration are host-only: a paired device can read status but cannot
+change endpoints, enable external sending or publish/delete sites.
 
 ## What it deliberately does not do
 
@@ -123,6 +127,7 @@ it is switched on, so the opt-in is never implicit.
 | `OMB_CONTROL_TOKEN` | random | that token (43 base64url characters), for a script that starts the sidecar; the desktop app ignores it |
 | `OMB_COMPANION_DIR` | `~/.openmausbot-companion` | paired devices live here |
 | `OMB_COMPANION_NAME` | your name, from the harness | what the phone calls this computer |
+| `OMB_COMPANION_TLS` | off | `1` requires the pinned HTTPS direct listener; if the certificate cannot be initialized, remote device access is disabled rather than falling back to HTTP |
 | `OMB_COMPANION_E2E` | off | `1` turns on the end-to-end encrypted connection when standing alone (the desktop app turns it on itself); the transport key is kept in `e2e-key.json` beside the devices |
 | `OMB_COMPANION_ROUTES` | `wifi` | the direct ways in, a comma list of `wifi` (this computer's LAN addresses and Bonjour) and `tailscale` (its tailnet address); empty for neither, when only the relay or an HTTPS address reaches it. A connection is answered only when both ends are private (loopback, RFC 1918, link-local, fd00::/8, or a tailnet peer on Tailscale's own interface) and it arrived on a way in that is on. The desktop app sets it from Settings → Remote access |
 | `OMB_COMPANION_TAILNET_NAME` | none | this computer's MagicDNS name, offered while `tailscale` is listed. The sidecar never runs Tailscale to learn it: the desktop app asks Tailscale once, when the person turns Tailscale on |

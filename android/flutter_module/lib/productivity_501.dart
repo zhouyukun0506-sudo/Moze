@@ -5,10 +5,16 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_icon.dart';
+import 'core/workspace_viewport.dart';
+import 'features/v060/v060.dart';
 import 'widgets/moze_product_components.dart';
 import 'widgets/moze_product_motion.dart';
 import 'widgets/moze_settings_layout.dart';
 import 'workspace_scope.dart';
+import 'moze_selectable_text.dart';
+import 'features/v070/privacy_exclusions_080.dart';
+import 'features/v070/project_context_080.dart';
+export 'features/v070/project_context_080.dart' show mozeParseSearchQuery, MozeParsedSearchQuery;
 
 part 'productivity_calendar.dart';
 part 'productivity_search.dart';
@@ -178,7 +184,7 @@ Future<void> showMozeDocumentExport(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       constraints: BoxConstraints(
           maxWidth: 520, maxHeight: MediaQuery.sizeOf(context).height * .85),
       builder: (context) => SafeArea(

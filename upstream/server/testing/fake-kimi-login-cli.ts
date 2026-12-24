@@ -27,7 +27,7 @@ const signIn = () => {
 
 if (args.join(" ") === "--version") {
   process.stdout.write("2.4.1\n");
-} else if (args.join(" ") === "login") {
+} else if (args[0] === "login" && (args.length === 1 || (args.length === 3 && args[1] === "--region" && (args[2] === "mainland-cn" || args[2] === "global")))) {
   writeFileSync(join(home, "fake-kimi-login.pid"), String(process.pid));
   const prompt = (code: string) => {
     const page = mode === "evil" ? `https://kimi.com.evil.test/device?user_code=${code}`

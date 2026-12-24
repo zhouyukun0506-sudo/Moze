@@ -1,6 +1,7 @@
 package com.openmausbot.android.feature.flutter
 
 import android.content.Context
+import android.net.Uri
 import com.openmausbot.android.SettingsApi
 import com.openmausbot.android.SettingsData
 import io.flutter.plugin.common.MethodCall
@@ -23,6 +24,7 @@ internal object EngineSetupBridge {
             "complete" -> flow(SettingsData.completeProviderAuth(context,id,flowId,call.argument<String>("code").orEmpty()))
             "cancel" -> saved(SettingsData.cancelProviderAuth(context,id,flowId))
             "signOut" -> saved(SettingsData.signOutProvider(context,id))
+            "install" -> saved(SettingsApi.call(context, "POST", "/api/instances/${Uri.encode(id)}/install", "{}", timeoutMs = 240_000))
             "probe" -> {
                 val cli = call.argument<String>("cli").orEmpty().trim()
                 require(cli.isNotEmpty() && !cli.any { it.isISOControl() })

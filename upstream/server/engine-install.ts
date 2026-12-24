@@ -111,6 +111,7 @@ interface InstallOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   path?: string;
+  ignoreScripts?: boolean;
 }
 
 const running = new Map<string, Promise<void>>();
@@ -182,11 +183,28 @@ export async function npmLatestVersion(pkg: string, baseDir = DATA_DIR): Promise
   return version;
 }
 
+/** Pure rule: never override a user-configured non-default npm registry; Kimi's default-registry install uses a fast public mirror. */
+export function publicMirrorOverride(configuredRegistry: string, envValue?: string): string | undefined {
+  if (envValue?.trim()) return envValue.trim();
+  const clean = configuredRegistry.trim();
+  return !clean || /^https:\/\/registry\.npmjs\.org\/?$/i.test(clean) ? "https://registry.npmmirror.com" : undefined;
+}
+
+/** Kimi's npm install uses npmmirror only when npm has no custom registry configured (tarball integrity is still checked by npm). */
+export async function npmRegistryForPublicInstall(pkg: string, baseDir = DATA_DIR): Promise<string | undefined> {
+  if (pkg !== "@moonshot-ai/kimi-code") return undefined;
+  const prefix = enginesPrefix(baseDir);
+  mkdirSync(prefix, { recursive: true });
+  const result = await runNpm(["config", "get", "registry"], npmEnvironment(process.env, augmentedPath(), botBox.enabled(), baseDir), prefix, 15_000).catch(() => null);
+  const configured = result?.code === 0 ? stripVTControlCharacters(result.output).trim().split(/\r?\n/).at(-1) ?? "" : "";
+  return publicMirrorOverride(configured, process.env.OMB_NPM_REGISTRY);
+}
+
 async function installOnce(pkg: string, options: InstallOptions): Promise<void> {
   const prefix = enginesPrefix(options.baseDir);
   mkdirSync(prefix, { recursive: true });
   const env = npmEnvironment(options.env, options.path, botBox.enabled(), options.baseDir);
-  const args = npmInstallArgs(prefix, pkg, options.version);
+  const args = [...npmInstallArgs(prefix, pkg, options.version), ...(options.ignoreScripts ? ["--ignore-scripts"] : [])];
   const timeoutMs = options.timeoutMs ?? NPM_INSTALL_TIMEOUT_MS;
   await runInstall(pkg, args, env, prefix, timeoutMs);
   const binDir = enginesBinDir(options.baseDir);

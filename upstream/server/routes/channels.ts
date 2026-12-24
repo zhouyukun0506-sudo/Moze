@@ -39,7 +39,7 @@ import { parseMentionPicks } from "../../shared/room-mentions.ts";
 import { sameNameRefusal, sameNameRefusalForBots } from "../same-name-mentions.ts";
 import { conversationLanguage } from "../server-lines.ts";
 import { bulkDeleteThreadIds, outsideClosedScope, type BulkDeleteRefusal } from "./bulk-delete.ts";
-import { FORK_BUSY, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
+import { FORK_BUSY, FORK_NOT_SETTLED, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 import { sawThread } from "../thread-presence.ts";
 import { readThreadNotifications, type NotificationListed } from "./notifications.ts";
@@ -175,10 +175,21 @@ export function createChannelRoutes(deps: ChannelRouteDeps): RouteHandler {
       const notYours = cloudThreadRefusal(auth, m[2]);
       if (notYours) return json(res, 403, { error: notYours });
       if (groupThreadIsWorking(group.id, m[2])) return json(res, 409, FORK_BUSY);
-      const task = store.forkGroupTask(group.id, m[2], fork.messageId);
-      if (!task) return json(res, 404, fork.messageId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation" });
-      if (auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
-      return json(res, 201, { group: own(groupWithThread(store.group(group.id)!)), task } satisfies RoomTaskCreateResponse);
+      let deduplicated = false;
+      let unsettled = false;
+      const task = store.forkGroupTask(group.id, m[2], fork.messageId, {
+        ...(fork.title !== undefined ? { title: fork.title } : {}),
+        ...(fork.clientRequestId !== undefined ? { clientRequestId: fork.clientRequestId } : {}),
+        onDeduplicated: () => { deduplicated = true; },
+        onUnsettled: () => { unsettled = true; },
+      });
+      if (!task) {
+        if (unsettled) return json(res, 409, { error: FORK_NOT_SETTLED, code: "message_not_settled" });
+        return json(res, 404, fork.messageId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation", code: "message_not_found_in_branch" });
+      }
+      if (!deduplicated && auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
+      const payload = { group: own(groupWithThread(store.group(group.id)!)), task, ...(deduplicated ? { deduplicated: true } : {}) };
+      return json(res, deduplicated ? 200 : 201, payload as RoomTaskCreateResponse);
     }
 
     m = path.match(/^\/api\/groups\/([\w-]+)\/tasks$/);

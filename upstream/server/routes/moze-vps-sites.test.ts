@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -65,11 +65,14 @@ async function createFakeVpsDaemon(expectedToken: string) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
 }
 
-async function createHarness(auth: RequestAuth = OWNER) {
+async function createHarness(
+  auth: RequestAuth = OWNER,
+  allowedRoots?: () => Promise<{ roots: string[]; cwd: string | null }>,
+) {
   const dir = mkdtempSync(join(tmpdir(), "moze-vps-sites-"));
   dirs.push(dir);
   const sites = createMozeVpsSites(dir);
-  const routes = [mozeVpsSitesRoutes({ sites, on: () => true })];
+  const routes = [mozeVpsSitesRoutes({ sites, on: () => true, ...(allowedRoots ? { allowedRoots } : {}) })];
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     void dispatchRoutes(routes, { req, res, url, path: url.pathname, method: req.method ?? "GET", auth, json, readBody })
@@ -241,7 +244,7 @@ describe("moze vps sites", () => {
 
   it("excludes sensitive dotfiles, keys, and credentials during directory and inline publishing", async () => {
     const fakeVps = await createFakeVpsDaemon("tok-secret-check");
-    const { dir, call } = await createHarness(OWNER);
+    const { dir, call } = await createHarness(OWNER, async () => ({ roots: [dir], cwd: dir }));
     const siteDir = join(dir, "public-site");
     mkdirSync(join(siteDir, ".ssh"), { recursive: true });
     mkdirSync(join(siteDir, "assets"), { recursive: true });
@@ -263,7 +266,7 @@ describe("moze vps sites", () => {
 
     const dirPublish = await call("POST", "/api/moze/vps-sites/publish-static", {
       slug: "clean-dir",
-      sourceDir: siteDir,
+      sourceDir: "public-site",
     });
     expect(dirPublish.status).toBe(200);
 
@@ -319,5 +322,50 @@ describe("moze vps sites", () => {
     }
     expect(fakeVps.seen.filter((r) => r.url === "/_moze_api/sites/dynamic")).toHaveLength(1);
     expect(fakeVps.seen.filter((r) => r.url === "/_moze_api/sites/static")).toHaveLength(0);
+  });
+
+  it("requires an explicit workspace scope and blocks absolute, traversal, hidden and symlink source_dir reads", async () => {
+    const fakeVps = await createFakeVpsDaemon("tok-scope");
+    const root = mkdtempSync(join(tmpdir(), "moze-vps-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "moze-vps-outside-"));
+    dirs.push(root, outside);
+    writeFileSync(join(outside, "secret.txt"), "SECRET");
+    mkdirSync(join(root, "site"));
+    writeFileSync(join(root, "site", "index.html"), "<h1>Safe</h1>");
+    mkdirSync(join(root, ".hidden"));
+    writeFileSync(join(root, ".hidden", "secret.txt"), "SECRET");
+    symlinkSync(outside, join(root, "escape-link"));
+
+    const unscoped = await createHarness(OWNER);
+    await unscoped.call("PUT", "/api/moze/vps-sites/config", { endpoint: fakeVps.url, token: "tok-scope" });
+    const deniedUnscoped = await unscoped.call("POST", "/api/moze/vps-sites/publish-static", {
+      slug: "unscoped", sourceDir: "site",
+    });
+    expect(deniedUnscoped.status).toBe(403);
+    expect(fakeVps.seen.filter((r) => r.url === "/_moze_api/sites/static")).toHaveLength(0);
+
+    const scoped = await createHarness(OWNER, async () => ({ roots: [root], cwd: root }));
+    await scoped.call("PUT", "/api/moze/vps-sites/config", { endpoint: fakeVps.url, token: "tok-scope" });
+    for (const bad of [
+      join(root, "site"),
+      "../" + outside.split("/").at(-1),
+      "site/../.hidden",
+      ".hidden",
+      "escape-link",
+      "site/../../outside",
+    ]) {
+      const res = await scoped.call("POST", "/api/moze/vps-sites/publish-static", {
+        slug: "bad-source", sourceDir: bad,
+      });
+      expect(res.status, bad).toBeGreaterThanOrEqual(400);
+    }
+    expect(fakeVps.seen.filter((r) => r.url === "/_moze_api/sites/static")).toHaveLength(0);
+
+    const good = await scoped.call("POST", "/api/moze/vps-sites/publish-static", {
+      slug: "scoped-site", sourceDir: "site",
+    });
+    expect(good.status).toBe(200);
+    const pub = fakeVps.seen.find((r) => r.url === "/_moze_api/sites/static");
+    expect((pub?.body as { files: Array<{ path: string }> }).files.map((f) => f.path)).toEqual(["index.html"]);
   });
 });

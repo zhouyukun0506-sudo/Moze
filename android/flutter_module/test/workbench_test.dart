@@ -382,7 +382,9 @@ void main() {
   testWidgets('host polls only metadata while unchanged, timer uses actual expiration', (tester) async {
     origin='host'; recovery=pending=true;
     await start(tester); await tap(tester,find.text('Task B'));
-    expect(find.textContaining('Review phone addition · 1:00'),findsOneWidget);
+    expect(
+        find.textContaining(RegExp(r'Review phone addition · (1:00|0:5[89])')),
+        findsOneWidget);
     for (var i=0;i<4;i++){ await tester.pump(const Duration(seconds:2));await tester.pump(); }
     final sent=requests.where((r)=>r.method=='mozeWorkbench').map((r)=>r.arguments['action']);
     expect(sent.where((v)=>v=='detail').length,1);

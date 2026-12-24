@@ -5,8 +5,15 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_icon.dart';
+import 'handoff_history.dart';
 import 'widgets/mobile_file_line.dart';
+import 'widgets/moze_handoff_history.dart';
 import 'remote_file_transfer.dart';
+import 'workspace_scope.dart';
+import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
+
+String _handoffWorkspace() => WorkspaceScope.pinnedScope ?? 'local';
 
 const _native = MethodChannel('com.openmausbot.android/frontend');
 String _t(BuildContext context, String en, String zh) =>
@@ -65,10 +72,26 @@ class _SendState extends State<CompanionSendButton> {
   }
 
   @override
-  Widget build(BuildContext context) => TextButton.icon(
-        onPressed: _picking ? null : _pick,
-        icon: const AppIcon(Icons.upload_file_outlined, size: 19),
-        label: Text(_t(context, 'Send files to Mac', '发送文件到 Mac')),
+  Widget build(BuildContext context) => Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 4,
+        children: [
+          TextButton.icon(
+            onPressed: _picking ? null : _pick,
+            icon: const AppIcon(Icons.upload_file_outlined, size: 19),
+            label: Text(_t(context, 'Send files to Mac', '发送文件到 Mac')),
+          ),
+          MozeHandoffHistoryButton(
+            deviceId: widget.id,
+            deviceLabel: widget.label,
+            onReupload: (pending) => pickDesktopFiles(
+              context,
+              pending.deviceId,
+              pending.deviceLabel,
+              resumePendingId: pending.id,
+            ),
+          ),
+        ],
       );
 }
 
@@ -209,6 +232,8 @@ class _DialogState extends State<_ReceiveDialog> {
   Map<String, Object?>? _saved;
   String? _error;
   int _bytes = 0, _total = -1, _run = 0;
+  String? _transferId;
+  String? _workspaceScope;
   String get handle => widget.ticket['handle']! as String;
   Map<String, Object> get args => {'handle': handle};
 
@@ -252,6 +277,28 @@ class _DialogState extends State<_ReceiveDialog> {
         ? null
         : Timer.periodic(
             const Duration(milliseconds: 300), (_) => _sample(run));
+    final ledger = MozeHandoffLedger.instance;
+    Object? activeToken;
+    String? transferId;
+    String? scope;
+    if (!locate) {
+      try {
+        scope = _workspaceScope ??= _handoffWorkspace();
+        transferId = _transferId ??= newHandoffTransferId();
+        activeToken = ledger.beginActiveTransfer();
+        await ledger.trackPending(
+          id: transferId,
+          direction: MozeHandoffDirection.macToPhone,
+          workspace: scope,
+          deviceId: '${widget.ticket['id']}',
+          deviceLabel: widget.label,
+          requestedName: '${widget.ticket['name']}',
+        );
+      } catch (e, st) {
+          // Tracking is advisory for receipts; never block the transfer.
+          mozeLog.warn('companion_files', 'caught exception in companion_files.trackPending', e, st);
+        }
+    }
     try {
       final reply = locate
           ? await _native.invokeMapMethod<String, Object?>(
@@ -280,9 +327,51 @@ class _DialogState extends State<_ReceiveDialog> {
       }
       _saved = reply;
       _located = locate || _stopping;
+      if (!locate) {
+        try {
+          await ledger.recordMacToPhoneReceipt(
+            macId: '${widget.ticket['id']}',
+            macLabel: widget.label,
+            workspace: _workspaceScope ?? scope ?? 'local',
+            requestedName: '${widget.ticket['name']}',
+            savedName: reply['name'] as String,
+            size: size,
+            sha256: sha,
+            duplicate: reply['duplicate'] as bool,
+            transferId: transferId,
+            pendingId: transferId,
+          );
+        } catch (e, st) {
+          // A ledger failure never turns a real saved receipt into an error.
+          mozeLog.warn('companion_files', 'caught exception in companion_files.recordMacToPhoneReceipt', e, st);
+        }
+      }
     } on PlatformException catch (e) {
       if (mounted) _error = e.code;
+      if (transferId != null) {
+        try {
+          const remove = {
+            'file_cancelled',
+            'file_space',
+            'file_invalid',
+            'computer_size',
+            'file_changed',
+            'computer_changed',
+            'file_busy',
+          };
+          if (remove.contains(e.code)) {
+            await ledger.removePending(transferId);
+          } else if (e.code == 'computer_permission' ||
+              e.code == 'computer_revoked' ||
+              e.code == 'computer_expired') {
+            await ledger.markPendingNeedsReselect(transferId);
+          }
+        } catch (e, st) {
+          mozeLog.warn('companion_files', 'caught exception in companion_files.markPendingNeedsReselect', e, st);
+        }
+      }
     } finally {
+      if (activeToken != null) ledger.endActiveTransfer(activeToken);
       timer?.cancel();
       if (mounted) setState(() => _busy = false);
     }
@@ -317,7 +406,8 @@ class _DialogState extends State<_ReceiveDialog> {
       'computer_permission' ||
       'computer_revoked' ||
       'computer_expired' =>
-        t('Mac access was denied or revoked.', 'Mac 已拒绝访问或撤销授权。'),
+        t('Mac access was denied or revoked. Refresh the conversation and select the file again.',
+            'Mac 已拒绝访问或撤销授权，请刷新会话并重新选择文件。'),
       'file_space' => t('Free some space on this phone.', '手机存储空间不足。'),
       'file_invalid' || 'computer_size' => t(
           'Check the file size or checksum. Limit: 500 MiB.',
@@ -368,10 +458,10 @@ class _DialogState extends State<_ReceiveDialog> {
                   MozeFileMetadata(size: _size(receipt['size']! as int)),
                   if (_located) ...[
                     const SizedBox(height: 8),
-                    SelectableText(
+                    MozeSelectableText(
                         "${t('Files', '文件')} › ${receipt['workspace']} › imports › ${receipt['name']}"),
                     const SizedBox(height: 8),
-                    SelectableText("SHA-256 · ${receipt['sha256']}",
+                    MozeSelectableText("SHA-256 · ${receipt['sha256']}",
                         style: Theme.of(context).textTheme.bodySmall),
                   ],
                 ],
@@ -386,6 +476,15 @@ class _DialogState extends State<_ReceiveDialog> {
                           unawaited(_release(handle));
                         },
                   child: Text(t('Stop', '停止'))),
+            if (!_busy)
+              TextButton(
+                  key: const ValueKey('receive-history'),
+                  onPressed: () => unawaited(showMozeHandoffHistory(
+                        context,
+                        deviceId: '${widget.ticket['id']}',
+                        deviceLabel: widget.label,
+                      )),
+                  child: Text(t('History', '交接记录'))),
             if (!_busy)
               TextButton(
                   onPressed: () => Navigator.of(context).pop(),

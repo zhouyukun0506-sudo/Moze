@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { RuntimeEvent } from "./contracts.ts";
 import { classifyError } from "./drivers/retry.ts";
 import type { Message } from "./store.ts";
-import { TurnStops, outwardActions, stoppedTurnOutcome, turnEvidence } from "./turn-outcome.ts";
+import { TurnStops, outwardActions, stoppedTurnOutcome, turnEvidence, turnOutcomeSucceeded } from "./turn-outcome.ts";
 
 const event = (fields: Record<string, unknown>): RuntimeEvent =>
   ({ eventId: "e", provider: "fake", threadId: "t1", createdAt: "", ...fields }) as unknown as RuntimeEvent;
@@ -177,5 +177,36 @@ describe("turnEvidence", () => {
     expect(evidence).toMatchObject({ toolCalls: 2, okToolCalls: 1 });
     expect(evidence.outward).toBeUndefined();
     expect(turnEvidence([])).toEqual({ toolCalls: 0, okToolCalls: 0, errors: [] });
+  });
+});
+
+describe("turnOutcomeSucceeded", () => {
+  const base = { ok: true, stopReason: null as string | null, stopped: false, reply: "", turnId: "turn-1" };
+
+  it("never counts a cancelled, interrupted or stopped turn as successful even when the driver reports ok: true", () => {
+    expect(turnOutcomeSucceeded({ ...base, stopReason: "cancelled", reply: "Halfway there", activities: [] })).toBe(false);
+    expect(turnOutcomeSucceeded({ ...base, stopped: true, reply: "Halfway there", activities: [] })).toBe(false);
+    expect(turnOutcomeSucceeded({ ...base, stopReason: "interrupted", reply: "Partial", activities: [] })).toBe(false);
+  });
+
+  it("never counts a silent zero-output completion (only harness rows or other turns' rows) as successful", () => {
+    const harnessOnly: Message[] = [
+      { id: "r", role: "bot", kind: "activity", at: 1, turnId: "turn-1", tool: { name: "notice: Maus didn't hear back from OpenCode.", ok: true } } as Message,
+      { id: "s", role: "bot", kind: "activity", at: 2, turnId: "turn-1", tool: { name: "stopped: Stopped", ok: true } } as Message,
+      { id: "d", role: "bot", kind: "digest", at: 3, turnId: "turn-1", text: "[digest] 20s" } as Message,
+    ];
+    expect(turnOutcomeSucceeded({ ...base, reply: "   ", activities: harnessOnly })).toBe(false);
+    expect(turnOutcomeSucceeded({ ...base, activities: [tool("other-turn-tool", true, "turn-0")] })).toBe(false);
+  });
+
+  it("counts real replies and real deliverable work as successful", () => {
+    expect(turnOutcomeSucceeded({ ...base, reply: "Done — here is the summary.", activities: [] })).toBe(true);
+    expect(turnOutcomeSucceeded({ ...base, activities: [tool("read", true, "turn-1")] })).toBe(true);
+    const card = { id: "c", role: "bot", kind: "card", at: 1, turnId: "turn-1", card: { title: "Summary" } } as unknown as Message;
+    expect(turnOutcomeSucceeded({ ...base, activities: [card] })).toBe(true);
+  });
+
+  it("never marks a turn with ok: false as successful", () => {
+    expect(turnOutcomeSucceeded({ ...base, ok: false, reply: "I will try", activities: [tool("bash", false)] })).toBe(false);
   });
 });

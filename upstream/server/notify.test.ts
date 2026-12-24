@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { buildNotification, buildSpendNotification, summarize, unaskedBotThread } from "./notify.ts";
+import { buildMentionNotification, buildNotification, buildSpendNotification, summarize, unaskedBotThread } from "./notify.ts";
 import { conversationLanguage, setConversationLanguage } from "./server-lines.ts";
 import "./server-line-packs.ts";
 
@@ -94,6 +94,45 @@ describe("buildNotification", () => {
     expect(buildNotification("wait", { id: "b", name: "Pepper" }, "t", "the build: done. ci passed.")).toEqual({
       kind: "wait", botId: "b", botName: "Pepper", threadId: "t", title: "Pepper's wait is over", body: "the build: done. ci passed.",
     });
+  });
+});
+
+describe("run identifiers on notifications", () => {
+  it("carries only the exact identifiers the source event supplied", () => {
+    const frame = buildNotification("done", bot, "thread-1", "pushed the branch", {
+      turnId: "turn-42", runId: "turn-42", noticeId: "notice-9", messageId: "msg-7",
+    });
+    expect(frame).toMatchObject({
+      botId: "bot-1", threadId: "thread-1", turnId: "turn-42", runId: "turn-42",
+      noticeId: "notice-9", messageId: "msg-7",
+    });
+    // No source ids -> none invented from the thread, bot or time.
+    const plain = buildNotification("done", bot, "thread-1", "pushed the branch");
+    expect(plain).not.toHaveProperty("turnId");
+    expect(plain).not.toHaveProperty("runId");
+    expect(plain).not.toHaveProperty("noticeId");
+    expect(plain).not.toHaveProperty("messageId");
+  });
+
+  it("drops malformed identifiers instead of guessing", () => {
+    const frame = buildNotification("turn-failed", bot, "thread-1", "boom", {
+      turnId: "  turn-8  ", runId: "bad\nid", noticeId: "x".repeat(201), messageId: 7 as unknown as string,
+    });
+    expect(frame?.turnId).toBe("turn-8");
+    expect(frame).not.toHaveProperty("runId");
+    expect(frame).not.toHaveProperty("noticeId");
+    expect(frame).not.toHaveProperty("messageId");
+  });
+
+  it("keeps the mention turn id that produced the room notice", () => {
+    const source = {
+      activePath: () => [{ role: "bot", kind: "text", text: "@you please check", turnId: "turn-room-3", from: { botId: "bot-1" } }],
+      bot: () => ({ name: "Scout" }),
+    };
+    const frame = buildMentionNotification(source, bot, { id: "g1", name: "Launch", memberIds: ["bot-1"] }, {
+      threadId: "room-thread", turnId: "turn-room-3", reply: "@you please check",
+    });
+    expect(frame).toMatchObject({ kind: "mention", threadId: "room-thread", turnId: "turn-room-3" });
   });
 });
 

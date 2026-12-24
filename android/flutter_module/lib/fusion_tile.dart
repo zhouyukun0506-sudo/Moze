@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
 
 class FusionTile extends StatelessWidget {
   const FusionTile(
@@ -127,9 +129,10 @@ class _FusionEditorState extends State<_FusionEditor> {
       Map<String, Object?>? latest;
       try {
         latest = await widget.tile.onReload?.call();
-      } catch (_) {
-        // Keep the draft and original revision if the refresh also failed.
-      }
+      } catch (e, st) {
+          // Keep the draft and original revision if the refresh also failed.
+          mozeLog.warn('fusion_tile', 'caught exception in fusion_tile.call', e, st);
+        }
       if (!mounted) return;
       final revision = latest?['revision'];
       final enabled = latest?['enabled'];
@@ -196,7 +199,7 @@ class _FusionEditorState extends State<_FusionEditor> {
                 latest.enabled! ? (_zh ? '已开启' : 'On') : (_zh ? '已关闭' : 'Off'),
             ].join(' · '),
             style: Theme.of(context).textTheme.titleSmall),
-        SelectableText(
+        MozeSelectableText(
             latest.note.isEmpty ? (_zh ? '（空）' : '(empty)') : latest.note),
         Wrap(children: [
           TextButton(

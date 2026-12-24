@@ -80,6 +80,16 @@ def main():
     if check.returncode not in (0, 1):
         raise SystemExit(check.stderr)
     errors.extend(f"Review personal path or key: {f}" for f in check.stdout.splitlines())
+    endpoint_check = subprocess.run(
+        ["git", "grep", "--cached", "-IlE",
+         r"(^|[^A-Za-z0-9.-])([A-Za-z0-9-]+\.)*(sslip\.io|nip\.io|xip\.io)\b",
+         "--", "android/flutter_module/lib", "android/flutter_module/test", "upstream/server"],
+        cwd=ROOT, capture_output=True, text=True)
+    if endpoint_check.returncode not in (0, 1):
+        raise SystemExit(endpoint_check.stderr)
+    errors.extend(
+        f"Review IP-derived hostname literal (use a neutral example domain): {f}"
+        for f in endpoint_check.stdout.splitlines())
     if errors:
         raise SystemExit("\n".join(errors))
     print(f"Checked {len(files)} indexed files for excluded paths, file types and notices.")

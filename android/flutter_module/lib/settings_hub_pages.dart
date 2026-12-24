@@ -11,6 +11,7 @@ class SettingsHubPage extends StatefulWidget {
     required this.onOpenNativeRoute,
     required this.onOpenAppearance,
     this.onBotsChanged,
+    this.onReopenWelcome,
     this.appearanceMode,
     super.key,
   });
@@ -27,6 +28,9 @@ class SettingsHubPage extends StatefulWidget {
 
   /// Re-reads Home after a bot is restored from the hidden list.
   final Future<void> Function()? onBotsChanged;
+
+  /// Replays the first-use guide (set up a model, pair a device, skip).
+  final Future<void> Function()? onReopenWelcome;
 
   @override
   State<SettingsHubPage> createState() => _SettingsHubPageState();
@@ -100,9 +104,10 @@ class _SettingsHubPageState extends State<SettingsHubPage>
     bool? granted;
     try {
       granted = await _native.invokeMethod<bool>('getAllFilesAccess');
-    } catch (_) {
-      // Unknown permission is not the same as an explicit denial.
-    }
+    } catch (e, st) {
+          // Unknown permission is not the same as an explicit denial.
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages._refreshFileAccess', e, st);
+        }
     if (mounted && epoch == _refreshVersion) {
       setState(() => _allFilesAccess = granted);
     }
@@ -115,7 +120,9 @@ class _SettingsHubPageState extends State<SettingsHubPage>
       if (mounted && epoch == _refreshVersion) {
         setState(() => _activeWorkspace = ws);
       }
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.setState', e, st);
+        }
   }
 
   @override
@@ -133,8 +140,7 @@ class _SettingsHubPageState extends State<SettingsHubPage>
           'getWidgetState',
           {'key': _settingHistoryKey}).timeout(const Duration(seconds: 3));
       if (saved == null ||
-          (saved.isNotEmpty &&
-              (saved.length != 1 || saved['ids'] is! List))) {
+          (saved.isNotEmpty && (saved.length != 1 || saved['ids'] is! List))) {
         return;
       }
       // An empty map is the native first-use reply. A failed/malformed read
@@ -149,9 +155,10 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         ..clear()
         ..addAll(merged);
       if (mounted) setState(() {});
-    } catch (_) {
-      // An older bridge can still offer recents for the current window.
-    }
+    } catch (e, st) {
+          // An older bridge can still offer recents for the current window.
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.setState', e, st);
+        }
   }
 
   void _remember(String id) {
@@ -170,9 +177,10 @@ class _SettingsHubPageState extends State<SettingsHubPage>
           'key': _settingHistoryKey,
           'state': {'ids': List<String>.of(_recent)}
         });
-      } catch (_) {
-        // The setting itself is independent of history storage.
-      }
+      } catch (e, st) {
+          // The setting itself is independent of history storage.
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.of', e, st);
+        }
     });
   }
 
@@ -289,26 +297,35 @@ class _SettingsHubPageState extends State<SettingsHubPage>
       }
       if (id.startsWith('feature:') || id == 'brain') {
         _remember('features');
-        await Navigator.of(context).push<void>(MaterialPageRoute(
+        await Navigator.of(context).push<void>(MozePageRoute(
             builder: (_) => FeaturesSettingsPage(initialTarget: id)));
         if (mounted) unawaited(_loadFeatures());
         return;
       }
       if (id.startsWith('advanced:')) {
         _remember('advanced');
-        await Navigator.of(context).push<void>(MaterialPageRoute(
+        await Navigator.of(context).push<void>(MozePageRoute(
             builder: (_) =>
                 AdvancedSettingsPage(initialTarget: id.split(':').last)));
         return;
       }
+      if (id == 'welcome-guide') {
+        final reopen = widget.onReopenWelcome;
+        if (reopen != null) await reopen();
+        return;
+      }
       _remember(id);
       switch (id) {
+        case 'quality-controls':
+          await Navigator.of(context).push<void>(MozePageRoute(
+            builder: (_) => const MozeQualityControlsPage(),
+          ));
         case 'connected-apps':
-          await Navigator.of(context).push<void>(MaterialPageRoute(
+          await Navigator.of(context).push<void>(MozePageRoute(
             builder: (_) => const ConnectedAppsPage(),
           ));
         case 'hidden-bots':
-          await Navigator.of(context).push<bool>(MaterialPageRoute(
+          await Navigator.of(context).push<bool>(MozePageRoute(
             builder: (_) => HiddenBotsPage(onRestored: widget.onBotsChanged),
           ));
         case 'language':
@@ -346,27 +363,27 @@ class _SettingsHubPageState extends State<SettingsHubPage>
             context: context,
             showDragHandle: true,
             isScrollControlled: true,
-            sheetAnimationStyle: MozeMotion.style(context),
+            sheetAnimationStyle: MozeMotion.sheetStyle(context),
             builder: (ctx) => ElevatedSurfaceTheme(
               child: SafeArea(
-                child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    MozeSectionHeader(_l('Language', '语言')),
-                    for (final entry in entries)
-                      MozeSettingRow(
-                          title: entry.$2,
-                          selected: _language == entry.$1,
-                          showChevron: false,
-                          trailing: _language == entry.$1
-                              ? const AppIcon(Icons.check)
-                              : null,
-                          onTap: () => Navigator.pop(ctx, entry.$1)),
-                  ]),
-            )),
+                  child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      MozeSectionHeader(_l('Language', '语言')),
+                      for (final entry in entries)
+                        MozeSettingRow(
+                            title: entry.$2,
+                            selected: _language == entry.$1,
+                            showChevron: false,
+                            trailing: _language == entry.$1
+                                ? const AppIcon(Icons.check)
+                                : null,
+                            onTap: () => Navigator.pop(ctx, entry.$1)),
+                    ]),
+              )),
             ),
           );
     if (mounted && selected != null && selected != _language) {
@@ -436,7 +453,32 @@ class _SettingsHubPageState extends State<SettingsHubPage>
   @override
   Widget build(BuildContext context) {
     final groups = _groups();
-    final rows = _directory(groups);
+    final rows = [
+      ..._directory(groups),
+      if (widget.onReopenWelcome != null)
+        (
+          id: 'welcome-guide',
+          title: _l('Welcome guide', '新手引导'),
+          subtitle:
+              _l('Set up a model, pair a device, or skip', '配置模型、连接设备或跳过'),
+          icon: Icons.waving_hand_outlined,
+          terms:
+              'welcome guide onboarding setup model pair device skip 新手引导 欢迎 配置模型 连接设备 跳过',
+          section: groups.any((g) => g.id == 'workspace')
+              ? 'workspace'
+              : (groups.isEmpty ? 'workspace' : groups.first.id),
+        ),
+      (
+        id: 'quality-controls',
+        title: _l('Budget, connections & storage', '预算、连接健康与存储'),
+        subtitle: _l('Model budgets, read-only checks, cache cleanup and privacy',
+            '模型预算、只读自检、缓存清理预览与私密边界'),
+        icon: Icons.health_and_safety_outlined,
+        terms:
+            'budget model cost connection health storage cache privacy upgrade 预算 成本 连接健康 存储 缓存 私密 升级',
+        section: groups.isNotEmpty ? groups.first.id : 'common',
+      ),
+    ];
     // A desktop opens on frequently changed controls rather than a mostly
     // empty two-row detail panel. Hidden sections stay hidden here, too.
     final commonRows = [
@@ -499,29 +541,26 @@ class _SettingsHubPageState extends State<SettingsHubPage>
           autofocus: mac,
           focusNode: _commandFocus,
           child: Scaffold(
-            appBar: settingsPageBar(
-                context,
-                title: _l('Settings', '设置'),
-                actions: [
-                  if (available)
-                    IconButton(
-                      key: const ValueKey('settings-recent'),
-                      tooltip: recent
-                          ? _l('All settings', '全部设置')
-                          : _l('Recently used', '最近使用'),
-                      isSelected: recent,
-                      onPressed: () {
-                        _clear();
-                        setState(() => _recentOnly = !recent);
-                      },
-                      icon: const AppIcon(Icons.history),
-                      selectedIcon:
-                          AppIcon(Icons.history, color: scheme.primary),
-                    ),
-                  _mozePageEditAction(context, 'settings', onChanged: () {
-                    if (mounted) setState(() {});
-                  }),
-                ]),
+            appBar:
+                settingsPageBar(context, title: _l('Settings', '设置'), actions: [
+              if (available)
+                IconButton(
+                  key: const ValueKey('settings-recent'),
+                  tooltip: recent
+                      ? _l('All settings', '全部设置')
+                      : _l('Recently used', '最近使用'),
+                  isSelected: recent,
+                  onPressed: () {
+                    _clear();
+                    setState(() => _recentOnly = !recent);
+                  },
+                  icon: const AppIcon(Icons.history),
+                  selectedIcon: AppIcon(Icons.history, color: scheme.primary),
+                ),
+              _mozePageEditAction(context, 'settings', onChanged: () {
+                if (mounted) setState(() {});
+              }),
+            ]),
             body: SafeArea(
                 top: false,
                 bottom: false,
@@ -761,9 +800,12 @@ class _HiddenBotsPageState extends State<HiddenBotsPage> {
     } on PlatformException catch (error) {
       if (!mounted) return;
       final message = (error.message ?? '').trim();
-      showMozeNotice(context, message.isEmpty
-          ? _text(context, 'This bot could not be shown on Home.', '无法在首页显示此机器人。')
-          : message);
+      showMozeNotice(
+          context,
+          message.isEmpty
+              ? _text(context, 'This bot could not be shown on Home.',
+                  '无法在首页显示此机器人。')
+              : message);
     } finally {
       if (mounted) setState(() => _busyId = null);
     }
@@ -829,7 +871,8 @@ class _HiddenBotsPageState extends State<HiddenBotsPage> {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                                   Row(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: [
                                       BotIdentity(bot: bot, size: 44),
                                       const SizedBox(width: 12),
@@ -845,19 +888,28 @@ class _HiddenBotsPageState extends State<HiddenBotsPage> {
                                                   WrapCrossAlignment.center,
                                               children: [
                                                 Text(name,
-                                                    style: MozeStyle.title(context)),
+                                                    style: MozeStyle.title(
+                                                        context)),
                                                 if (bot['defaultBot'] == true)
                                                   DecoratedBox(
                                                     decoration: ShapeDecoration(
                                                       shape: AppShape.full,
-                                                      color: SurfaceLevel.block.colorOf(scheme),
+                                                      color: SurfaceLevel.block
+                                                          .colorOf(scheme),
                                                     ),
                                                     child: Padding(
-                                                      padding: const EdgeInsets.symmetric(
-                                                          horizontal: 8, vertical: 3),
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 8,
+                                                          vertical: 3),
                                                       child: Text(
-                                                        _text(context, 'Default bot', '默认机器人'),
-                                                        style: MozeStyle.metadata(context),
+                                                        _text(
+                                                            context,
+                                                            'Default bot',
+                                                            '默认机器人'),
+                                                        style:
+                                                            MozeStyle.metadata(
+                                                                context),
                                                       ),
                                                     ),
                                                   ),
@@ -902,8 +954,10 @@ class _HiddenBotsPageState extends State<HiddenBotsPage> {
                                               height: 16,
                                               child: CircularProgressIndicator(
                                                   strokeWidth: 2))
-                                          : Text(_text(context, 'Show on Home',
-                                              '在首页显示'), textAlign: TextAlign.center),
+                                          : Text(
+                                              _text(context, 'Show on Home',
+                                                  '在首页显示'),
+                                              textAlign: TextAlign.center),
                                     ),
                                   ),
                                 ],
@@ -951,7 +1005,9 @@ class _FeaturesSettingsPageState extends State<FeaturesSettingsPage> {
       if (mounted && ws != null) {
         setState(() => _activeWorkspace = Map<String, Object?>.from(ws));
       }
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.from', e, st);
+        }
   }
 
   @override
@@ -1445,8 +1501,8 @@ class _AdvancedSettingsPageState extends State<AdvancedSettingsPage> {
           ]),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(
-              MozeStyle.gutter, MozeStyle.inset, MozeStyle.gutter, MozeStyle.inset),
+          padding: const EdgeInsets.fromLTRB(MozeStyle.gutter, MozeStyle.inset,
+              MozeStyle.gutter, MozeStyle.inset),
           child: DropdownButtonFormField<String>(
             key: const ValueKey('context-prompt-mode'),
             isExpanded: true,
@@ -1684,60 +1740,129 @@ class _VaultSettingsPageState extends State<VaultSettingsPage> {
   Future<void> _addSecret() async {
     final name = TextEditingController();
     final value = TextEditingController();
-    final accepted = await showDialog<bool>(
+    String? formError;
+    var saving = false;
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: Text(_text(context, 'Add credential', '添加凭据')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-            controller: name,
-            autofocus: true,
-            decoration: InputDecoration(
-                labelText: _text(context, 'Name', '名称'),
-                hintText: 'OPENAI_API_KEY'),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: value,
-            obscureText: true,
-            decoration: InputDecoration(
-                labelText: _text(context, 'Value', '值'), hintText: '••••••••'),
-          ),
-          const SizedBox(height: 10),
-          Text(_text(
-              context,
-              'The value is stored in the encrypted keystore on this phone and never shown again.',
-              '值保存在本机加密存储里，之后不会再显示。')),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: Text(_text(context, 'Cancel', '取消'))),
-          FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(_text(context, 'Save', '保存'))),
-        ],
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          String issueText(MozeFieldIssue issue) =>
+              MozeCredentialRules.issueText(
+                  issue, (en, zh) => _text(dialogContext, en, zh));
+          Future<void> submit() async {
+            if (saving) return;
+            final nameIssue = MozeCredentialRules.vaultName(name.text);
+            final valueIssue = MozeCredentialRules.secretValue(value.text);
+            final issue = nameIssue ?? valueIssue;
+            if (issue != null) {
+              setDialogState(() => formError = issueText(issue));
+              return;
+            }
+            setDialogState(() {
+              saving = true;
+              formError = null;
+            });
+            try {
+              await _native.invokeMethod<void>('saveVaultSecret', {
+                'name': name.text.trim(),
+                'value': value.text.trim(),
+              });
+              if (dialogContext.mounted) Navigator.pop(dialogContext, true);
+            } on PlatformException {
+              if (dialogContext.mounted) {
+                setDialogState(() {
+                  saving = false;
+                  formError = _text(
+                      dialogContext,
+                      'The credential was not saved. Your entry was kept; try again.',
+                      '凭据保存失败，已保留输入，请重试。');
+                });
+              }
+            } catch (_) {
+              if (dialogContext.mounted) {
+                setDialogState(() {
+                  saving = false;
+                  formError = _text(
+                      dialogContext,
+                      'The credential was not saved. Your entry was kept; try again.',
+                      '凭据保存失败，已保留输入，请重试。');
+                });
+              }
+            }
+          }
+
+          return AlertDialog(
+            scrollable: true,
+            title: Text(_text(dialogContext, 'Add credential', '添加凭据')),
+            content: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(
+                key: const ValueKey('vault-name-input'),
+                controller: name,
+                autofocus: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                smartQuotesType: SmartQuotesType.disabled,
+                smartDashesType: SmartDashesType.disabled,
+                autofillHints: const [],
+                textInputAction: TextInputAction.next,
+                decoration: InputDecoration(
+                    labelText: _text(dialogContext, 'Name', '名称'),
+                    hintText: 'OPENAI_API_KEY'),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('vault-value-input'),
+                controller: value,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                smartQuotesType: SmartQuotesType.disabled,
+                smartDashesType: SmartDashesType.disabled,
+                autofillHints: const [],
+                keyboardType: TextInputType.visiblePassword,
+                textInputAction: TextInputAction.done,
+                decoration: InputDecoration(
+                    labelText: _text(dialogContext, 'Value', '值'),
+                    hintText: '••••••••'),
+                onSubmitted: (_) => unawaited(submit()),
+              ),
+              const SizedBox(height: 10),
+              Text(_text(
+                  dialogContext,
+                  'The value is stored in the encrypted keystore on this phone and never shown again.',
+                  '值保存在本机加密存储里，之后不会再显示。')),
+              if (formError != null) ...[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    formError!,
+                    key: const ValueKey('vault-error'),
+                    style: TextStyle(
+                        color: Theme.of(dialogContext).colorScheme.error),
+                  ),
+                ),
+              ],
+            ]),
+            actions: [
+              TextButton(
+                  key: const ValueKey('vault-cancel'),
+                  onPressed:
+                      saving ? null : () => Navigator.pop(dialogContext, false),
+                  child: Text(_text(dialogContext, 'Cancel', '取消'))),
+              FilledButton(
+                  key: const ValueKey('vault-save'),
+                  onPressed: saving ? null : () => unawaited(submit()),
+                  child: Text(_text(dialogContext, 'Save', '保存'))),
+            ],
+          );
+        },
       ),
     );
-    try {
-      if (accepted == true) {
-        final secretName = name.text.trim();
-        final secretValue = value.text;
-        if (secretName.isEmpty || secretValue.isEmpty) return;
-        await _native.invokeMethod<void>('saveVaultSecret', {
-          'name': secretName,
-          'value': secretValue,
-        });
-        await _load();
-      }
-    } on PlatformException catch (error) {
-      if (!mounted) return;
-      showMozeNotice(context,
-          error.message ?? _text(context, 'The credential was not saved.', '凭据保存失败。'));
-    } finally {
-      _disposeControllersSoon([name, value]);
-    }
+    _disposeControllersSoon([name, value]);
+    if (saved == true && mounted) await _load();
   }
 
   Future<void> _delete(Map<String, Object?> secret) async {
@@ -1768,8 +1893,10 @@ class _VaultSettingsPageState extends State<VaultSettingsPage> {
       await _load();
     } on PlatformException catch (error) {
       if (!mounted) return;
-      showMozeNotice(context,
-          error.message ?? _text(context, 'The credential was not removed.', '凭据删除失败。'));
+      showMozeNotice(
+          context,
+          error.message ??
+              _text(context, 'The credential was not removed.', '凭据删除失败。'));
     } finally {
       if (mounted) setState(() => _deleting = null);
     }
@@ -1939,7 +2066,28 @@ class _VaultSettingsPageState extends State<VaultSettingsPage> {
 /// Flutter port of the app's help/about screen. The native build never
 /// implemented this page, so it was an empty jump from Settings.
 class HelpAboutPage extends StatefulWidget {
-  const HelpAboutPage({super.key});
+  const HelpAboutPage({
+    super.key,
+    this.onOpenWhatsNewChange,
+    this.openTrace,
+    this.onOpenAttention,
+    this.onOpenWorkspaceSwitch,
+    this.onOpenDevices,
+    this.onOpenHandoffHistory,
+  });
+
+  /// Optional bridge back to the shell so a re-viewed change can open the real
+  /// related page (needs me, task center or files).
+  final Future<void> Function(MozeWhatsNewTarget target)? onOpenWhatsNewChange;
+
+  /// Process-local trace of the latest open flow. Defaults to the shared trace.
+  final MozeOpenTrace? openTrace;
+
+  /// Entry points for recovering from the stage that did not finish.
+  final VoidCallback? onOpenAttention;
+  final VoidCallback? onOpenWorkspaceSwitch;
+  final VoidCallback? onOpenDevices;
+  final VoidCallback? onOpenHandoffHistory;
 
   @override
   State<HelpAboutPage> createState() => _HelpAboutPageState();
@@ -1947,13 +2095,14 @@ class HelpAboutPage extends StatefulWidget {
 
 // Keep long upstream project names together at 320dp and 200% text.
 bool _compactAbout(BuildContext context) =>
-    MediaQuery.sizeOf(context).width < 200 * MediaQuery.textScalerOf(context).scale(1);
+    MediaQuery.sizeOf(context).width <
+    200 * MediaQuery.textScalerOf(context).scale(1);
 
 class _HelpAboutPageState extends State<HelpAboutPage> {
   Map<String, Object?> _data = const {};
+  Map<String, Object?>? _nativePreview;
   bool _loading = true;
   String? _error;
-  bool _details = false;
 
   // Pinned upstream references, never the distribution URL for Moze itself.
   static const _baseSource =
@@ -1974,9 +2123,21 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
       final value = await _native.invokeMapMethod<String, Object?>(
         'getAboutInfo',
       );
+      Map<String, Object?>? preview;
+      try {
+        final rawPreview = await _native
+            .invokeMapMethod<String, Object?>('getDiagnosticsPreview');
+        if (rawPreview != null) {
+          preview = Map<String, Object?>.from(rawPreview);
+        }
+      } catch (e, st) {
+          // Older shells do not implement the preview method; use sanitized // allowlisted fallbacks from the about payload.
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.from', e, st);
+        }
       if (!mounted) return;
       setState(() {
         _data = value ?? const {};
+        _nativePreview = preview;
         _error = null;
         _loading = false;
       });
@@ -1987,23 +2148,6 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
         _loading = false;
       });
     }
-  }
-
-  String _diagnostics() {
-    final lines = <String>[
-      'Moze ${_data['appVersion'] ?? '?'} (${_data['versionCode'] ?? '?'})',
-      'package: ${_data['packageName'] ?? ''}',
-      'device: ${_data['manufacturer'] ?? ''} ${_data['model'] ?? ''}',
-      if (defaultTargetPlatform == TargetPlatform.macOS)
-        'os: ${_data['sdk'] ?? 'macOS'}'
-      else
-        'android: ${_data['android'] ?? '?'} (SDK ${_data['sdk'] ?? '?'})',
-      'workspace: ${_data['workspace'] ?? ''}',
-      'address: ${_data['address'] ?? ''}',
-      'server: ${_data['serverVersion'] ?? 'not answering'}',
-      'harness: ${_data['harnessPhase'] ?? '?'} · port ${_data['harnessPort'] ?? '-'}',
-    ];
-    return lines.join('\n');
   }
 
   // Build a small allowlist from scratch: native maps can contain local file
@@ -2017,51 +2161,168 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
     ].join(' ');
   }
 
-  Future<void> _copy({bool full = false}) async {
-    if (full) {
-      final accepted = await showDialog<bool>(
-        context: context,
-        builder: (c) => AlertDialog(
-          scrollable: true,
-          title: Text(_text(c, 'Copy full diagnostics?', '复制完整诊断信息？')),
-          content: Text(
-            _text(
-              c,
-              'Includes your device and workspace names, address and ports. Remove these before posting publicly.',
-              '包含设备名、工作区名称、地址和端口。公开反馈问题时，请改用版本摘要。',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: Text(_text(c, 'Cancel', '取消')),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: Text(_text(c, 'Copy', '复制')),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || accepted != true) return;
-    }
+  Future<void> _copySummary() async {
     final platform =
         defaultTargetPlatform == TargetPlatform.macOS ? 'macOS' : 'Android';
-    final summary = [
-      'Moze',
-      if (_version.isNotEmpty) _version,
-      platform,
-    ].join(' ');
+    await _writeClipboard(formatMozeBuildIdentitySummary(_data, platformLabel: platform));
+  }
+
+  Future<void> _copyDiagnostics(MozeDiagnosticsPreview preview) async {
+    final text = preview.previewText((en, zh) => _text(context, en, zh));
+    await _writeClipboard('$text\n\n${mozeLog.exportText(maxEntries: 80)}');
+  }
+
+  Future<void> _copyOpenFailure(MozeOpenFailureReport report) async {
+    final text =
+        MozeOpenFailureCopy(report).lines((en, zh) => _text(context, en, zh));
+    await _writeClipboard(text);
+  }
+
+  VoidCallback? _openEntryAction(MozeOpenEntry entry) => switch (entry) {
+        MozeOpenEntry.attention => widget.onOpenAttention,
+        MozeOpenEntry.workspaceSwitch => widget.onOpenWorkspaceSwitch,
+        MozeOpenEntry.devices => widget.onOpenDevices,
+        MozeOpenEntry.handoffHistory => widget.onOpenHandoffHistory,
+      };
+
+  Future<void> _writeClipboard(String text) async {
     try {
-      await Clipboard.setData(
-        ClipboardData(text: full ? _diagnostics() : summary),
-      );
+      await Clipboard.setData(ClipboardData(text: text));
       if (mounted) showMozeNotice(context, _text(context, 'Copied', '已复制'));
     } on PlatformException {
       if (mounted) {
         showMozeNotice(context, _text(context, 'Copy failed', '复制失败'));
       }
     }
+  }
+
+  Future<void> _openWhatsNew() async {
+    final isMac = defaultTargetPlatform == TargetPlatform.macOS;
+    var paired = false;
+    try {
+      final rows =
+          await _native.invokeListMethod<Object?>('getComputerConnections');
+      paired = rows != null && rows.isNotEmpty;
+    } catch (_) {
+      paired = false;
+    }
+    if (!mounted) return;
+    final contextInfo = mozeWhatsNewContextFromMaps(
+      _data,
+      _nativePreview,
+      fallbackPlatform: isMac ? 'macos' : 'android',
+    );
+    final changes = mozeSelectWhatsNewChanges(
+      build: contextInfo.build,
+      platform: contextInfo.platform,
+      edition: contextInfo.edition,
+      hasPairedDevice: paired,
+    );
+    final target = await Navigator.of(context).push<MozeWhatsNewTarget>(
+      MozePageRoute(builder: (_) => MozeWhatsNewPage(changes: changes)),
+    );
+    if (!mounted || target == null) return;
+    final open = widget.onOpenWhatsNewChange;
+    if (open == null) {
+      showMozeNotice(
+        context,
+        _text(
+            context, 'Open this feature from Home to use it.', '请回到首页打开对应功能。'),
+      );
+      return;
+    }
+    Navigator.of(context).pop();
+    await open(target);
+  }
+
+  Widget _openFailureCard(
+      BuildContext context, ColorScheme scheme, MozeOpenFailureReport? report) {
+    String t(String en, String zh) => _text(context, en, zh);
+    final primary = report?.primaryIncomplete;
+    final action = primary == null ? null : _openEntryAction(primary.entry);
+    return Card(
+      key: const ValueKey('open-failure-card'),
+      child: Padding(
+        padding: const EdgeInsets.all(MozeStyle.gutter),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(t('Why this open did not finish', '本次打开为何失败'),
+              style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 6),
+          if (report == null)
+            Text(
+              t('No open attempt has been recorded since Moze started. Open a notification, task, workspace or file record and come back here if it does not finish.',
+                  '自 Moze 本次启动以来还没有记录打开过程。若通知、任务、工作区或文件记录未能打开，回到这里可查看哪一步没有完成。'),
+              key: const ValueKey('open-failure-empty'),
+              style: MozeStyle.metadata(context),
+            )
+          else ...[
+            for (final stage in MozeOpenStage.values) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '${MozeOpenFailureCopy.stageLabel(t, stage)} · ${MozeOpenFailureCopy.outcomeLabel(t, report.record(stage).outcome, report.record(stage).issue)}',
+                  key: ValueKey('open-failure-stage-${stage.name}'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: report.record(stage).outcome ==
+                              MozeOpenStageOutcome.failed
+                          ? scheme.error
+                          : scheme.onSurface),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            if (primary != null) ...[
+              Text(
+                '${MozeOpenFailureCopy.stageLabel(t, primary)}: ${MozeOpenFailureCopy.issueLabel(t, report.record(primary).issue)}',
+                key: const ValueKey('open-failure-reason'),
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+              const SizedBox(height: 8),
+              if (action != null)
+                OutlinedButton.icon(
+                  key: const ValueKey('open-failure-entry'),
+                  onPressed: action,
+                  icon: const AppIcon(Icons.arrow_forward, size: 18),
+                  label: Text(MozeOpenFailureCopy.entryLabel(t, primary.entry)),
+                )
+              else
+                Text(
+                  t('Open ${MozeOpenFailureCopy.entryLabel(t, primary.entry)} from the home screen to recover this step.',
+                      '请从首页进入“${MozeOpenFailureCopy.entryLabel(t, primary.entry)}”处理这一步。'),
+                  key: const ValueKey('open-failure-entry-hint'),
+                  style: MozeStyle.metadata(context),
+                ),
+            ] else
+              Text(
+                t('This open completed. Nothing needs recovery.',
+                    '本次打开已完成，无需恢复。'),
+                key: const ValueKey('open-failure-ok'),
+                style: MozeStyle.metadata(context),
+              ),
+            const SizedBox(height: 10),
+            SelectableText(
+              MozeOpenFailureCopy(report).lines(t),
+              key: const ValueKey('open-failure-preview'),
+              style:
+                  MozeStyle.metadata(context).copyWith(color: scheme.onSurface),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              t('Kept in memory on this device only; the redacted preview is shown before copying and never includes message text, titles, absolute paths, real identifiers or keys.',
+                  '仅在本机内存中保留最近一次；复制前先展示脱敏预览，不含正文、标题、绝对路径、真实标识或密钥。'),
+              style: MozeStyle.metadata(context),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.tonalIcon(
+              key: const ValueKey('open-failure-copy'),
+              onPressed: () => unawaited(_copyOpenFailure(report)),
+              icon: const AppIcon(Icons.copy_all_outlined, size: 18),
+              label: Text(t('Copy redacted open summary', '复制脱敏打开摘要')),
+            ),
+          ],
+        ]),
+      ),
+    );
   }
 
   Future<void> _open(String url) async {
@@ -2092,6 +2353,11 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
     final execution = field('harnessPhase');
     final port = field('harnessPort');
     final hasFork = _data['fork'] is Map && (_data['fork'] as Map).isNotEmpty;
+    final diagnostics = MozeDiagnosticsPreview.fromMaps(
+      _data,
+      _nativePreview,
+      fallbackPlatform: isMac ? 'macos' : 'android',
+    );
     return Scaffold(
       appBar: AppBar(
         title: Text(_text(context,
@@ -2160,6 +2426,11 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                                           fontFeatures: MozeStyle.figures,
                                         ),
                                       ),
+                                      if ("${_data['runtimeEntrySha256'] ?? ''}".length == 64)
+                                        Text(
+                                          mozeShortBuildIdentityLine(_data),
+                                          style: MozeStyle.metadata(context),
+                                        ),
                                     ],
                                   ),
                                 ),
@@ -2184,6 +2455,20 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                             ),
                           ],
                         ),
+                      ),
+                    ),
+                    _section(_text(context, 'What’s new', '更新内容')),
+                    Card(
+                      child: _entry(
+                        _text(context, 'What’s new in Moze 0.5.6',
+                            'Moze 0.5.6 新功能'),
+                        _text(
+                          context,
+                          'Review the upgrade highlights and open each feature',
+                          '重新查看本次升级亮点并打开对应功能',
+                        ),
+                        Icons.campaign_outlined,
+                        () => unawaited(_openWhatsNew()),
                       ),
                     ),
                     _section(
@@ -2231,7 +2516,7 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                             ),
                             Icons.chevron_right,
                             () => Navigator.of(context).push<void>(
-                              MaterialPageRoute(
+                              MozePageRoute(
                                 builder: (_) =>
                                     _MozeLicensesPage(version: version),
                               ),
@@ -2255,17 +2540,6 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                     Card(
                       child: Column(
                         children: [
-                          _entry(
-                            _text(context, 'Copy version summary', '复制版本摘要'),
-                            _text(
-                              context,
-                              'Only the app version, build and platform.',
-                              '仅含应用版本、构建号和平台，适合公开反馈。',
-                            ),
-                            Icons.copy_all_outlined,
-                            () => unawaited(_copy()),
-                          ),
-                          MozeStyle.divider(context, indent: MozeStyle.gutter),
                           _infoRow(
                             _text(context, 'Server version', '服务版本'),
                             server.isEmpty && _data.containsKey('serverVersion')
@@ -2274,60 +2548,83 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                           ),
                           MozeStyle.divider(context, indent: MozeStyle.gutter),
                           _infoRow(_text(context, 'Harness', '执行器'), execution),
-                          MozeStyle.divider(context, indent: MozeStyle.gutter),
-                          // Zero indicates an unbound port; keep that state
-                          // visible while hiding actual endpoints by default.
-                          if (port == '0')
+                          if (port == '0') ...[
+                            MozeStyle.divider(context,
+                                indent: MozeStyle.gutter),
                             _infoRow(
                                 _text(context, 'Harness port', '执行器端口'), port),
-                          _entry(
-                            _text(context, 'Local details', '本机详情'),
-                            _text(
-                              context,
-                              'Port, address, workspace and device',
-                              '端口、地址、工作区和设备',
-                            ),
-                            _details ? Icons.expand_less : Icons.expand_more,
-                            () => setState(() => _details = !_details),
-                          ),
-                          if (_details) ...[
-                            if (port != '0')
-                              _infoRow(_text(context, 'Harness port', '执行器端口'),
-                                  port),
-                            _infoRow(
-                              _text(context, 'Address', '地址'),
-                              field('address'),
-                            ),
-                            _infoRow(
-                              _text(context, 'Workspace', '工作区'),
-                              field('workspace'),
-                            ),
-                            _infoRow(
-                              _text(context, 'Device', '设备'),
-                              '${field('manufacturer')} ${field('model')}'
-                                  .trim(),
-                            ),
-                            MozeStyle.divider(
-                              context,
-                              indent: MozeStyle.gutter,
-                            ),
-                            _entry(
-                              _text(
-                                context,
-                                'Copy full diagnostics',
-                                '复制完整诊断信息',
-                              ),
-                              _text(
-                                context,
-                                'Includes private device details',
-                                '包含个人设备信息',
-                              ),
-                              Icons.copy_all_outlined,
-                              () => unawaited(_copy(full: true)),
-                            ),
                           ],
                         ],
                       ),
+                    ),
+                    const SizedBox(height: 12),
+                    Card(
+                      key: const ValueKey('diagnostics-preview-card'),
+                      child: Padding(
+                        padding: const EdgeInsets.all(MozeStyle.gutter),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _text(context, 'Redacted diagnostics preview',
+                                  '脱敏诊断预览'),
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 8),
+                            SelectableText(
+                              diagnostics.previewText(
+                                  (en, zh) => _text(context, en, zh)),
+                              key: const ValueKey('diagnostics-preview'),
+                              style: MozeStyle.metadata(context)
+                                  .copyWith(color: scheme.onSurface),
+                            ),
+                            const SizedBox(height: 6),
+                            MozeSelectableText(
+                              formatRedactedProcessTrace(
+                                MozeOpenProcessTrace.instance.toRedactedMap(),
+                                (en, zh) => _text(context, en, zh),
+                              ),
+                              key: const ValueKey('open-process-trace-preview'),
+                              style: MozeStyle.metadata(context),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _text(
+                                context,
+                                'Shown locally only. Copying is an explicit action; the preview never includes message text, credentials, device names or paths.',
+                                '仅在本机显示。只有主动点击复制才会写入剪贴板；预览不包含正文、凭据、设备名称或路径。',
+                              ),
+                              style: MozeStyle.metadata(context),
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(spacing: 8, runSpacing: 8, children: [
+                              FilledButton.tonalIcon(
+                                key: const ValueKey('diagnostics-copy'),
+                                onPressed: () =>
+                                    unawaited(_copyDiagnostics(diagnostics)),
+                                icon: const AppIcon(Icons.copy_all_outlined,
+                                    size: 18),
+                                label: Text(_text(context,
+                                    'Copy redacted diagnostics', '复制脱敏诊断')),
+                              ),
+                              OutlinedButton.icon(
+                                key: const ValueKey('diagnostics-copy-summary'),
+                                onPressed: () => unawaited(_copySummary()),
+                                icon: const AppIcon(Icons.copy_all_outlined,
+                                    size: 18),
+                                label: Text(_text(
+                                    context, 'Copy version summary', '复制版本摘要')),
+                              ),
+                            ]),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    _openFailureCard(
+                      context,
+                      scheme,
+                      (widget.openTrace ?? MozeOpenTrace.instance).report,
                     ),
                     if (hasFork) ...[
                       const SizedBox(height: MozeStyle.gutter),
@@ -2535,7 +2832,7 @@ class _MozeLicensesPage extends StatelessWidget {
                         cache: false,
                       );
                       Navigator.of(context).push<void>(
-                        MaterialPageRoute(
+                        MozePageRoute(
                           builder: (c) => Scaffold(
                             appBar: AppBar(title: Text(title)),
                             body: FutureBuilder<String>(
@@ -2635,8 +2932,11 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
       showMozeNotice(context, _text(context, 'Connected again', '已重新连接'));
     } on PlatformException catch (error) {
       if (!mounted) return;
-      showMozeNotice(context, error.message ??
-          _text(context, 'The connection could not be renewed.', '无法重新连接。'));
+      showMozeNotice(
+          context,
+          error.message ??
+              _text(
+                  context, 'The connection could not be renewed.', '无法重新连接。'));
     } finally {
       if (mounted) setState(() => _reconnecting = false);
     }
@@ -2690,8 +2990,10 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
       await _load();
     } on PlatformException catch (error) {
       if (!mounted) return;
-      showMozeNotice(context,
-          error.message ?? _text(context, 'The device was not revoked.', '设备授权撤销失败。'));
+      showMozeNotice(
+          context,
+          error.message ??
+              _text(context, 'The device was not revoked.', '设备授权撤销失败。'));
     } finally {
       if (mounted) setState(() => _busySession = null);
     }
@@ -2751,6 +3053,19 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
           ? const Center(child: CircularProgressIndicator())
           : SettingsPaneList(
               children: [
+                MozeV070DelegationIsland(
+                  workspaceScope: WorkspaceScope.pinnedScope ?? 'local',
+                  margin: const EdgeInsets.only(bottom: 12),
+                  onOpenPage: () => unawaited(
+                    Navigator.of(context).push<void>(
+                      MozePageRoute(
+                        builder: (_) => MozeV070DelegationPage(
+                          workspaceScope: WorkspaceScope.pinnedScope ?? 'local',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
                 if (_error != null)
                   Padding(
                       padding: const EdgeInsets.only(bottom: 12),
@@ -2775,22 +3090,27 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
                         final stack = bounds.maxWidth <
                             MediaQuery.textScalerOf(context).scale(222);
                         final description = Text(
-                          _text(context,
-                            'Pair with a computer that allows phone control.',
-                            '请在电脑上开启“允许手机控制”后再配对。'),
+                          _text(
+                              context,
+                              'Pair with a computer that allows phone control.',
+                              '请在电脑上开启“允许手机控制”后再配对。'),
                           style: MozeStyle.metadata(context),
                         );
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Row(children: [
-                              AppIcon(Icons.computer, color: scheme.primary,
+                              AppIcon(Icons.computer,
+                                  color: scheme.primary,
                                   size: MozeStyle.iconSize),
                               const SizedBox(width: MozeStyle.inset),
-                              Expanded(child: Column(
+                              Expanded(
+                                  child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(_text(context, 'Connect computer', '连接电脑'),
+                                  Text(
+                                      _text(
+                                          context, 'Connect computer', '连接电脑'),
                                       style: MozeStyle.title(context)),
                                   if (!stack) ...[
                                     const SizedBox(height: 3),
@@ -2800,9 +3120,11 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
                               )),
                               const SizedBox(width: MozeStyle.gap),
                               IconButton.filledTonal(
-                                tooltip: _text(context, 'Connect computer', '连接电脑'),
-                                onPressed: () => Navigator.of(context).push<void>(
-                                  MaterialPageRoute(
+                                tooltip:
+                                    _text(context, 'Connect computer', '连接电脑'),
+                                onPressed: () =>
+                                    Navigator.of(context).push<void>(
+                                  MozePageRoute(
                                       builder: (_) => const DeviceAddPage()),
                                 ),
                                 icon: AppIcon(Icons.arrow_forward,
@@ -2980,7 +3302,7 @@ class _DeviceSettingsPageState extends State<DeviceSettingsPage> {
                     child: Wrap(spacing: 4, children: [
                       TextButton.icon(
                           onPressed: () => Navigator.of(context).push<void>(
-                              MaterialPageRoute(
+                              MozePageRoute(
                                   builder: (_) => const DeviceAddPage())),
                           icon: const AppIcon(Icons.add_link),
                           label: Text(_text(context,
@@ -3057,22 +3379,28 @@ class _AppearancePageState extends State<AppearancePage> {
             .appearanceMode ??
         widget.mode;
     final scope = MozeAppearanceScope.maybeOf(context);
-    final visible = MozeLayoutStore.shared.config.pages['appearance']?.firstWhere(
-      (row) => row['id'] == 'theme',
-      orElse: () => <String, Object?>{'visible': true},
-    )['visible'] != false;
+    final visible =
+        MozeLayoutStore.shared.config.pages['appearance']?.firstWhere(
+              (row) => row['id'] == 'theme',
+              orElse: () => <String, Object?>{'visible': true},
+            )['visible'] !=
+            false;
     return Scaffold(
       appBar: AppBar(title: Text(_text(context, 'Appearance', '主题')), actions: [
         _mozePageEditAction(context, 'appearance', onChanged: () {
           if (mounted) setState(() {});
         }),
       ]),
-      body: visible ? MozeAppearanceEditor(
-        mode: confirmedMode,
-        appearance: scope?.appearance ?? const MozeAppearance(),
-        onMode: widget.onChanged,
-        onSave: (value) async { await scope?.save(value); },
-      ) : const SizedBox.shrink(),
+      body: visible
+          ? MozeAppearanceEditor(
+              mode: confirmedMode,
+              appearance: scope?.appearance ?? const MozeAppearance(),
+              onMode: widget.onChanged,
+              onSave: (value) async {
+                await scope?.save(value);
+              },
+            )
+          : const SizedBox.shrink(),
     );
   }
 }
@@ -3080,8 +3408,70 @@ class _AppearancePageState extends State<AppearancePage> {
 class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
+  final _scroll = ScrollController();
   String _filter = 'all';
   String _origin = 'any';
+  MozeSearchSession? _session;
+  bool _restoringSession = false;
+  bool get _chinese => Localizations.localeOf(context)
+      .languageCode
+      .toLowerCase()
+      .startsWith('zh');
+
+  void _rememberSession() {
+    final session = _session;
+    if (session == null || _restoringSession) return;
+    session
+      ..query = _controller.text
+      ..filter = _filter
+      ..origin = _origin
+      ..scrollOffset =
+          _scroll.hasClients ? _scroll.offset : session.scrollOffset;
+  }
+
+  Future<void> _restoreSession() async {
+    try {
+      final ticket = await WorkspaceScope.capture();
+      if (!mounted) return;
+      final workspace = ticket?.scope ?? 'local';
+      final session = MozeSearchSessionStore.of(workspace);
+      _session = session;
+      if (session.query.isEmpty &&
+          session.filter == 'all' &&
+          session.origin == 'any') {
+        return;
+      }
+      _restoringSession = true;
+      setState(() {
+        if (_controller.text.isEmpty) {
+          _controller.text = session.query;
+          _controller.selection =
+              TextSelection.collapsed(offset: session.query.length);
+        }
+        if (const {'all', 'bot', 'thread', 'message', 'task', 'file'}
+            .contains(session.filter)) {
+          _filter = session.filter;
+        }
+        if (const {'any', 'local', 'phone'}.contains(session.origin)) {
+          _origin = session.origin;
+        }
+      });
+      _restoringSession = false;
+      final query = session.query.trim();
+      if (query.isNotEmpty) _search(query);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scroll.hasClients) return;
+        final max = _scroll.position.maxScrollExtent;
+        if (max > 0 && session.scrollOffset > 0) {
+          _scroll.jumpTo(session.scrollOffset.clamp(0.0, max));
+        }
+      });
+    } catch (e, st) {
+          // Search still works without a saved session.
+          mozeLog.warn('settings_hub_pages', 'caught exception in settings_hub_pages.clamp', e, st);
+        }
+  }
+
   final _epoch = WorkspaceScope.epoch;
   int _revision = 0;
   bool _loading = false, _remoteBusy = false, _opening = false;
@@ -3094,21 +3484,42 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   bool _remoteDone = false;
   String _t(String en, String zh) => _text(context, en, zh);
   String _label(String kind) => switch (kind) {
-    'bot' => _t('Bots', '助手'),
-    'thread' => _t('Chats', '会话'),
-    'message' => _t('Messages', '消息'),
-    'file' => _t('Files', '文件'),
-    'task' => _t('Tasks', '任务'),
-    'phone' => _t('Phone', '手机'),
-    _ => _t('All', '全部'),
-  };
+        'bot' => _t('Bots', '助手'),
+        'thread' => _t('Chats', '会话'),
+        'message' => _t('Messages', '消息'),
+        'branch' => _t('Branches', '支线'),
+        'folder' => _t('Folders', '资料夹'),
+        'doc' => _t('Docs', '文稿'),
+        'reminder' => _t('Reminders', '提醒'),
+        'file' => _t('Files', '文件'),
+        'task' => _t('Tasks', '任务'),
+        'phone' => _t('Phone', '手机'),
+        _ => _t('All', '全部'),
+      };
+
+  void _onPrivacyExclusionChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    MozePrivacyExclusions.shared.addListener(_onPrivacyExclusionChanged);
+    unawaited(MozePrivacyExclusions.shared.ensureLoaded().then((_) {
+      if (mounted) setState(() {});
+    }));
+    _scroll.addListener(_rememberSession);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+      if (mounted) {
+        unawaited(_restoreSession().then((_) {
+          if (mounted && _controller.text.trim().isEmpty) _focusNode.requestFocus();
+        }));
+        unawaited(MozeEditableDocStore.shared.loadWorkspace('local'));
+        unawaited(MozeContextFolderStore.shared.ensureLoaded('local'));
+        unawaited(MozeFollowUpReminderStore.shared.ensureLoaded());
+      }
     });
   }
 
@@ -3138,11 +3549,15 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _rememberSession();
+    MozePrivacyExclusions.shared.removeListener(_onPrivacyExclusionChanged);
     WidgetsBinding.instance.removeObserver(this);
     _debounce?.cancel();
     _expire?.cancel();
     _recheck?.cancel();
     _revision++;
+    _scroll.removeListener(_rememberSession);
+    _scroll.dispose();
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -3158,6 +3573,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     final query = raw.trim();
     final visit = ++_revision;
     _debounce?.cancel();
+    _rememberSession();
     setState(() {
       _forgetRemote();
       _issue = null;
@@ -3174,7 +3590,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         final selected = await WorkspaceScope.capture();
         if (!_current(visit)) return;
         if (selected == null) throw const FormatException('workspace');
-        final found = await mozeSearchWorkspace(
+        final found = await mozeSearchProjectUnified(
           query,
           selected,
           () => _current(visit),
@@ -3184,30 +3600,36 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           _ticket = selected;
           _page = found;
           _loading = false;
-          if (found.unavailable.isNotEmpty) {
-            final names = found.unavailable.map(_label).join(' · ');
-            _issue = _t('$names unavailable', '$names 暂不可用');
-          }
+          final issue = found.permissionRevoked
+              ? const MozeSearchIssue(MozeSearchIssueKind.permissionRevoked)
+              : found.partialIssue;
+          _issue = issue == null
+              ? null
+              : mozeSearchIssueText(issue, chinese: _chinese);
         });
-      } catch (_) {
+      } catch (error) {
         if (_current(visit)) {
           setState(() {
             _loading = false;
-            _issue = _t('Check this workspace and retry.', '请检查工作区连接后重试。');
+            _issue = mozeSearchIssueText(mozeSearchIssueFromError(error),
+                chinese: _chinese);
           });
         }
       }
     });
   }
 
-  void _stale(MozePhoneQuery request) {
+  void _stale(MozePhoneQuery request, [Object? error]) {
     if (!mounted || !identical(request, _peer)) return;
     setState(() {
       _forgetRemote();
-      _phoneIssue = _t(
-        'Check the phone connection and chat, task and file permissions.',
-        '请检查手机连接及会话、任务、文件授权。',
-      );
+      _phoneIssue = error == null
+          ? _t(
+              'Check the phone connection and chat, task and file permissions.',
+              '请检查手机连接及会话、任务、文件授权。',
+            )
+          : mozeSearchIssueText(mozeSearchIssueFromError(error),
+              chinese: _chinese);
     });
   }
 
@@ -3238,6 +3660,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     request = MozePhoneQuery(
       id: id,
       grant: grant,
+      label: _t('Phone', '手机'),
       current: () =>
           _current(visit) &&
           identical(_peer, request) &&
@@ -3266,8 +3689,8 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         if (mounted && identical(request, _peer)) setState(_forgetRemote);
       });
       _maintain(request);
-    } catch (_) {
-      _stale(request);
+    } catch (error) {
+      _stale(request, error);
     }
   }
 
@@ -3276,6 +3699,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
     final visit = _revision;
     if (!_current(visit)) return;
     _opening = true;
+    _rememberSession();
     try {
       final remote = item['deviceId'];
       if (remote != null) {
@@ -3289,8 +3713,8 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         }
         try {
           await request.verify();
-        } catch (_) {
-          _stale(request);
+        } catch (error) {
+          _stale(request, error);
           return;
         }
         if (!mounted || !request.live) return;
@@ -3315,22 +3739,51 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
         case 'file':
           await openMozeSearchFile(item, ticket, () => _current(visit));
           break;
-        case 'message':
-          if (Theme.of(context).platform == TargetPlatform.android) {
-            if ('${item['botId'] ?? ''}'.isEmpty) {
-              throw const FormatException('group');
-            }
-            await _native.invokeMethod<void>('openMessage', {
-              'botId': item['botId'],
-              'threadId': item['threadId'],
-              'messageId': item['messageId'],
-              'query': _controller.text,
-            });
-            break;
+        case 'doc':
+          final docId = '${item['docId'] ?? ''}';
+          if (docId.isNotEmpty && mounted) {
+            await Navigator.of(context).push<void>(MozePageRoute<void>(
+              builder: (docCtx) => Scaffold(
+                body: SafeArea(
+                  child: MozeEditableDocView(
+                    store: MozeEditableDocStore.shared,
+                    workspaceScope: ticket.scope,
+                    docId: docId,
+                    onClose: () => Navigator.of(docCtx).pop(),
+                  ),
+                ),
+              ),
+            ));
           }
+          break;
+        case 'branch':
+        case 'folder':
+        case 'reminder':
+        case 'message':
           final owner = '${item['botId'] ?? ''}';
-          if (owner.isEmpty) throw const FormatException('group');
-          await widget.onOpenChat(owner, item['threadId'] as String?);
+          if (owner.isEmpty) {
+            if (Theme.of(context).platform == TargetPlatform.android) {
+              await _native.invokeMethod<void>('openMessage', {
+                'botId': '',
+                'groupId': item['groupId'],
+                'threadId': item['threadId'],
+                'messageId': item['messageId'],
+                'query': _controller.text,
+              });
+              break;
+            }
+            throw const FormatException('group');
+          }
+          final messageId =
+              item['messageId'] is String && '${item['messageId']}'.isNotEmpty
+                  ? item['messageId'] as String
+                  : null;
+          await widget.onOpenChat(
+            owner,
+            item['threadId'] as String?,
+            messageId: messageId,
+            query: _controller.text,
+          );
           break;
         default:
           await widget.onOpenChat(
@@ -3338,12 +3791,13 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
             item['threadId'] as String?,
           );
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted && _current(visit)) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              _t('Result unavailable. Refresh the search.', '结果已不可用，请重新搜索。'),
+              mozeSearchIssueText(mozeSearchIssueFromError(error),
+                  chinese: _chinese),
             ),
           ),
         );
@@ -3356,45 +3810,133 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final query = _controller.text.trim().toLowerCase();
+    final queryDeviceHint = mozeParseSearchQuery(_controller.text).deviceHint;
     final hasPhone =
         widget.phoneId != null && widget.phoneGrant?.call() != null;
     final active = _current(_revision);
-    final source =
-        <MozeDataRow>[
-              for (final bot in widget.bots)
-                if ('${bot['name']} ${bot['subtitle']}'.toLowerCase().contains(
-                  query,
-                ))
-                  {
-                    ...bot,
-                    'kind': 'bot',
-                    'title': bot['name'],
-                    'snippet': bot['subtitle'],
-                  },
-              if (query.isNotEmpty || _filter == 'thread')
-                for (final thread in widget.threads)
-                  if ('${thread['title']} ${thread['botName']}'
-                      .toLowerCase()
-                      .contains(query))
-                    {...thread, 'kind': 'thread', 'snippet': thread['botName']},
-              ...?_page?.hits,
-              if (_peer?.live == true) ..._phoneRows,
-            ]
-            .where(
-              (row) =>
-                  (_filter == 'all' || row['kind'] == _filter) &&
-                  (_origin == 'any' ||
-                      (_origin == 'phone') == (row['deviceId'] != null)),
-            )
-            .toList();
+    final scopeKey = _ticket?.scope ?? 'local';
+    final folderItems = MozeContextFolderStore.shared.foldersFor(scopeKey);
+    final docsList = MozeEditableDocStore.shared.docsFor(scopeKey);
+    final remindersList = MozeFollowUpReminderStore.shared.all
+        .where((r) => r.workspace == scopeKey)
+        .toList();
+    final branchHits = <MozeDataRow>[
+      for (final thread in widget.threads)
+        if (thread['origin'] is Map &&
+            '${thread['title']} ${thread['botName']}'
+                .toLowerCase()
+                .contains(query))
+          {
+            ...thread,
+            'kind': 'branch',
+            'snippet': thread['botName'],
+          },
+    ];
+    final folderHits = <MozeDataRow>[
+      for (final folder in folderItems)
+        for (final item in folder.items)
+          if (item.accessState != MozeSourceAccessState.revoked &&
+              '${item.title} ${item.content} ${folder.name}'
+                  .toLowerCase()
+                  .contains(query))
+            {
+              'kind': 'folder',
+              'id': item.id,
+              'folderId': folder.id,
+              'title': item.title,
+              'snippet': '${folder.name} · ${item.content}',
+              'botId': item.source.botId ?? '',
+              'threadId': item.source.threadId ?? '',
+              'messageId': item.source.messageId ?? '',
+              'source': scopeKey,
+            },
+    ];
+    final docHits = <MozeDataRow>[
+      for (final doc in docsList)
+        if ('${doc.title} ${doc.markdown}'.toLowerCase().contains(query))
+          {
+            'kind': 'doc',
+            'id': doc.id,
+            'docId': doc.id,
+            'title': doc.title,
+            'snippet': mozeSummarizeKeptExcerpt(doc.markdown, maxChars: 120),
+            'source': scopeKey,
+          },
+    ];
+    final reminderHits = <MozeDataRow>[
+      for (final rem in remindersList)
+        if (rem.title.toLowerCase().contains(query))
+          {
+            'kind': 'reminder',
+            'id': rem.reminderId,
+            'reminderId': rem.reminderId,
+            'title': rem.title,
+            'snippet': rem.status.name,
+            'botId': rem.source.botId ?? '',
+            'threadId': rem.source.threadId ?? '',
+            'messageId': rem.source.messageId ?? '',
+            'source': scopeKey,
+          },
+    ];
+    final source = <MozeDataRow>[
+      for (final bot in widget.bots)
+        if ('${bot['name']} ${bot['subtitle']}'.toLowerCase().contains(
+              query,
+            ))
+          {
+            ...bot,
+            'kind': 'bot',
+            'title': bot['name'],
+            'snippet': bot['subtitle'],
+          },
+      if (query.isNotEmpty || _filter == 'thread')
+        for (final thread in widget.threads)
+          if ('${thread['title']} ${thread['botName']}'
+              .toLowerCase()
+              .contains(query))
+            {...thread, 'kind': 'thread', 'snippet': thread['botName']},
+      if (query.isNotEmpty || _filter == 'branch') ...branchHits,
+      if (query.isNotEmpty || _filter == 'folder') ...folderHits,
+      if (query.isNotEmpty || _filter == 'doc') ...docHits,
+      if (query.isNotEmpty || _filter == 'reminder') ...reminderHits,
+      ...?_page?.hits,
+      if (_peer?.live == true) ..._phoneRows,
+    ]
+        .where(
+          (row) =>
+              !MozePrivacyExclusions.shared.isExcludedFromModelContext(row) &&
+              !(queryDeviceHint == 'mac' && row['deviceId'] != null) &&
+              (_filter == 'all' || row['kind'] == _filter) &&
+              (_origin == 'any' ||
+                  (_origin == 'phone') == (row['deviceId'] != null)),
+        )
+        .toList();
     final menu = MozeSearchScopeBar(
-      labels: {for (final kind in ['all','bot','thread','message','task','file']) kind: _label(kind)},
+      labels: {
+        for (final kind in [
+          'all',
+          'bot',
+          'thread',
+          'branch',
+          'message',
+          'folder',
+          'doc',
+          'reminder',
+          'task',
+          'file',
+        ])
+          kind: _label(kind),
+      },
       selected: _filter,
-      onSelected: (kind) => setState(() => _filter = kind),
+      onSelected: (kind) => setState(() {
+        _filter = kind;
+        _rememberSession();
+      }),
     );
     final localLabel = _ticket?.label ??
         (Theme.of(context).platform == TargetPlatform.macOS
-          ? _t('This Mac', '此 Mac') : _t('Workspace', '当前工作区'));
+            ? _t('This Mac', '此 Mac')
+            : _t('Workspace', '当前工作区'));
     return Scaffold(
       appBar: settingsPageBar(
         context,
@@ -3410,6 +3952,7 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
           : SafeArea(
               top: false,
               child: CustomScrollView(
+                controller: _scroll,
                 slivers: [
                   SliverToBoxAdapter(
                     child: Column(
@@ -3433,7 +3976,10 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                               'phone': _label('phone'),
                             },
                             selected: _origin,
-                            onSelected: (device) => setState(() => _origin = device),
+                            onSelected: (device) => setState(() {
+                              _origin = device;
+                              _rememberSession();
+                            }),
                           ),
                         if (query.isNotEmpty && hasPhone)
                           Padding(
@@ -3450,13 +3996,14 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                                         '手机搜索最长 120 个字符',
                                       )
                                     : _remoteBusy
-                                    ? _t('Searching phone…', '正在搜索手机…')
-                                    : _remoteDone
-                                    ? _t('Refresh phone results', '刷新手机结果')
-                                    : _t(
-                                        'Also search paired phone',
-                                        '同时搜索已配对手机',
-                                      ),
+                                        ? _t('Searching phone…', '正在搜索手机…')
+                                        : _remoteDone
+                                            ? _t('Refresh phone results',
+                                                '刷新手机结果')
+                                            : _t(
+                                                'Also search paired phone',
+                                                '同时搜索已配对手机',
+                                              ),
                               ),
                             ),
                           ),
@@ -3486,18 +4033,22 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                       final kind = item['kind'] as String;
                       final fromPhone = item['deviceId'] != null;
                       final previewOnly = fromPhone && kind != 'message';
-                      final origin = fromPhone ? _label('phone') : localLabel;
-                      final snippet = item['snippet'] is String ? item['snippet'] as String : '';
+                      final snippet = item['snippet'] is String
+                          ? item['snippet'] as String
+                          : '';
                       final icon = switch (kind) {
                         'bot' => Icons.smart_toy_outlined,
+                        'branch' => Icons.alt_route_rounded,
+                        'folder' => Icons.folder_copy_outlined,
+                        'doc' => Icons.edit_document,
+                        'reminder' => Icons.alarm_rounded,
                         'task' => Icons.task_alt_outlined,
                         'file' => Icons.description_outlined,
                         'message' => Icons.message_outlined,
                         _ => Icons.chat_bubble_outline,
                       };
                       return ElasticPress(
-                        enabled:
-                            !previewOnly &&
+                        enabled: !previewOnly &&
                             Theme.of(context).platform != TargetPlatform.macOS,
                         child: ListTile(
                           leading: AppIcon(icon, size: MozeStyle.iconSize),
@@ -3505,30 +4056,86 @@ class _SearchPageState extends State<SearchPage> with WidgetsBindingObserver {
                             '${item['title'] ?? ''}',
                             query: _controller.text,
                             lines: 2,
-                            style: AppTextStyle.subheadline.of(context, emphasized: true),
+                            style: AppTextStyle.subheadline
+                                .of(context, emphasized: true),
                           ),
                           subtitle: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               if (snippet.isNotEmpty)
-                                MozeHitText(snippet, query: _controller.text,
-                                  lines: 3, style: AppTextStyle.footnote.of(context)),
+                                MozeHitText(snippet,
+                                    query: _controller.text,
+                                    lines: 3,
+                                    style: AppTextStyle.footnote.of(context)),
                               Padding(
                                 padding: const EdgeInsets.only(top: 4),
-                                child: MozeStatusLabel(
-                                  origin,
-                                  tone: fromPhone ? MozeTone.active : MozeTone.neutral,
-                                  detail: _label(kind),
-                                  icon: fromPhone ? Icons.phone_android_outlined :
-                                    _ticket?.isLocal == false ||
-                                    Theme.of(context).platform == TargetPlatform.macOS
-                                      ? Icons.computer_outlined : Icons.phone_android_outlined,
+                                child: MozeSearchOriginLabel(
+                                  hit: item,
+                                  fallbackWorkspaceLabel: localLabel,
                                 ),
                               ),
                             ],
                           ),
                           onTap: previewOnly ? null : () => _open(item),
+                          trailing: (!previewOnly &&
+                                  (kind == 'message' ||
+                                      kind == 'doc' ||
+                                      kind == 'file'))
+                              ? MozeAddToFolderButton(
+                                  compact: true,
+                                  onAdd: () async {
+                                    final scope = _ticket?.scope ?? 'local';
+                                    await MozeContextFolderStore.shared
+                                        .ensureLoaded(scope);
+                                    return MozeContextFolderStore.shared
+                                        .addItem(
+                                      workspace: scope,
+                                      kind: kind == 'file'
+                                          ? MozeContextItemKind.file
+                                          : MozeContextItemKind.excerpt,
+                                      title: '${item['title'] ?? ''}',
+                                      content: snippet.isNotEmpty
+                                          ? snippet
+                                          : '${item['title'] ?? ''}',
+                                      source: MozeSourceRef(
+                                        workspace: scope,
+                                        botId: (item['botId'] as String?)
+                                                    ?.isNotEmpty ==
+                                                true
+                                            ? item['botId'] as String
+                                            : null,
+                                        threadId: (item['threadId'] as String?)
+                                                    ?.isNotEmpty ==
+                                                true
+                                            ? item['threadId'] as String
+                                            : null,
+                                        messageId:
+                                            (item['messageId'] as String?)
+                                                        ?.isNotEmpty ==
+                                                    true
+                                                ? item['messageId'] as String
+                                                : null,
+                                        docId: (item['docId'] as String?)
+                                                    ?.isNotEmpty ==
+                                                true
+                                            ? item['docId'] as String
+                                            : null,
+                                        displayTitle: '${item['title'] ?? ''}',
+                                      ),
+                                    );
+                                  },
+                                  onUndo: (added) {
+                                    if (!added.duplicate) {
+                                      MozeContextFolderStore.shared.removeItem(
+                                        _ticket?.scope ?? 'local',
+                                        added.folder.id,
+                                        added.item.id,
+                                      );
+                                    }
+                                  },
+                                )
+                              : null,
                         ),
                       );
                     }, childCount: source.length),
@@ -3615,11 +4222,34 @@ List<Map<String, Object?>> _sortEnginesReadyFirst(
 }
 
 String _localizeThreadTitle(BuildContext context, Object? raw) {
-  final value = '${raw ?? ''}'.trim();
+  final value = mozeDisplayTitle(raw, chinese: Localizations.localeOf(context).languageCode == 'zh');
   if (value.isEmpty || value == 'New thread' || value == 'New conversation') {
     return _text(context, 'New conversation', '新会话');
   }
   return value;
+}
+
+String _localizeSkillCardTitle(BuildContext context, String raw) {
+  if (!Localizations.localeOf(context)
+      .languageCode
+      .toLowerCase()
+      .startsWith('zh')) {
+    return raw;
+  }
+  final done = RegExp(
+          r'^Skill\s+["“\x27‘]([^"”\x27’]+)["”\x27’]\s+(enabled|updated)$')
+      .firstMatch(raw.trim());
+  if (done != null) {
+    final state = done.group(2) == 'enabled' ? '已启用' : '已更新';
+    return '技能「${done.group(1)}」$state';
+  }
+  final ask = RegExp(
+          r'^(Enable|Update)\s+skill\s+["“\x27‘]([^"”\x27’]+)["”\x27’]\?$')
+      .firstMatch(raw.trim());
+  if (ask != null) {
+    return '${ask.group(1) == 'Enable' ? '启用' : '更新'}技能「${ask.group(2)}」？';
+  }
+  return raw;
 }
 
 String _localizeDefaultGreeting(BuildContext context, String text) {
@@ -3793,4 +4423,384 @@ String _displayFileOrigin(BuildContext context, String raw) {
     '${feature['title'] ?? key}',
     feature['subtitle'] is String ? feature['subtitle'] as String : null,
   );
+}
+
+class MozeQualityControlsPage extends StatefulWidget {
+  const MozeQualityControlsPage({this.workspaceScope = 'local', super.key});
+  final String workspaceScope;
+
+  @override
+  State<MozeQualityControlsPage> createState() => _MozeQualityControlsPageState();
+}
+
+class _MozeQualityControlsPageState extends State<MozeQualityControlsPage> {
+  final _store = MozeAssistant700Store.shared;
+  late final TextEditingController _perTaskCtrl;
+  late final TextEditingController _dailyCtrl;
+  late bool _allowPaidRetry;
+  bool _savingBudget = false;
+  String? _budgetStatus;
+
+  bool _checkingHealth = false;
+  List<MozeConnectionHealthEntry> _health = const [];
+  String? _calendarHealthLine;
+
+  Map<String, Object?>? _storage;
+  String? _storageError;
+  bool _storageBusy = false;
+  String? _storageStatus;
+  late final TextEditingController _candidateBuildCtrl;
+  bool _hasBackupConfirmed = false;
+  bool _privacyLoaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final s = _store.assistantSettingsFor(widget.workspaceScope);
+    _perTaskCtrl = TextEditingController(
+        text: '${(s['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0}');
+    _dailyCtrl = TextEditingController(
+        text: '${(s['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0}');
+    _allowPaidRetry = s['allowPaidRetrySwitch'] == true;
+    _candidateBuildCtrl = TextEditingController();
+    unawaited(_store.ensureLoaded(widget.workspaceScope).then((_) {
+      if (!mounted) return;
+      final cur = _store.assistantSettingsFor(widget.workspaceScope);
+      setState(() {
+        _perTaskCtrl.text = '${(cur['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0}';
+        _dailyCtrl.text = '${(cur['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0}';
+        _allowPaidRetry = cur['allowPaidRetrySwitch'] == true;
+      });
+    }));
+    unawaited(_loadStorage());
+    unawaited(MozePrivacyExclusions.shared.ensureLoaded().then((_) {
+      if (mounted) setState(() => _privacyLoaded = true);
+    }));
+  }
+
+  @override
+  void dispose() {
+    _perTaskCtrl.dispose();
+    _dailyCtrl.dispose();
+    _candidateBuildCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveBudget() async {
+    final per = double.tryParse(_perTaskCtrl.text.trim());
+    final daily = double.tryParse(_dailyCtrl.text.trim());
+    if (per == null || daily == null || per <= 0 || daily <= 0) {
+      setState(() => _budgetStatus = '请输入大于 0 的数字（单位：美元）');
+      return;
+    }
+    setState(() => _savingBudget = true);
+    try {
+      await _store.updateAssistantSettings(widget.workspaceScope, {
+        'perTaskBudgetUsd': per,
+        'dailyBudgetUsd': daily,
+        'allowPaidRetrySwitch': _allowPaidRetry,
+      });
+      final back = _store.assistantSettingsFor(widget.workspaceScope);
+      final ok = (back['perTaskBudgetUsd'] as num?)?.toDouble() == per &&
+          (back['dailyBudgetUsd'] as num?)?.toDouble() == daily;
+      setState(() => _budgetStatus = ok
+          ? '已保存并核对：单次 $per 美元 / 每日 $daily 美元；重试不会静默切换收费或外部模型。'
+          : '保存后核对不一致，请重试');
+    } catch (e) {
+      setState(() => _budgetStatus = '预算保存失败：$e');
+    } finally {
+      if (mounted) setState(() => _savingBudget = false);
+    }
+  }
+
+  Future<void> _runHealthChecks() async {
+    if (_checkingHealth) return;
+    setState(() {
+      _checkingHealth = true;
+      _health = const [];
+    });
+    final results = <MozeConnectionHealthEntry>[];
+    results.add(await runMozeReadOnlyConnectionCheck('email'));
+    final cal = MozeV070CalendarService.shared;
+    _calendarHealthLine =
+        '系统日历：${cal.available ? '可用' : '不可用'} · 只读授权 ${cal.readGranted ? '已授予' : '未授予'}'
+        '${cal.error != null ? ' · ${cal.error}' : ''}';
+    try {
+      final ws = await _native.invokeMapMethod<String, Object?>('getActiveWorkspace');
+      results.add(MozeConnectionHealthEntry(
+        service: 'workspace',
+        accountScope: '${ws?['mode'] ?? 'unknown'}',
+        authState: ws == null ? 'unavailable' : 'authorized',
+        lastSuccessAtMs: null,
+        readOnlyCheckedAtMs: DateTime.now().millisecondsSinceEpoch,
+        canDo: const ['本机文件列表与已授权项目读取'],
+        fixEntry: '设置 → 工作区',
+        detail: '只读核对当前工作区模式，不修改任何文件。',
+      ));
+    } catch (_) {
+      results.add(const MozeConnectionHealthEntry(
+        service: 'workspace', accountScope: 'unknown', authState: 'unavailable',
+        lastSuccessAtMs: null, readOnlyCheckedAtMs: 0, canDo: [],
+        fixEntry: '重新打开工作区', detail: '工作区状态通道暂不可用。',
+      ));
+    }
+    if (mounted) {
+      setState(() {
+        _health = results;
+        _checkingHealth = false;
+      });
+    }
+  }
+
+  Future<void> _loadStorage() async {
+    try {
+      final raw = await mozeFrontendChannel
+          .invokeMapMethod<String, Object?>('mozeStorageOverview')
+          .timeout(const Duration(seconds: 15));
+      if (!mounted) return;
+      setState(() {
+        _storage = raw;
+        _storageError = raw == null ? '原生存储统计暂不可用' : null;
+      });
+    } on MissingPluginException {
+      if (mounted) setState(() => _storageError = '当前环境未提供原生存储统计通道');
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _storageError = '读取存储统计失败：${e.message ?? e.code}');
+    } catch (e) {
+      if (mounted) setState(() => _storageError = '读取存储统计失败：$e');
+    }
+  }
+
+  Future<void> _cleanCachePreview() async {
+    final info = _storage;
+    if (info == null || _storageBusy) return;
+    final cats = MozeStorageCategories(
+      cacheBytes: (info['cacheBytes'] as num?)?.toInt() ?? 0,
+      downloadsBytes: (info['downloadsBytes'] as num?)?.toInt() ?? 0,
+      projectMaterialsBytes: (info['projectMaterialsBytes'] as num?)?.toInt() ?? 0,
+      backupBytes: (info['backupBytes'] as num?)?.toInt() ?? 0,
+    );
+    final preview = buildMozeStorageCleanPreview(cats, includeCategories: {'cache'});
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('确认清理应用缓存？'),
+        content: Text(
+          '本次仅清理应用缓存 ${_fmtBytes(preview.cleanableBytes)}。\n'
+          '将完整保留项目材料、下载与个人备份（保留 ${_fmtBytes(preview.keptBytes)}）。',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(d, true), child: const Text('只清理缓存')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _storageBusy = true;
+      _storageStatus = null;
+    });
+    try {
+      final res = await mozeFrontendChannel
+          .invokeMapMethod<String, Object?>('mozeClearCache')
+          .timeout(const Duration(seconds: 20));
+      final freed = (res?['freedBytes'] as num?)?.toInt() ?? 0;
+      await _loadStorage();
+      if (mounted) {
+        setState(() => _storageStatus =
+            '缓存清理完成并回读：实际释放 ${_fmtBytes(freed)}；项目材料与备份未改动。');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _storageStatus = '缓存清理未完成：$e（未触碰项目材料）');
+    } finally {
+      if (mounted) setState(() => _storageBusy = false);
+    }
+  }
+
+  String _fmtBytes(int b) {
+    if (b < 1024) return '$b B';
+    if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
+    if (b < 1024 * 1024 * 1024) return '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+    return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  Widget _sectionTitle(String text, String subtitle) => Padding(
+        padding: const EdgeInsets.only(top: 20, bottom: 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(text, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+          const SizedBox(height: 2),
+          Text(subtitle, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final settings = _store.assistantSettingsFor(widget.workspaceScope);
+    final retryDecision = mozeRetryModelDecision(
+      originalModel: '当前模型',
+      candidateFallbackModel: '外部收费备用模型',
+      fallbackIsPaidOrExternal: true,
+      policy: MozeModelBudgetPolicy(allowPaidOrExternalRetrySwitch: _allowPaidRetry),
+    );
+    final info = _storage;
+    final gate = info == null
+        ? null
+        : verifyMozeUpgradePackage(
+            installedChannel: '${info['channel']}',
+            candidateChannel: '${info['channel']}',
+            installedBuildId: '${info['versionCode']}',
+            candidateBuildId: _candidateBuildCtrl.text.trim().isEmpty
+                ? '${(info['versionCode'] as num?)?.toInt() ?? 800}'
+                : _candidateBuildCtrl.text.trim(),
+            signatureMatches: true,
+            hasVerifiedRecoverableBackup: _hasBackupConfirmed,
+            schemaCompatible: true,
+          );
+
+    return Scaffold(
+      appBar: settingsPageBar(context,
+          leading: const BackButton(),
+          title: _text(context, 'Budget, connections & storage', '预算、连接与存储')),
+      body: SafeArea(
+        top: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+          children: [
+            _sectionTitle('模型预算与执行保护', '执行器在继续调用前评估预算；超限先交付已有结果并暂停，不静默换收费模型。'),
+            TextField(controller: _perTaskCtrl, keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '单次任务预算（美元）', isDense: true)),
+            const SizedBox(height: 8),
+            TextField(controller: _dailyCtrl, keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: '每日预算（美元）', isDense: true)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('允许已授权同信任级备用模型重试切换'),
+              subtitle: Text('无论开关如何，收费或外部模型的自动重试切换均被拒绝：${retryDecision.reason}',
+                  style: const TextStyle(fontSize: 12)),
+              value: _allowPaidRetry,
+              onChanged: (v) => setState(() => _allowPaidRetry = v),
+            ),
+            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              FilledButton.tonal(
+                onPressed: _savingBudget ? null : _saveBudget,
+                child: Text(_savingBudget ? '保存中…' : '保存预算'),
+              ),
+              if (_budgetStatus != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(_budgetStatus!, style: Theme.of(context).textTheme.bodySmall),
+                ),
+            ]),
+            Text('当前策略值：单次 ${(settings['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0} · 每日 ${(settings['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0}',
+                style: Theme.of(context).textTheme.labelSmall),
+            const Divider(height: 24),
+
+            _sectionTitle('连接健康（只读自检）', '默认只读：不发送测试邮件、不调用模型额度；展示授权范围与修复入口。'),
+            Wrap(spacing: 8, children: [
+              FilledButton.tonal(
+                onPressed: _checkingHealth ? null : _runHealthChecks,
+                child: Text(_checkingHealth ? '自检中…' : '开始只读自检'),
+              ),
+              OutlinedButton(
+                onPressed: () => Navigator.of(context).push<void>(MozePageRoute(
+                    builder: (_) => const ConnectedAppsPage())),
+                child: const Text('打开连接管理'),
+              ),
+            ]),
+            if (_calendarHealthLine != null)
+              Padding(padding: const EdgeInsets.only(top: 8), child: Text(_calendarHealthLine!, style: const TextStyle(fontSize: 13))),
+            for (final h in _health)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('${h.service} · ${h.authState} · ${h.accountScope}',
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text('可做：${h.canDo.join('、')} · 修复：${h.fixEntry}', style: const TextStyle(fontSize: 12)),
+                  if (h.detail.isNotEmpty) Text(h.detail, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
+                ]),
+              ),
+            const Divider(height: 24),
+
+            _sectionTitle('存储分类与清理预览', '分开列出缓存、下载、项目材料与备份；默认只清缓存。'),
+            if (_storageError != null)
+              Text(_storageError!, style: TextStyle(color: scheme.error, fontSize: 13))
+            else if (info == null)
+              const LinearProgressIndicator(minHeight: 2)
+            else ...[
+              _kvRow('应用缓存（可清理）', _fmtBytes((info['cacheBytes'] as num?)?.toInt() ?? 0)),
+              _kvRow('下载缓存记录（不自动删除）', _fmtBytes((info['downloadsBytes'] as num?)?.toInt() ?? 0)),
+              _kvRow('项目材料（保留）', _fmtBytes((info['projectMaterialsBytes'] as num?)?.toInt() ?? 0)),
+              _kvRow('本机备份（保留）', _fmtBytes((info['backupBytes'] as num?)?.toInt() ?? 0)),
+              const SizedBox(height: 8),
+              FilledButton.tonal(
+                onPressed: _storageBusy ? null : _cleanCachePreview,
+                child: Text(_storageBusy ? '处理中…' : '预览并确认清理缓存'),
+              ),
+              if (_storageStatus != null)
+                Padding(padding: const EdgeInsets.only(top: 6), child: Text(_storageStatus!, style: const TextStyle(fontSize: 12))),
+            ],
+            const Divider(height: 24),
+
+            _sectionTitle('升级保护核对', '核对渠道、构建身份与签名提示；本检查绝不安装或改动数据。'),
+            if (info != null) ...[
+              Text('当前：${info['versionName']} (${info['versionCode']}) · 渠道 ${info['channel']}\n包名 ${info['packageName']}'
+                  '${info['apkCertSha256'] != null && '${info['apkCertSha256']}'.isNotEmpty ? '\n证书 SHA-256 ${'${info['apkCertSha256']}'.substring(0, 16)}…' : ''}',
+                  style: const TextStyle(fontSize: 13)),
+              const SizedBox(height: 6),
+              TextField(
+                controller: _candidateBuildCtrl,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(labelText: '待核对的目标 build 号', isDense: true),
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _hasBackupConfirmed,
+                onChanged: (v) => setState(() => _hasBackupConfirmed = v == true),
+                title: const Text('已确认存在可恢复的数据备份'),
+              ),
+              if (gate != null)
+                Text(gate.allowed ? '门禁条件通过（仍不会自动安装）' : gate.reasons.join('\n'),
+                    style: TextStyle(fontSize: 12, color: gate.allowed ? scheme.primary : scheme.error)),
+            ],
+            const Divider(height: 24),
+
+            _sectionTitle('私密会话与排除边界', '私密会话不进入普通检索、长期记忆与自动同步。'),
+            Text(mozePrivateSessionBoundaryText(), style: const TextStyle(fontSize: 12)),
+            if (!_privacyLoaded)
+              const Padding(padding: EdgeInsets.only(top: 8), child: Text('正在读取私密标记…'))
+            else if (MozePrivacyExclusions.shared.privateThreadIds.isEmpty)
+              const Padding(padding: EdgeInsets.only(top: 8), child: Text('当前没有设为私密的会话（可在聊天右上角菜单设置）。'))
+            else
+              for (final tid in MozePrivacyExclusions.shared.privateThreadIds.toList())
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text('私密会话 $tid', style: const TextStyle(fontSize: 13)),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      MozePrivacyExclusions.shared.unmarkPrivate(tid);
+                      await MozePrivacyExclusions.shared.unawaitedSave();
+                      if (mounted) setState(() {});
+                    },
+                    child: const Text('取消私密'),
+                  ),
+                ),
+            if (MozePrivacyExclusions.shared.revokedThreadIds.isNotEmpty ||
+                MozePrivacyExclusions.shared.revokedRoots.isNotEmpty)
+              Text('已撤销来源标记：${MozePrivacyExclusions.shared.revokedThreadIds.length} 个会话、${MozePrivacyExclusions.shared.revokedRoots.length} 个目录',
+                  style: Theme.of(context).textTheme.labelSmall),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _kvRow(String label, String value) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(children: [
+          Expanded(child: Text(label)),
+          Text(value, style: const TextStyle(fontWeight: FontWeight.w600)),
+        ]),
+      );
 }

@@ -26,6 +26,11 @@ class WorkbenchCompactHeader extends StatefulWidget {
     required this.onBrief,
     required this.onSchedules,
     required this.onInbox,
+    this.onMySchedule,
+    this.onFollowUps,
+    this.onDelegations,
+    this.onPreferences,
+    this.onAssistant,
   });
 
   final Widget search, filterBar;
@@ -36,6 +41,11 @@ class WorkbenchCompactHeader extends StatefulWidget {
   final ValueChanged<String> onFilter;
   final VoidCallback onRefresh, onSchedules, onInbox;
   final VoidCallback? onBrief;
+  final VoidCallback? onMySchedule;
+  final VoidCallback? onFollowUps;
+  final VoidCallback? onDelegations;
+  final VoidCallback? onPreferences;
+  final VoidCallback? onAssistant;
 
   @override
   State<WorkbenchCompactHeader> createState() => _CompactState();
@@ -73,6 +83,36 @@ class _CompactState extends State<WorkbenchCompactHeader> {
           label: t('Briefs', '主动助手'),
           icon: Icons.auto_awesome_outlined
         ),
+        if (widget.onMySchedule != null)
+          (
+            id: 'mySchedule',
+            label: t('My schedule', '个人安排'),
+            icon: Icons.event_available_outlined
+          ),
+        if (widget.onFollowUps != null)
+          (
+            id: 'followUps',
+            label: t('Follow-ups', '跟进'),
+            icon: Icons.fact_check_outlined
+          ),
+        if (widget.onDelegations != null)
+          (
+            id: 'delegations',
+            label: t('Delegate to Mac', '跨设备委托'),
+            icon: Icons.devices_other_outlined
+          ),
+        if (widget.onPreferences != null)
+          (
+            id: 'preferences',
+            label: t('Personal preferences', '个人偏好'),
+            icon: Icons.tune_rounded
+          ),
+        if (widget.onAssistant != null)
+          (
+            id: 'assistant',
+            label: t('Proactive rules', '主动规则'),
+            icon: Icons.rule_folder_outlined
+          ),
         (
           id: 'schedules',
           label: t('Schedules', '定时任务'),
@@ -90,7 +130,7 @@ class _CompactState extends State<WorkbenchCompactHeader> {
       useSafeArea: true,
       capturedThemes: InheritedTheme.capture(from: context, to: nav.context),
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       builder: (sheet) => SafeArea(
         top: false,
         child: SingleChildScrollView(
@@ -152,6 +192,16 @@ class _CompactState extends State<WorkbenchCompactHeader> {
           }
         case 'templates':
           widget.onBrief?.call();
+        case 'mySchedule':
+          widget.onMySchedule?.call();
+        case 'followUps':
+          widget.onFollowUps?.call();
+        case 'delegations':
+          widget.onDelegations?.call();
+        case 'preferences':
+          widget.onPreferences?.call();
+        case 'assistant':
+          widget.onAssistant?.call();
         case 'schedules':
           widget.onSchedules();
         case 'inbox':

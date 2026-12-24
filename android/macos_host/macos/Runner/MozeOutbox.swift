@@ -59,8 +59,36 @@ enum MozeOutbox {
     return fresh
   }
 
+  private static func isolatedKey(directory: URL, create: Bool) throws -> SymmetricKey {
+    let keyFile = directory.appendingPathComponent("qa-outbox.key")
+    if FileManager.default.fileExists(atPath: keyFile.path) {
+      let raw = try Data(contentsOf: keyFile)
+      guard raw.count == 32 else { throw Failure.storage }
+      return SymmetricKey(data: raw)
+    }
+    guard create else { throw Failure.storage }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let fresh = SymmetricKey(size: .bits256)
+    let raw = fresh.withUnsafeBytes { Data($0) }
+    try raw.write(to: keyFile, options: .atomic)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
+    return fresh
+  }
+
   static func handle(_ method: String, args: [String: Any]) throws -> Any {
     let fm = FileManager.default
+    let env = ProcessInfo.processInfo.environment
+    if MozeInstanceScope.isQaIsolated(environment: env) {
+      guard let support = try? MozeInstanceScope.dataDirectory(environment: env, fileManager: fm) else {
+        // Invalid QA scope never falls back to the daily outbox key/directory.
+        throw Failure.storage
+      }
+      let root = URL(fileURLWithPath: support, isDirectory: true)
+      let dir = root.appendingPathComponent("app.moze.macos.relay-outbox-v1", isDirectory: true)
+      return try transaction(method, args: args, directory: dir, key: { create in
+        try isolatedKey(directory: root, create: create)
+      })
+    }
     let dir = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                          appropriateFor: nil, create: true)
       .appendingPathComponent("app.moze.macos.relay-outbox-v1", isDirectory: true)

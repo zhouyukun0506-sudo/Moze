@@ -63,8 +63,27 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
       _root.isNotEmpty;
   bool get _hasTrash => _capabilities.containsAll({'trash', 'restore'});
   bool get _mac => Theme.of(context).platform == TargetPlatform.macOS;
-  String get _rootName =>
-      '${widget.data['workspaceName'] ?? widget.ticket?.label ?? _text(context, "Workspace", "工作区")}';
+  String _localizedSourceName(String raw) {
+    final value = raw.trim();
+    if (value.isEmpty) return value;
+    switch (value.toLowerCase()) {
+      case 'this device':
+      case 'local':
+        return _text(context, 'This device', '本机');
+      case 'this mac':
+        return _text(context, 'This Mac', '本机 Mac');
+      default:
+        return value;
+    }
+  }
+
+  String get _rootName {
+    final raw = widget.data['workspaceName'] ?? widget.ticket?.label;
+    if (raw is String && raw.trim().isNotEmpty) {
+      return _localizedSourceName(raw);
+    }
+    return _text(context, 'Workspace', '工作区');
+  }
   String _baseName(String path) => path.split('/').last;
   String _parent(String path) => path.substring(0, path.lastIndexOf('/'));
   String _relative(String path) =>
@@ -410,6 +429,7 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
         'preview' => _text(context, 'Preview', '预览'),
         'select' => _text(context, 'Select', '选择'),
         'details' => _text(context, 'Details', '详情'),
+        'save-folder' => _text(context, 'Save to folder', '收进资料夹'),
         'rename' => _text(context, 'Rename', '重命名'),
         'share' => _mac
             ? _text(context, 'Show in Finder', '在访达中显示')
@@ -569,34 +589,41 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
                               child: _row(rows[index]),
                             ))),
             ]));
-    return PredictiveBackStep(enabled:localBack,identity:(_visit.folder,_selected.length),onBack:_back,
-      builder:(context,drag)=>Transform.translate(offset:Offset(36*drag,0),child:PopScope(
-        canPop: !localBack,
-        onPopInvokedWithResult: (popped, _) {
-          if (!popped && localBack) _back();
-        },
-        child: CallbackShortcuts(
-            bindings: {
-              const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
-                  focusSearch,
-              const SingleActivator(LogicalKeyboardKey.keyF, control: true):
-                  focusSearch,
-              if (!_focus.hasFocus) ...{
-                const SingleActivator(LogicalKeyboardKey.keyA, meta: true):
-                    () => _all(rows),
-                const SingleActivator(LogicalKeyboardKey.keyA, control: true):
-                    () => _all(rows),
-                if (localBack)
-                  const SingleActivator(LogicalKeyboardKey.escape): _back,
-              },
-            },
-            child: Focus(
-                autofocus: _mac,
-                skipTraversal: true,
-                child: Column(children: [
-                  Expanded(child: content),
-                  if (_busy || selected.isNotEmpty) _actionBar(selected, rows),
-                ]))))));
+    return PredictiveBackStep(
+        enabled: localBack,
+        identity: (_visit.folder, _selected.length),
+        onBack: _back,
+        builder: (context, drag) => Transform.translate(
+            offset: Offset(36 * drag, 0),
+            child: PopScope(
+                canPop: !localBack,
+                onPopInvokedWithResult: (popped, _) {
+                  if (!popped && localBack) _back();
+                },
+                child: CallbackShortcuts(
+                    bindings: {
+                      const SingleActivator(LogicalKeyboardKey.keyF,
+                          meta: true): focusSearch,
+                      const SingleActivator(LogicalKeyboardKey.keyF,
+                          control: true): focusSearch,
+                      if (!_focus.hasFocus) ...{
+                        const SingleActivator(LogicalKeyboardKey.keyA,
+                            meta: true): () => _all(rows),
+                        const SingleActivator(LogicalKeyboardKey.keyA,
+                            control: true): () => _all(rows),
+                        if (localBack)
+                          const SingleActivator(LogicalKeyboardKey.escape):
+                              _back,
+                      },
+                    },
+                    child: Focus(
+                        autofocus: _mac,
+                        skipTraversal: true,
+                        child: Column(children: [
+                          Expanded(child: content),
+                          if (_busy || selected.isNotEmpty)
+                            _actionBar(selected, rows),
+                        ]))))));
   }
 
   List<Widget> _breadcrumb() {
@@ -721,7 +748,11 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
 
   List<PopupMenuEntry<String>> _menu(_FileRow row) => [
         for (final choice in [
-          if (!_trash && widget.ticket != null) ...['open', 'preview'],
+          if (!_trash && widget.ticket != null) ...[
+            'open',
+            'preview',
+            'save-folder'
+          ],
           'details',
           if (_manageable(row)) ...[
             'select',
@@ -755,6 +786,8 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
         await _previewFile(row);
       case 'details':
         await _details(row);
+      case 'save-folder':
+        await _saveFileToContextFolder(row);
       case 'select':
         _toggle(row);
       case 'share':
@@ -771,18 +804,166 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
     }
   }
 
+  Future<void> _saveFileToContextFolder(_FileRow row) async {
+    final ticket = widget.ticket;
+    if (ticket == null) return;
+    final scope = ticket.scope;
+    await MozeContextFolderStore.shared.ensureLoaded(scope);
+    if (!mounted) return;
+    var folder = MozeContextFolderStore.shared.activeFolderFor(scope);
+    folder ??= MozeContextFolderStore.shared.createFolder(
+      scope,
+      _text(context, 'Selected materials', '资料夹'),
+    );
+    final name = _displayFileName('${row['name'] ?? ''}');
+    final size = (row['size'] as num?)?.toInt();
+    MozeContextFolderStore.shared.addItem(
+      workspace: scope,
+      folderId: folder.id,
+      kind: MozeContextItemKind.file,
+      title: name,
+      content: name,
+      fileName: name,
+      byteSize: size,
+      source: MozeSourceRef(
+        workspace: scope,
+        deviceId: ticket.computerId ?? 'local',
+        displayFileName: name,
+        contentDigest: mozeSha256Hex('$name|${size ?? 0}'),
+      ),
+    );
+    if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(_text(context, 'Saved file to folder', '已将文件收进资料夹')),
+        ),
+      );
+    }
+  }
+
+  String _fileModifiedLabel(_FileRow row) {
+    final raw = (row['modified'] as num?)?.toInt() ?? 0;
+    if (raw <= 0 || raw >= 8640000000000000) return '';
+    return mozeV070DateTimeText(
+      raw,
+      DateTime.now().timeZoneOffset.inMinutes,
+    );
+  }
+
+  String _filePathTail(_FileRow row) {
+    final path = _path(row);
+    final parts = path.split('/').where((part) => part.isNotEmpty).toList();
+    if (parts.length <= 1) return _baseName(path);
+    return '…/${parts.sublist(parts.length - 2).join('/')}';
+  }
+
+  String _fileSourceLabel(_FileRow row) {
+    final explicit = row['sourceDevice'] ?? widget.data['deviceLabel'];
+    if (explicit is String && explicit.trim().isNotEmpty) {
+      return _localizedSourceName(explicit);
+    }
+    final origin = _foldersMode
+        ? _text(context, 'File', '文件')
+        : _displayFileOrigin(context, '${row['origin'] ?? ''}');
+    final device = defaultTargetPlatform == TargetPlatform.macOS
+        ? _text(context, 'This Mac', '本机 Mac')
+        : _text(context, 'This device', '本机');
+    return origin.isEmpty ? device : '$device · $origin';
+  }
+
+  String _fileDisplayTitle(_FileRow row) {
+    final rawName = '${row['name'] ?? ''}';
+    final base = _displayFileName(rawName);
+    final parts =
+        _path(row).split('/').where((part) => part.isNotEmpty).toList();
+    final sameName = _entries.values
+        .where((candidate) =>
+            _displayFileName('${candidate['name'] ?? ''}') == base)
+        .length;
+    if ((base == 'SKILL.md' || sameName > 1) && parts.length >= 2) {
+      return '${parts[parts.length - 2]}/$base';
+    }
+    return base;
+  }
+
+  List<_FileRow> _sameNameVersions(_FileRow row) {
+    if (_trash) return [row];
+    final name = '${row['name'] ?? ''}';
+    final rows = _entries.values
+        .where((candidate) => '${candidate['name'] ?? ''}' == name)
+        .toList(growable: false)
+      ..sort((a, b) {
+        final time = ((b['modified'] as num?) ?? 0)
+            .compareTo((a['modified'] as num?) ?? 0);
+        if (time != 0) return time;
+        return _path(a).compareTo(_path(b));
+      });
+    return rows.isEmpty ? [row] : rows;
+  }
+
+  String _versionDifferenceLabel(_FileRow row) {
+    final versions = _sameNameVersions(row);
+    if (versions.length <= 1) return '';
+    final rank = versions.indexWhere((item) => _path(item) == _path(row)) + 1;
+    if (rank <= 0) return '';
+    if (rank == 1) {
+      return mozeV070Label(
+        context,
+        'Newest of ${versions.length} same-name files',
+        '${versions.length} 份同名文件中较新',
+      );
+    }
+    final newest = versions.first;
+    final currentTime = (row['modified'] as num?)?.toInt() ?? 0;
+    final newestTime = (newest['modified'] as num?)?.toInt() ?? 0;
+    final delta = newestTime - currentTime;
+    final age = delta <= 0
+        ? mozeV070Label(context, 'same time', '时间相同')
+        : delta < 3600000
+            ? mozeV070Label(
+                context,
+                '${(delta / 60000).round()} min older',
+                '比最新早 ${(delta / 60000).round()} 分钟',
+              )
+            : mozeV070Label(
+                context,
+                '${(delta / 3600000).toStringAsFixed(1)} h older',
+                '比最新早 ${(delta / 3600000).toStringAsFixed(1)} 小时',
+              );
+    final sizeDiff =
+        ((row['size'] as num?) ?? 0) == ((newest['size'] as num?) ?? 0)
+            ? mozeV070Label(context, 'same size', '大小相同')
+            : mozeV070Label(context, 'size differs', '大小不同');
+    return mozeV070Label(
+      context,
+      'Version $rank/${versions.length} · $age · $sizeDiff',
+      '同名版本 $rank/${versions.length} · $age · $sizeDiff',
+    );
+  }
+
+  String _batchScopeKey(_FileRow row) => [
+        widget.ticket?.scope ?? '',
+        widget.data['workspaceId'] ?? '',
+        row['originKind'] ?? '',
+        row['botId'] ?? '',
+        row['threadId'] ?? '',
+      ].join('|');
+
   Widget _row(_FileRow row) {
     final path = _path(row);
     final selected = _selected.contains(path);
     final selectable = _manageable(row);
-    final origin = _foldersMode
-        ? _text(context, 'File', '文件')
-        : _displayFileOrigin(context, '${row['origin'] ?? ''}');
-    final dir =
-        selectable && !_trash && !_foldersMode ? _relative(_parent(path)) : '';
-    final subtitle = [
-      if (dir.isNotEmpty) dir else if (origin.isNotEmpty) origin,
-      _formatBytes((row['size'] as num? ?? 0).toInt())
+    final source = _fileSourceLabel(row);
+    final modified = _fileModifiedLabel(row);
+    final versionNote = _versionDifferenceLabel(row);
+    final firstLine = [
+      source,
+      if (_filePathTail(row).isNotEmpty) _filePathTail(row),
+    ].join(' · ');
+    final secondLine = [
+      if (modified.isNotEmpty) modified,
+      _formatBytes((row['size'] as num? ?? 0).toInt()),
+      if (versionNote.isNotEmpty) versionNote,
     ].join(' · ');
     final content = GestureDetector(
         onSecondaryTapDown: (d) async {
@@ -810,10 +991,17 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
               : AppIcon(row['isImage'] == true
                   ? Icons.image_outlined
                   : Icons.insert_drive_file_outlined),
-          title: Text(_displayFileName('${row['name']}'),
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle:
-              Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+          title: Text(
+              mozeMiddleEllipsisFilename(_fileDisplayTitle(row)),
+              maxLines: 1,
+              overflow: TextOverflow.clip),
+          subtitle: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(firstLine, maxLines: 1, overflow: TextOverflow.ellipsis),
+              Text(secondLine, maxLines: 2, overflow: TextOverflow.ellipsis),
+            ],
+          ),
           trailing: PopupMenuButton<String>(
               popUpAnimationStyle: MozeMotion.style(context),
               key: ValueKey('file-menu-$path'),
@@ -858,15 +1046,11 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
   }
 
   Future<void> _details(_FileRow row) async {
-    final raw = (row['modified'] as num?)?.toInt() ?? 0;
-    final stamp = raw > 0 && raw < 8640000000000000
-        ? DateTime.fromMillisecondsSinceEpoch(raw)
-            .toLocal()
-            .toString()
-            .split('.')
-            .first
-        : '—';
+    final stamp =
+        _fileModifiedLabel(row).isEmpty ? '—' : _fileModifiedLabel(row);
     final relative = _trash ? '' : _relative(_path(row));
+    final versions = _sameNameVersions(row);
+    final versionNote = _versionDifferenceLabel(row);
     await showDialog<void>(
         context: context,
         builder: (c) => AlertDialog(
@@ -874,13 +1058,25 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
                 scrollable: true,
                 content: MozeSelectableText([
                   '${row['name']}',
+                  _fileSourceLabel(row),
                   if (relative.isNotEmpty)
                     relative
                   else if (!_trash)
                     '${row['origin'] ?? ''}',
-                  '${row['size'] ?? 0} B',
-                  if (row['mime'] != null) '${row['mime']}',
-                  stamp,
+                  '${mozeV070Label(context, "Path tail", "路径末段")} ${_filePathTail(row)}',
+                  '${mozeV070Label(context, "Modified", "修改时间")} $stamp',
+                  '${mozeV070Label(context, "Size", "大小")} ${_formatBytes((row['size'] as num? ?? 0).toInt())}',
+                  if (row['mime'] != null)
+                    '${mozeV070Label(context, "Type", "类型")} ${row['mime']}',
+                  if (versions.length > 1)
+                    '${mozeV070Label(context, "Same-name versions", "同名版本")} ${versions.length}'
+                        '${versionNote.isEmpty ? '' : ' · $versionNote'}',
+                  if (versions.length > 1)
+                    mozeV070Label(
+                      context,
+                      'Compared by source, path, modification time and size; no content hash is claimed here.',
+                      '此处按来源、路径、修改时间和大小比较，不声称已做内容摘要核对。',
+                    ),
                 ].join('\n')),
                 actions: [
                   TextButton(
@@ -896,7 +1092,7 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
         .toList()
       ..sort();
     return showModalBottomSheet<String>(
-        sheetAnimationStyle: MozeMotion.style(context),
+        sheetAnimationStyle: MozeMotion.sheetStyle(context),
         context: context,
         showDragHandle: true,
         builder: (c) => SafeArea(
@@ -932,6 +1128,80 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
                     child: Text(label)),
               ])) ==
       true;
+
+  Future<bool> _confirmBatch(
+    String op,
+    List<_FileRow> selected, {
+    String? target,
+  }) async {
+    final totalBytes = selected.fold<int>(
+      0,
+      (sum, row) => sum + ((row['size'] as num?)?.toInt() ?? 0),
+    );
+    final impact = switch (op) {
+      'copy' => mozeV070Label(
+          context,
+          'Creates copies in the destination. Existing files are never overwritten; a number is added on a name collision.',
+          '在目标目录保留副本；不会覆盖已有文件，同名时自动加编号保留两份。',
+        ),
+      'move' => mozeV070Label(
+          context,
+          'Moves these items to the destination. A same-name file is kept beside the moved item, never overwritten.',
+          '把这些项目移到目标目录；遇到同名文件会保留两份，不会覆盖。',
+        ),
+      'trash' => mozeV070Label(
+          context,
+          'Moves these items to Trash. You can restore them from the File view; nothing is permanently deleted.',
+          '把这些项目移到回收站；可从文件视图恢复，不会永久删除。',
+        ),
+      'restore' => mozeV070Label(
+          context,
+          'Restores these items to their original folders; an existing same-name file is kept.',
+          '将这些项目恢复到原目录；已有同名文件会保留。',
+        ),
+      _ => _label(op),
+    };
+    final destination = target == null
+        ? ''
+        : mozeV070Label(
+            context,
+            'Destination: ${target == _root ? _rootName : _relative(target)}',
+            '目标：${target == _root ? _rootName : _relative(target)}',
+          );
+    final shown = selected.take(8).toList(growable: false);
+    final lines = [
+      if (destination.isNotEmpty) destination,
+      impact,
+      mozeV070Label(
+        context,
+        '${selected.length} item(s) · ${_formatBytes(totalBytes)} total',
+        '共 ${selected.length} 项 · ${_formatBytes(totalBytes)}',
+      ),
+      '',
+      for (final row in shown)
+        '• ${_baseName(_path(row))} · ${_fileSourceLabel(row)} · ${_filePathTail(row)} · ${_fileModifiedLabel(row)} · ${_formatBytes((row['size'] as num? ?? 0).toInt())}',
+      if (selected.length > shown.length)
+        mozeV070Label(
+          context,
+          '…and ${selected.length - shown.length} more',
+          '…另有 ${selected.length - shown.length} 项',
+        ),
+    ];
+    return _confirm(
+      lines.join('\n'),
+      switch (op) {
+        'copy' =>
+          _text(context, 'Copy ${selected.length}', '复制 ${selected.length} 项'),
+        'move' =>
+          _text(context, 'Move ${selected.length}', '移动 ${selected.length} 项'),
+        'trash' => _label('bin'),
+        'restore' => _text(
+            context, 'Restore ${selected.length}', '恢复 ${selected.length} 项'),
+        _ => _label(op),
+      },
+    );
+  }
+
   Future<void> _batch(String op, List<_FileRow> selected,
       {String? target}) async {
     if (_busy ||
@@ -940,31 +1210,45 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
         !selected.every(_manageable)) {
       return;
     }
+    if (selected.map(_batchScopeKey).toSet().length != 1) {
+      _notice(_text(
+        context,
+        'Files from different workspaces or accounts cannot be processed in one batch.',
+        '不同工作区或账号的文件不能混在同一批处理。',
+      ));
+      return;
+    }
     final rev = _revision;
     final n = selected.length;
+    final callerPickedTarget = target != null;
     if (op == 'copy' || op == 'move') {
       if (target == null) {
         target = await _destination(op, selected);
-      } else {
-        final dir = target == _root ? _rootName : _relative(target);
-        if (!await _confirm(
-            _text(context, 'Move to $dir? Existing files are kept.',
-                '移动到 $dir？同名文件会保留。'),
-            _text(context, 'Move', '移动'))) {
-          return;
-        }
       }
       if (target == null || !_folders.contains(target)) return;
     }
     if (!mounted) return;
-    if (op == 'trash' &&
-        !await _confirm(
-            _text(
-                context,
-                'Move $n to Trash? You can restore them from File view.',
-                '将 $n 个文件移到回收站？可从文件视图恢复。'),
-            _label('bin'))) {
-      return;
+    if (n > 1) {
+      if (!await _confirmBatch(op, selected, target: target)) {
+        return;
+      }
+    } else if (op == 'trash') {
+      if (!await _confirm(
+          _text(
+              context,
+              'Move $n to Trash? You can restore them from File view.',
+              '将 $n 个文件移到回收站？可从文件视图恢复。'),
+          _label('bin'))) {
+        return;
+      }
+    } else if (op == 'move' && callerPickedTarget) {
+      final dir = target == _root ? _rootName : _relative(target!);
+      if (!await _confirm(
+          _text(context, 'Move to $dir? Existing files are kept.',
+              '移动到 $dir？同名文件会保留。'),
+          _text(context, 'Move', '移动'))) {
+        return;
+      }
     }
     if (!mounted || rev != _revision || _busy || !selected.every(_manageable)) {
       return;
@@ -1174,7 +1458,7 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
     if (!await _verify(rev, row) || !mounted) return;
     if (preview != null) _opened(row);
     await showModalBottomSheet<void>(
-        sheetAnimationStyle: MozeMotion.style(context),
+        sheetAnimationStyle: MozeMotion.sheetStyle(context),
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
@@ -1213,7 +1497,7 @@ class _WorkspaceFilesState extends State<_WorkspaceFiles> {
     var date = _fileDate;
     var sort = _fileSort;
     final applied = await showModalBottomSheet<bool>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       isScrollControlled: true,
       showDragHandle: true,

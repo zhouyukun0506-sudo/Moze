@@ -126,4 +126,35 @@ void main() {
     expect(find.text('VPS 网站托管'), findsOneWidget);
     expect(find.text('配置连接'), findsOneWidget);
   });
+
+  testWidgets('unconfigured VPS dialog starts empty with a neutral example',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (call.method == 'vpsConfig') {
+        return {
+          'config': {'configured': false, 'hasToken': false}
+        };
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+
+    await tester.pumpWidget(const MaterialApp(
+      locale: Locale('zh'),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: [Locale('en'), Locale('zh')],
+      home: VpsSitesPage(),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('配置连接'));
+    await tester.pumpAndSettle();
+
+    final fields = tester.widgetList<TextField>(find.byType(TextField)).toList();
+    expect(fields, hasLength(3));
+    expect(fields[0].controller?.text, isEmpty);
+    expect(fields[1].controller?.text, isEmpty);
+    expect(fields[0].decoration?.hintText, 'https://vps.example.invalid');
+    expect(find.textContaining('sslip'), findsNothing);
+  });
 }

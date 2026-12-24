@@ -1100,7 +1100,10 @@ it("forwards file chunks only from paired phones and preserves the smaller input
   });
   const proxy = createServer(createProxyHandler({
     harnessPort: HARNESS_PORT,
-    authenticate: (t) => (t === TOKEN ? { id: "d1", cloudDesktopAccess: true, browserControlAccess: false } : null),
+    authenticate: (t) => (t === TOKEN ? {
+      id: "d1", cloudDesktopAccess: true, browserControlAccess: false, desktopAccess: true, desktopExecAccess: true,
+      capabilitiesVersion: 2,
+    } : null),
     redeem: () => ({ error: "unused", code: "pairing_code_wrong" }),
     serverName: () => "File test",
     version: DESKTOP_VERSION,
@@ -1128,3 +1131,4 @@ it("forwards file chunks only from paired phones and preserves the smaller input
     for (const server of [proxy, desktop]) await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+

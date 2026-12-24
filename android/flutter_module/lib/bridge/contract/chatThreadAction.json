@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "moze://bridge/contract/chatThreadAction",
+  "title": "chatThreadAction",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action", "threadId"],
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": ["rename", "pin", "archive", "unarchive", "delete", "fork", "export"]
+    },
+    "threadId": { "type": "string", "minLength": 1 },
+    "botId": { "type": "string" },
+    "groupId": { "type": "string" },
+    "messageId": { "type": "string", "minLength": 1 },
+    "branchLeafId": { "type": "string", "minLength": 1 },
+    "latest": { "type": "boolean" },
+    "title": { "type": "string" },
+    "pinned": { "type": "boolean" },
+    "clientRequestId": { "type": "string", "minLength": 1 }
+  },
+  "x-moze-rules": {
+    "target": "at_least_one_of(botId, groupId)",
+    "fork": "messageId (or omitted latest=true fallback); messageId != threadId; branchLeafId != threadId"
+  }
+}

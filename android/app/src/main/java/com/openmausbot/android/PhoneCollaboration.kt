@@ -119,6 +119,10 @@ internal object PhoneCollaboration {
         if (active.isEmpty()) app.stopService(Intent(app, PhoneCollaborationService::class.java))
     }
 
+    @Synchronized fun pause(context: Context, id: String) {
+        if (PhoneSnapshotRows.identifier(id) != null) stop(context, id, false)
+    }
+
     @Synchronized fun revoke(context: Context, id: String) {
         if (PhoneSnapshotRows.identifier(id) != null) stop(context, id, true)
     }

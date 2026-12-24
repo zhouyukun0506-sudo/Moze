@@ -8,6 +8,7 @@ import type { MozeBoards } from "./moze-boards.ts";
 import { approvalModeFor } from "../shared/approval-mode.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { PairedNotices, pairedWatch } from "./moze-paired-notices.ts";
+import { RunRetryLedger, deriveTaskRunHistory, retryLedgerKey, type ArtifactProbe } from "./moze-task-runs.ts";
 import { MozeNotices } from "./moze-notices.ts";
 import { ownerOrAdmin } from "./request-auth.ts";
 import { redactSecretsInText, scrubHeldSecrets } from "./redact.ts";
@@ -18,6 +19,7 @@ import type { CouncilTextRunner, SuperBrainConfig } from "./super-brain/council.
 const id = z.string().regex(/^[\w-]{1,160}$/);
 const scope = { botId: id, projectId: id.optional() };
 const rev = z.number().int().nonnegative();
+const runRef = z.string().regex(/^[\w:.-]{1,200}$/);
 const fields = {
   text: z.string().trim().min(1).max(1400),
   kind: z.enum(["goal", "rule", "fact", "correction", "temporary"]),
@@ -60,10 +62,14 @@ const action = z.discriminatedUnion("action", [
     ref: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   z.object({ action: z.literal("taskPulse"), botId: id, threadId: id }).strict(),
   z.object({ action: z.literal("detail"), botId: id, threadId: id, noticeId: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-    historyRef: z.string().regex(/^[\w-]{43}$/).optional(), eventsBefore: id.optional(), before: id.optional() }).strict(),
+    historyRef: z.string().regex(/^[\w-]{43}$/).optional(), eventsBefore: id.optional(), before: id.optional(),
+    runId: runRef.optional() }).strict(),
   z.object({ action: z.literal("detailEvents"), botId: id, threadId: id, before: id.optional(), eventsBefore: id.optional(),
     cursor: id.optional(), limit: z.number().int().min(1).max(100).optional(),
-    noticeId: z.string().regex(/^[0-9a-f]{64}$/).optional(), historyRef: z.string().regex(/^[\w-]{43}$/).optional() }).strict(),
+    noticeId: z.string().regex(/^[0-9a-f]{64}$/).optional(), historyRef: z.string().regex(/^[\w-]{43}$/).optional(),
+    runId: runRef.optional() }).strict(),
+  z.object({ action: z.literal("retryRun"), botId: id, threadId: id, runId: runRef,
+    mode: z.enum(["reread", "step", "task"]), requestId: id.optional() }).strict(),
   z.object({ action: z.literal("notes"), ...scope }).strict(),
   z
     .object({
@@ -149,13 +155,18 @@ export class MozeWorkbench {
   private readonly paired: PairedNotices;
   private readonly projectionKey: Buffer;
   private readonly outboxFile: string;
+  private readonly artifactProbe?: ArtifactProbe;
+  private readonly retryLedger: RunRetryLedger;
   private flushing: Promise<void> | null = null;
-  constructor(directory: string, liveTurn: (threadId: string) => string | undefined = () => undefined, boards?: MozeBoards) {
+  constructor(directory: string, liveTurn: (threadId: string) => string | undefined = () => undefined, boards?: MozeBoards,
+    options: { artifactProbe?: ArtifactProbe } = {}) {
     this.projectionKey = createHmac("sha256", projectionSalt).update(directory).digest();
     this.drafts = new DraftHandoff(directory, boards);
     this.liveTurn = liveTurn;
     this.file = join(directory, "moze-workbench.json");
     this.outboxFile = join(directory, "moze-workbench.notify-outbox.json");
+    this.artifactProbe = options.artifactProbe;
+    this.retryLedger = new RunRetryLedger(directory);
     this.paired = new PairedNotices(this.file + ".paired-notices");
     try {
       this.data = state.parse(JSON.parse(readFileSync(this.file, "utf8")));
@@ -226,6 +237,10 @@ export class MozeWorkbench {
           args: {
             botId: entry.botId,
             threadId: entry.threadId,
+            // entry.key is sha256([botId, threadId, turnId]): the same stable
+            // notice id MozeNotices records, so the tapped banner resolves its
+            // exact run through the workbench notice lookup.
+            noticeId: entry.key,
             title: "Moze",
             body: entry.success ? "关注的任务已结束，点此查看结果。" : "关注的任务遇到问题，点此检查。",
           },
@@ -340,6 +355,70 @@ export class MozeWorkbench {
       lines.join("\n")
     );
   }
+  private runHistory(bot: { id: string }, t: TaskRecord, path: readonly Message[], peer: Peer, running: boolean,
+    turnId: string | undefined, windowIds?: ReadonlySet<string>, runId?: string) {
+    return deriveTaskRunHistory({
+      botId: bot.id, threadId: t.threadId, path, ...(windowIds ? { windowIds } : {}),
+      task: t, running, ...(turnId ? { liveTurnId: turnId } : {}), clean,
+      ...(this.artifactProbe ? { probe: this.artifactProbe } : {}),
+      fileRef: (message, ordinal, attachment) => createHmac("sha256", this.projectionKey)
+        .update(JSON.stringify([peer.origin, peer.device, bot.id, t.threadId, t.projectId, message.id, ordinal, attachment])).digest("hex"),
+      ...(runId ? { runId } : {}),
+      dispatchAllowed: peer.origin !== "companion",
+    });
+  }
+  private retryRun(store: Store, bot: Store["bots"][number], t: TaskRecord, path: Message[], peer: Peer,
+    a: { runId: string; mode: "reread" | "step" | "task"; requestId?: string },
+    ctx: { running: boolean; status: string; leaf?: string; turnId?: string;
+      task: { botId: string; threadId: string; leaf?: string; eligible: boolean } }) {
+    const handoff = this.drafts.snapshot(ctx.task, peer);
+    const run = this.runHistory(bot, t, path, peer, ctx.running, ctx.turnId, undefined, a.runId).runs.find((row) => row.id === a.runId);
+    if (!run) conflict("未找到本次运行记录，请刷新。", 404);
+    if (a.mode === "reread") {
+      return { mode: "reread", runId: a.runId, ...(a.requestId ? { requestId: a.requestId } : {}),
+        verified: run.resultVerifiable, run };
+    }
+    const retry = run.retry[a.mode];
+    if (!retry.enabled) {
+      const messages: Record<string, string> = {
+        running: "任务仍在执行，请先等待结束。",
+        not_failed: "这次运行没有可重试的失败。",
+        unverified: "无法核对已有结果，暂不提供重试。",
+        verify_side_effect: "有副作用的步骤结果尚未确认，请先重新读取结果核实。",
+        fix_permission: "请先恢复权限，再考虑重新执行。",
+        configure_model: "请先配置可用的模型，再考虑重新执行。",
+        quota_exhausted: "额度不足，请先处理额度或更换模型。",
+        file_moved: "原文件已移动或缺失，请先在文件页核对。",
+        superseded: "这次运行之后已有新的执行，请从最新一次继续。",
+        busy: "请等当前任务结束再修改。",
+        device_not_allowed: "请在运行所在设备上继续，或先重新读取结果。",
+        side_effect: "这次运行包含有副作用的步骤，请先核对结果，暂不自动重放。",
+      };
+      conflict(messages[retry.reason] ?? "暂不提供安全重试，请先重新读取结果。", 409);
+    }
+    let resume: { sendId: string; expectedActiveLeafId: string; expectedApprovalMode: "ask" | "full" } | undefined;
+    if (peer.origin !== "companion" && !handoff.draftHandoff?.unknown && !ctx.running && ctx.leaf &&
+        ctx.status !== "done" && ctx.status !== "waiting" && ctx.status !== "parked" && t.activity !== "no-signal") {
+      const current = store.projectBotForTask(bot.id, t.threadId);
+      const mode = current && approvalModeFor(current);
+      if (current && (mode === "full" || (mode === "ask" && !current.autoApprove && !current.alwaysAllow?.length))) {
+        const key = JSON.stringify([bot.id, t.threadId, ctx.leaf]);
+        resume = {
+          sendId: "moze_" + createHash("sha256").update(key).digest("hex"),
+          expectedActiveLeafId: ctx.leaf,
+          expectedApprovalMode: mode,
+        };
+      }
+    }
+    if (!resume) conflict("当前对话无法安全开始新的执行，请打开原对话。", 409);
+    const key = retryLedgerKey({
+      botId: bot.id, threadId: t.threadId, runId: a.runId, mode: a.mode,
+      leaf: resume.expectedActiveLeafId, approvalMode: resume.expectedApprovalMode,
+    });
+    const accepted = this.retryLedger.accept(key);
+    return { accepted: true, duplicate: accepted.duplicate, mode: a.mode, runId: a.runId,
+      ...(a.requestId ? { requestId: a.requestId } : {}), continue: resume, run };
+  }
   run(store: Store, busy: (botId: string, threadId: string) => boolean, raw: unknown, peer: Peer = { origin: "local" }) {
     const parsed = action.safeParse(raw);
     if (!parsed.success) conflict("Invalid workspace request", 400);
@@ -416,7 +495,7 @@ export class MozeWorkbench {
         peer.origin, peer.device, bot.id, t.threadId, t.projectId, t.updatedAt, t.activity, running, running ? this.liveTurn(t.threadId) : null,
         this.drafts.stamp({botId:bot.id,threadId:t.threadId}), revision])).digest("hex");
       if (a.action === "taskPulse") return { pulse:pulse(), now:Date.now() };
-      if (a.action === "detail" || a.action === "detailEvents" || a.action === "noteSource" || a.action === "draftPropose" || a.action === "draftDecision" || a.action === "draftReconcile" || a.action === "draftAbandon") {
+      if (a.action === "detail" || a.action === "detailEvents" || a.action === "retryRun" || a.action === "noteSource" || a.action === "draftPropose" || a.action === "draftDecision" || a.action === "draftReconcile" || a.action === "draftAbandon") {
         const path = store.activePath(a.threadId);
         const last = path.slice(-100);
         const noteRef = (message: string, text: string) => createHmac("sha256",this.projectionKey)
@@ -441,16 +520,38 @@ export class MozeWorkbench {
         const leaf = last.at(-1)?.id;
         const task = { botId: bot.id, threadId: t.threadId, leaf,
           eligible: !running && ["idle", "stopped", "failed", "done"].includes(status) };
+        if (a.action === "retryRun") {
+          return this.retryRun(store, bot, t, path, peer, a, { running, status, leaf, turnId, task });
+        }
         if (a.action !== "detail" && a.action !== "detailEvents") return this.drafts.handle(task, peer, a);
         const handoff = this.drafts.snapshot(task, peer);
-        let noticeTurn;
+        let noticeTurn: { id: string; turnId?: string; message: string | null; at: number | null;
+          success: boolean; text: string } | null = null;
         if (a.noticeId) {
           const matches = peer.origin === "companion" ? this.paired.matchTurn(store, peer, a, a.noticeId)
             : this.notices.matchTurn(a.botId, a.threadId, a.noticeId);
-          const terminal = matches && path.findLast(m => m.kind === "text" && m.role === "bot" &&
-            m.turnId && m.turnSucceeded !== undefined && matches(m.turnId,m.turnSucceeded));
-          noticeTurn = terminal ? { id:a.noticeId, message:terminal.id, at:terminal.at,
-            success:terminal.turnSucceeded, text:clean(terminal.text ?? "").slice(0,600) } : null;
+          // Resolve the exact recorded turn from any persisted line carrying its
+          // turnId. The terminal text is optional; an earlier run still maps to
+          // its own turn rather than the conversation's newest result.
+          let matchedTurn: string | undefined;
+          let matchedSuccess = false;
+          if (matches) {
+            const seenTurns = new Set<string>();
+            for (let i = path.length - 1; i >= 0; i -= 1) {
+              const message = path[i]!;
+              if (!message.turnId || seenTurns.has(message.turnId)) continue;
+              seenTurns.add(message.turnId);
+              if (matches(message.turnId, true)) { matchedTurn = message.turnId; matchedSuccess = true; break; }
+              if (matches(message.turnId, false)) { matchedTurn = message.turnId; matchedSuccess = false; break; }
+            }
+          }
+          if (matchedTurn) {
+            const terminal = path.findLast((m) => m.kind === "text" && m.role === "bot" && m.turnId === matchedTurn &&
+              m.turnSucceeded !== undefined);
+            noticeTurn = { id: a.noticeId, turnId: matchedTurn, message: terminal?.id ?? null,
+              at: terminal?.at ?? null, success: matchedSuccess,
+              text: terminal ? clean(terminal.text ?? "").slice(0,600) : "" };
+          }
         }
         let resume: { sendId: string; expectedActiveLeafId: string; expectedApprovalMode: "ask" | "full" } | undefined;
         if (peer.origin !== "companion" && !handoff.draftHandoff?.unknown && !running && leaf && status !== "done" && status !== "waiting" && status !== "parked" && t.activity !== "no-signal") {
@@ -504,11 +605,16 @@ export class MozeWorkbench {
                 .update(JSON.stringify([peer.origin,peer.device,bot.id,t.threadId,t.projectId,m.id,index,f])).digest("hex")
             })),
         });
+        const runHistory = this.runHistory(bot, t, path, peer, running, turnId,
+          new Set(window.map((m) => m.id)), a.runId ?? noticeTurn?.turnId);
         return {
           revision,
           ...handoff,
           pulse: pulse(),
           ...(a.noticeId ? { noticeTurn } : {}),
+          runs: runHistory.runs,
+          runsEarlier: runHistory.runsEarlier,
+          ...(runHistory.runTarget ? { runTarget: runHistory.runTarget } : {}),
           ...(peer.origin === "companion" ? this.paired.controls(store, peer, a) : {
             watched: this.watched(bot.id, t.threadId),
             canWatch: process.env.OMB_ANDROID_APP === "1" && !!process.env.OMB_ANDROID_BRIDGE_FILE,
@@ -605,7 +711,8 @@ export function workbenchRoutes(
     res.setHeader("Cache-Control", "private, no-store");
     const body = await readBody(req, 16384);
     try {
-      if (!["list", "notes", "detail", "detailEvents", "history", "reviewPulse", "taskPulse", "noteSource"].includes(body?.action)) beforeWrite();
+      const readOnlyRetry = body?.action === "retryRun" && body?.mode === "reread";
+      if (!readOnlyRetry && !["list", "notes", "detail", "detailEvents", "history", "reviewPulse", "taskPulse", "noteSource"].includes(body?.action)) beforeWrite();
       return json(res, 200, workbench.run(store, busy, body, draftPeer(auth, req)));
     } catch (error) {
       const status = (error as { status?: number }).status;

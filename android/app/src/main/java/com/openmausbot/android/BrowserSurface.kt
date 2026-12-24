@@ -78,6 +78,8 @@ internal class BrowserSurface(
     val view = BrowserPaneView(host)
     private val prefs = host.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val tabs = ArrayList<BrowserTab>()
+    /** Tabs currently showing offline IUI HTML cards (sandboxed client, no page bridge). */
+    private val sandboxTabs = HashSet<String>()
     private val visibleTabIds = ArrayList<String>()
     private var nextTabNumber = 1
     private var activeTabId: String? = null
@@ -154,9 +156,28 @@ internal class BrowserSurface(
         val tab = activeTab() ?: newTab() ?: return false
         tab.title = title?.takeIf { it.isNotBlank() } ?: "Interactive view"
         tab.url = IuiHtmlSandbox.ORIGIN
+        tab.error = null
+        sandboxTabs.add(tab.id)
+        // A card must not keep the normal browser page bridge; IuiHtmlSandbox
+        // installs the sandbox client and offline settings in loadInto().
+        try {
+            tab.webView.removeJavascriptInterface(PAGE_BRIDGE_NAME)
+        } catch (_: Throwable) {
+        }
         IuiHtmlSandbox.loadInto(tab.webView, tab.title ?: "Interactive view", html)
         notify(true)
         return true
+    }
+
+    /** Restores the normal browser client/settings after an offline HTML card. */
+    private fun restoreBrowserSurface(tab: BrowserTab) {
+        if (!sandboxTabs.remove(tab.id)) return
+        applySettings(tab.webView)
+        attachClients(tab)
+        try {
+            tab.webView.addJavascriptInterface(PageBridge(), PAGE_BRIDGE_NAME)
+        } catch (_: Throwable) {
+        }
     }
 
     fun newTab(url: String? = null): BrowserTab? {
@@ -326,6 +347,7 @@ internal class BrowserSurface(
             setError(tab, "address", "blocked", refusal, url)
             return
         }
+        restoreBrowserSurface(tab)
         tab.url = url
         tab.title = null
         tab.loading = true
@@ -805,6 +827,8 @@ internal class BrowserSurface(
             databaseEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            blockNetworkImage = false
+            blockNetworkLoads = false
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             mediaPlaybackRequiresUserGesture = true
@@ -1029,6 +1053,7 @@ internal class BrowserSurface(
         @android.webkit.JavascriptInterface
         fun openInCurrentTab(url: String?): Boolean {
             val normalized = BrowserPolicy.normalize(url.orEmpty()) ?: return false
+            if (BrowserPolicy.refusal(Uri.parse(normalized), BrowserBridge.ownPorts()) != null) return false
             host.runOnUiThread { load(normalized) }
             return true
         }
@@ -1055,6 +1080,7 @@ internal class BrowserSurface(
         destroyed = true
         for (tab in tabs) destroyWebView(tab)
         tabs.clear()
+        sandboxTabs.clear()
         visibleTabIds.clear()
         activeTabId = null
         try {

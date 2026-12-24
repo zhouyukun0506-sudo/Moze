@@ -1,6 +1,6 @@
 // Provider instance registry — port of upstream's ProviderInstanceRegistryLive behavior, minus Effect.
 import { findCliCandidates } from "../env-path.ts";
-import { installNpmEngine, npmAvailable, serverInstallFor, standaloneLookupPath } from "../engine-install.ts";
+import { installNpmEngine, npmAvailable, npmRegistryForPublicInstall, serverInstallFor, standaloneLookupPath } from "../engine-install.ts";
 import { installStandaloneEngine, isAppStandaloneCopy, type StandaloneInstalled } from "../engine-standalone.ts";
 import { pinnedNpmVersion } from "../engine-versions.ts";
 import { withBotMemoryCap } from "../bot-memory-cap.ts";
@@ -488,7 +488,11 @@ export class ProviderRegistry {
         return (await this.appCopyAdvice(instanceId, driver, installed)) ?? true;
       }
       if (!server?.package) return false;
-      await installNpmEngine(server.package, { baseDir: this.enginesBaseDir, cli: cliDefaultOf(driver), version: driver ? pinnedNpmVersion(driver.driverKind) : undefined });
+      // Kimi's postinstall takes over PATH entries; Moze's copy lives in its own prefix and must not touch other installs.
+      const isKimi = driver?.driverKind === "kimiAgent";
+      const registry = await npmRegistryForPublicInstall(server.package, this.enginesBaseDir);
+      await installNpmEngine(server.package, { baseDir: this.enginesBaseDir, cli: cliDefaultOf(driver), version: driver ? pinnedNpmVersion(driver.driverKind) : undefined,
+        ...(isKimi ? { ignoreScripts: true } : {}), ...(registry ? { env: { ...process.env, npm_config_registry: registry } } : {}) });
       return true;
     } finally {
       this.forgetSnapshots();

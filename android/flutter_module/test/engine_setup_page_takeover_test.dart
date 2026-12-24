@@ -38,16 +38,15 @@ void main() {
         };
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(cli, (call) async {
-      expect(call.method, 'engineSetup');
-      final args = Map<String, Object?>.from(call.arguments as Map);
-      cliCalls.add(args);
-      final action = args['action'] as String;
-      if (action == 'probe') return {'ok': true};
-      if (action == 'cancel' || action == 'signOut') return {'ok': true};
-      return onSetup(action, args['flowId'] as String?);
-    });
     messenger.setMockMethodCallHandler(app, (call) async {
+      if (call.method == 'engineSetup') {
+        final args = Map<String, Object?>.from(call.arguments as Map);
+        cliCalls.add(args);
+        final action = args['action'] as String;
+        if (action == 'probe') return {'ok': true};
+        if (action == 'cancel' || action == 'signOut') return {'ok': true};
+        return onSetup(action, args['flowId'] as String?);
+      }
       appCalls.add(call.method);
       if (call.method == 'getAiSettings') {
         return {

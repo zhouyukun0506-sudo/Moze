@@ -153,6 +153,78 @@ const _directApps = <String, (String, String, String, IconData)>{
 };
 typedef _AppField = (String, String, bool, bool);
 
+bool _isChineseUi(BuildContext context) => Localizations.localeOf(context)
+    .languageCode
+    .toLowerCase()
+    .startsWith('zh');
+
+String _localizedAppCategory(BuildContext context, String raw) {
+  if (!_isChineseUi(context)) return raw;
+  return switch (raw.trim().toLowerCase()) {
+    'communication' => '沟通',
+    'developer tools' || 'developer tool' || 'developer' => '开发者工具',
+    'productivity' => '效率',
+    'files' || 'file storage' || 'storage' => '文件',
+    'analytics' => '分析',
+    'social' || 'social media' => '社交',
+    'automation' => '自动化',
+    'sales and crm' || 'sales & crm' || 'sales' || 'crm' => '销售与客户管理',
+    'design' => '设计',
+    'finance' || 'payments' => '财务',
+    'marketing' => '营销',
+    'project management' => '项目管理',
+    'customer support' || 'support' => '客户支持',
+    'ecommerce' || 'e-commerce' => '电商',
+    'hr' || 'human resources' => '人力资源',
+    'ai' || 'artificial intelligence' => '人工智能',
+    'advertising' => '广告',
+    'education' => '教育',
+    'legal' => '法务',
+    'security' => '安全',
+    'travel' => '旅行',
+    'media' => '媒体',
+    _ => raw,
+  };
+}
+
+String _localizedAppBlurb(BuildContext context, String slug, String raw) {
+  if (!_isChineseUi(context)) return raw;
+  final known = switch (slug.trim().toLowerCase()) {
+    'slack' => '在频道发布动态并读取消息',
+    'github' => '议题、拉取请求与代码',
+    'gmail' => '读取和发送邮件',
+    'googlecalendar' => '读取和创建日程',
+    'googlesheets' => '读取和更新表格',
+    'googledocs' => '读取和编辑文档',
+    'googledrive' => '浏览和管理文件',
+    'notion' => '页面与数据库',
+    'linear' => '议题与项目跟踪',
+    'sentry' => '错误与告警',
+    'posthog' => '分析、功能开关与实验',
+    'discord' => '消息与频道',
+    'twitter' => '在 X 上发布和阅读',
+    'reddit' => '浏览和发帖',
+    'zapier' => '连接 9,000+ 款应用',
+    'hubspot' => '搜索与更新 CRM',
+    'salesforce' => 'CRM 记录与报表',
+    'jira' => '议题与迭代',
+    'asana' => '任务与项目',
+    'trello' => '看板与卡片',
+    'dropbox' => '文件与文件夹',
+    'airtable' => '数据表与记录',
+    'figma' => '文件与评论',
+    'stripe' => '支付与客户',
+    _ => null,
+  };
+  if (known != null) return known;
+  final fallback = raw.trim();
+  if (fallback.isEmpty ||
+      fallback == 'Connect this app so your bot can continue') {
+    return '连接此应用后即可让助手继续处理';
+  }
+  return fallback;
+}
+
 /// Uses the design system row/group components, not a browser or DOM view.
 class ConnectedAppsPage extends StatefulWidget {
   const ConnectedAppsPage({super.key});
@@ -326,7 +398,7 @@ class _ConnectedAppsPageState extends State<ConnectedAppsPage>
       .toList();
   void push(Widget child) {
     unawaited(Navigator.of(context)
-        .push<void>(MaterialPageRoute(builder: (_) => child))
+        .push<void>(MozePageRoute(builder: (_) => child))
         .then((_) {
       if (mounted) unawaited(_load());
     }));
@@ -348,7 +420,9 @@ class _ConnectedAppsPageState extends State<ConnectedAppsPage>
       return (!_connected || _appConnected(_appMap(inventory[slug]))) &&
           (_category.isEmpty ||
               _appStrings(a['categories']).contains(_category)) &&
-          matches('$slug ${a['label']} ${a['blurb']}');
+          matches('$slug ${a['label']} ${a['blurb']} '
+              '${_localizedAppBlurb(context, slug, _appText(a['blurb']))} '
+              '${_appStrings(a['categories']).map((c) => _localizedAppCategory(context, c)).join(' ')}');
     }).toList();
     final hosted = _hostedApps.entries
         .where((e) =>
@@ -448,7 +522,7 @@ class _ConnectedAppsPageState extends State<ConnectedAppsPage>
                       onSelected: (_) => setState(() => _category = '')),
                   for (final category in categories)
                     ChoiceChip(
-                        label: Text(category),
+                        label: Text(_localizedAppCategory(context, category)),
                         selected: _category == category,
                         onSelected: (_) =>
                             setState(() => _category = category)),
@@ -604,7 +678,8 @@ class _ConnectedAppsPageState extends State<ConnectedAppsPage>
             ? l('Connected', '已连接')
             : _appPending(status)
                 ? l('Waiting for authorization', '等待授权')
-                : _appText(card['blurb']),
+                : _localizedAppBlurb(
+                    context, slug, _appText(card['blurb'])),
         onTap: () => push(_CatalogAppPage(
             card: card,
             configured: configured,
@@ -985,7 +1060,7 @@ class _CatalogAppPageState extends _ConnectionState<_CatalogAppPage> {
     final available = _appRows(status['accounts'])
         .where((a) => _appText(a['status']).toUpperCase() == 'ACTIVE')
         .toList();
-    await Navigator.of(context).push<void>(MaterialPageRoute(
+    await Navigator.of(context).push<void>(MozePageRoute(
         builder: (_) => _AppAccessPage(
             slug: slug,
             label: label,
@@ -999,7 +1074,8 @@ class _CatalogAppPageState extends _ConnectionState<_CatalogAppPage> {
 
   @override
   Widget build(BuildContext context) => frame(label.isEmpty ? slug : label, [
-        Text(_appText(widget.card['blurb'])),
+        Text(_localizedAppBlurb(
+            context, slug, _appText(widget.card['blurb']))),
         const SizedBox(height: 12),
         MozeSectionHeader(l('Accounts', '已关联账号')),
         group([
@@ -1022,7 +1098,7 @@ class _CatalogAppPageState extends _ConnectionState<_CatalogAppPage> {
           if (!_configured && widget.card['noAuth'] != true) ...[
             row(l('Set up Composio', '配置 Composio'), Icons.key_outlined,
                 () async {
-              await Navigator.of(context).push<void>(MaterialPageRoute(
+              await Navigator.of(context).push<void>(MozePageRoute(
                   builder: (_) => const _ConnectionKeyPage(
                       service: 'composio', label: 'Composio')));
               if (mounted) await refresh();
@@ -1803,7 +1879,7 @@ class _McpPageState extends _ConnectionState<_McpPage> {
               row(
                   l('Assistant access', '助手访问权限'),
                   Icons.admin_panel_settings_outlined,
-                  () => Navigator.of(context).push<void>(MaterialPageRoute(
+                  () => Navigator.of(context).push<void>(MozePageRoute(
                       builder: (_) => _AppAccessPage(
                           slug: name, label: hosted?.$1 ?? name, mcp: true)))),
               row(l('Remove server', '移除服务器'), Icons.delete_outline, drop),
@@ -1978,7 +2054,7 @@ class _ProviderPageState extends _ConnectionState<_ProviderPage> {
       return;
     }
     await Navigator.of(context)
-        .push<void>(MaterialPageRoute(builder: (_) => _McpPage(initial: item)));
+        .push<void>(MozePageRoute(builder: (_) => _McpPage(initial: item)));
     if (mounted) await refresh();
   }
 
@@ -2023,7 +2099,7 @@ class _ProviderPageState extends _ConnectionState<_ProviderPage> {
             row(
                 l('Assistant access', '助手访问权限'),
                 Icons.admin_panel_settings_outlined,
-                () => Navigator.of(context).push<void>(MaterialPageRoute(
+                () => Navigator.of(context).push<void>(MozePageRoute(
                     builder: (_) => _AppAccessPage(
                         slug: 'email',
                         label: l('Email', '邮箱'),
@@ -2034,7 +2110,7 @@ class _ProviderPageState extends _ConnectionState<_ProviderPage> {
           if (state == 'signing-in' && status['code'] is String)
             Padding(
                 padding: const EdgeInsets.all(12),
-                child: SelectableText(_appText(status['code']),
+                child: MozeSelectableText(_appText(status['code']),
                     key: const ValueKey('github-device-code'))),
           if (state == 'signing-in')
             row(
@@ -2107,7 +2183,7 @@ class _ProviderPageState extends _ConnectionState<_ProviderPage> {
             row(
                 l('Assistant access', '助手访问权限'),
                 Icons.admin_panel_settings_outlined,
-                () => Navigator.of(context).push<void>(MaterialPageRoute(
+                () => Navigator.of(context).push<void>(MozePageRoute(
                     builder: (_) => const _AppAccessPage(
                         slug: 'postiz', label: 'Postiz', mcp: true)))),
           if (state == 'connected' ||

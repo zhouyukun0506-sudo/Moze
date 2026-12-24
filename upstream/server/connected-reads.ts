@@ -36,6 +36,8 @@ export interface EmailHeader {
   threadId: string;
   at: number;
   from: string;
+  to?: string;
+  cc?: string;
   subject: string;
   preview: string;
   app?: MailApp;
@@ -266,6 +268,8 @@ function emailHeader(raw: unknown): EmailHeader | null {
     threadId: typeof item.threadId === "string" && item.threadId ? item.threadId : id,
     at: sentAt(item),
     from: senderOf(item),
+    ...(headerValue(item, "to") ? { to: headerValue(item, "to")! } : {}),
+    ...(headerValue(item, "cc") ? { cc: headerValue(item, "cc")! } : {}),
     subject: flat(item.subject ?? preview?.subject ?? headerValue(item, "subject")),
     preview: flat(preview?.body ?? item.snippet ?? item.messageText).slice(0, PREVIEW_MAX),
   };
@@ -318,6 +322,24 @@ function outlookSender(item: Record<string, unknown>): string {
   return name && address && name.toLowerCase() !== address.toLowerCase() ? `${name} <${address}>` : address;
 }
 
+/** Recipients from a raw header string or Outlook's `{ emailAddress }` rows. */
+function recipientList(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim()) return flat(value);
+  if (!Array.isArray(value)) return undefined;
+  const rows = value.flatMap((raw) => {
+    const row = record(raw);
+    if (!row) return [];
+    const emailAddress = record(row.emailAddress);
+    const email = typeof emailAddress?.address === "string"
+      ? emailAddress.address.trim()
+      : typeof row.address === "string" ? row.address.trim() : "";
+    if (!email) return [];
+    const name = flat(emailAddress?.name ?? row.name);
+    return [name && name.toLowerCase() !== email.toLowerCase() ? `${name} <${email}>` : email];
+  });
+  return rows.length ? rows.join(", ") : undefined;
+}
+
 function outlookReceivedAt(item: Record<string, unknown>): number {
   const at = typeof item.receivedDateTime === "string" ? Date.parse(item.receivedDateTime) : Number.NaN;
   return Number.isFinite(at) ? at : 0;
@@ -332,6 +354,8 @@ function outlookHeader(raw: unknown): EmailHeader | null {
     threadId,
     at: outlookReceivedAt(item),
     from: outlookSender(item),
+    ...(recipientList(item.toRecipients) ? { to: recipientList(item.toRecipients)! } : {}),
+    ...(recipientList(item.ccRecipients) ? { cc: recipientList(item.ccRecipients)! } : {}),
     subject: flat(item.subject),
     preview: flat(item.bodyPreview).slice(0, PREVIEW_MAX),
     app: "outlook",
@@ -438,6 +462,8 @@ export interface ReadSession {
   /** Null only when Gmail says the message is gone. */
   message(messageId: string): Promise<EmailHeader | null>;
   thread(threadId: string): Promise<ThreadMessage[]>;
+  /** Headers in one bound thread, pinned to one selected mail account. */
+  threadMessages?(app: MailApp, threadId: string): Promise<EmailHeader[]>;
   /** The connected Gmail account's own address. */
   address(): Promise<string>;
   /** Outlook's inbox since `sinceMs`, newest first, at most `limit`, without bodies. */
@@ -617,6 +643,27 @@ export function createConnectedReads(deps: ConnectedReadDeps): Omit<ConnectedRea
       async thread(threadId) {
         const data = await call(GMAIL_THREAD_TOOL, { user_id: "me", thread_id: threadId });
         return parsed("gmail", () => threadFromData(data));
+      },
+      async threadMessages(app, threadId) {
+        const pin: AccountPin = {};
+        if (app === "outlook") {
+          const escaped = threadId.replace(/'/g, "''");
+          const data = await call(OUTLOOK_LIST_TOOL, {
+            user_id: "me",
+            filter: `conversationId eq '${escaped}'`,
+            top: 20,
+            select: [
+              "id", "subject", "from", "toRecipients", "ccRecipients",
+              "receivedDateTime", "bodyPreview", "conversationId", "webLink",
+            ],
+          }, { pin });
+          return parsed("outlook", () => outlookMessagesFromData(data));
+        }
+        const data = await call(GMAIL_THREAD_TOOL, {
+          user_id: "me",
+          thread_id: threadId,
+        }, { pin });
+        return parsed("gmail", () => emailsFromData(data));
       },
       async address() {
         const data = await call(GMAIL_PROFILE_TOOL, { user_id: "me" });

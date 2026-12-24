@@ -16,6 +16,7 @@ import com.openmausbot.android.HarnessPhase
 import com.openmausbot.android.VirtualScreenAction
 import com.openmausbot.android.HarnessService
 import com.openmausbot.android.MainActivity
+import com.openmausbot.android.NotificationHelper
 import com.openmausbot.android.SettingsActivity
 import com.openmausbot.android.SurfacesActivity
 import com.openmausbot.android.app.AppShellActivity
@@ -28,6 +29,7 @@ import com.openmausbot.android.core.ui.ShellAppearance
 import com.openmausbot.android.core.ui.ShellLocale
 import com.openmausbot.android.feature.chat.NativeChatEntry
 import com.openmausbot.android.feature.chat.ChatApi
+import com.openmausbot.android.feature.chat.ChatApiException
 import com.openmausbot.android.feature.chat.ChatFiles
 import com.openmausbot.android.feature.home.HomeSearch
 import com.openmausbot.android.feature.home.NewBotApi
@@ -62,7 +64,6 @@ import org.json.JSONArray
 
 /** Flutter Material 3 owns the app's first-party shell; Android keeps the runtime and OS integrations. */
 open class FlutterHomeActivity : FlutterActivity() {
-    private var pendingPage: MethodChannel.Result? = null
     private val isPage get() = this is FlutterPageActivity
 
 
@@ -130,6 +131,9 @@ open class FlutterHomeActivity : FlutterActivity() {
     }
 
     @Volatile private var resumedHere = false
+    private val launchQueue = MozeLaunchQueue()
+    @Volatile private var dartReady = false
+    private var launchEventSeeded = false
 
     internal fun isWorkspaceVisit501(epoch: Long): Boolean =
         !workspaceSwitching.get() && workspaceEpoch.get() == epoch && !isFinishing && !isDestroyed
@@ -181,10 +185,31 @@ open class FlutterHomeActivity : FlutterActivity() {
             }, "moze-local-llm-autostart").apply { isDaemon = true }.start()
         }
         if (ShellIntentRouter.isShare(intent)) {
-            val fallback = Intent(intent).setClass(this, MainActivity::class.java)
-                .putExtra(AppFlags.EXTRA_WEB_FALLBACK, true)
-            startActivity(fallback)
-            finish()
+            // Moze 0.7.0: share lands in the native Flutter session as a draft,
+            // never redirected to the legacy WebView fallback.
+            MozeV070Bridge.onShareIntent(this, intent)
+        }
+    }
+
+    /**
+     * singleTask re-delivery: a notification/deep-link tap while the Flutter
+     * shell is alive arrives here. setIntent() makes the new launch readable,
+     * the event is staged for Flutter, and pushed to the running engine when
+     * Dart has already asked for a launch target.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isPage) return
+        if (ShellIntentRouter.isShare(intent)) {
+            MozeV070Bridge.onShareIntent(this, intent)
+            return
+        }
+        val event = publishLaunchEvent(intent) ?: return
+        if (dartReady) {
+            runOnUiThread {
+                channel?.invokeMethod("launchTargetChanged", event.payload)
+            }
         }
     }
 
@@ -222,6 +247,16 @@ open class FlutterHomeActivity : FlutterActivity() {
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).also { methodChannel ->
             methodChannel.setMethodCallHandler(::handleMethodCall)
         }
+        MozeV070Bridge.attach(this)
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "$CHANNEL/v070-events")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                    MozeV070Bridge.onEventListen(events)
+                }
+                override fun onCancel(arguments: Any?) {
+                    MozeV070Bridge.onEventCancel()
+                }
+            })
         boardChannel = MozeBoardChannel(this, flutterEngine.dartExecutor.binaryMessenger)
         // Settings → Tools and data → Terminal & CLI. Android-only by design
         // (no macOS counterpart), so it has its own channel instead of adding
@@ -324,7 +359,13 @@ open class FlutterHomeActivity : FlutterActivity() {
             })
     }
 
+    override fun onStop() {
+        MozeV070Bridge.onHostBackground(this)
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        MozeV070Bridge.shutdown(this)
         PhoneCollaboration.unbind(this)
         PhoneSharePhotos.release(this)
         runCatching { unregisterReceiver(virtualScreenReceiver) }
@@ -332,7 +373,6 @@ open class FlutterHomeActivity : FlutterActivity() {
         desktopUpload.cancel()
         desktopPicker = null
         pendingLocalModelImport = null
-        pendingPage = null
         channel?.setMethodCallHandler(null)
         workspaceSettingsChannel?.setMethodCallHandler(null)
         boardChannel?.close()
@@ -376,6 +416,7 @@ open class FlutterHomeActivity : FlutterActivity() {
     @Deprecated("The document picker returns through this compatibility callback")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (MozeV070Bridge.onRequestPermissionsResult(this, requestCode, grantResults)) return
         if (requestCode == REQUEST_CAMERA_PERMISSION) {
             pendingCameraPermission?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
             pendingCameraPermission = null
@@ -415,13 +456,8 @@ open class FlutterHomeActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (MozeV070Bridge.onActivityResult(this, requestCode, resultCode, data)) return
         if (PhoneSharePhotos.onResult(this, requestCode, resultCode, data)) return
-        if (requestCode == REQUEST_PAGE) {
-            val pending = pendingPage
-            pendingPage = null
-            pending?.success(true)
-            return
-        }
         if (pairingQrScanner?.onActivityResult(requestCode, resultCode, data) == true) return
         if (workspaceSettings.onActivityResult(requestCode, resultCode, data)) return
         if (cliTerminalChannel?.onActivityResult(requestCode, resultCode, data) == true) return
@@ -576,7 +612,16 @@ open class FlutterHomeActivity : FlutterActivity() {
         }
         lifecycleScope.launch {
             try {
-                val uploaded = uploadChatAttachments(uris, checkNotNull(workspace), gallery = source == "photos")
+                val uploaded = uploadChatAttachments(
+                    uris,
+                    checkNotNull(workspace),
+                    gallery = source == "photos",
+                    origin = when (source) {
+                        "camera" -> "camera"
+                        "photos" -> "attachment"
+                        else -> "attachment"
+                    },
+                )
                 requireAttachmentWorkspace(workspace)
                 result.success(uploaded)
             } catch (t: Throwable) {
@@ -612,34 +657,64 @@ open class FlutterHomeActivity : FlutterActivity() {
     }
 
     internal suspend fun uploadChatCameraPhoto(file: File, workspace: Map<String, Any?>): Map<String, Any> =
-        uploadChatAttachments(listOf(cameraUri(file)), workspace).single().also {
+        uploadChatAttachments(listOf(cameraUri(file)), workspace, origin = "camera").single().also {
             requireAttachmentWorkspace(workspace)
         }
 
     private suspend fun uploadChatAttachments(
-        uris: List<Uri>, workspace: Map<String, Any?>, gallery: Boolean = false,
+        uris: List<Uri>,
+        workspace: Map<String, Any?>,
+        gallery: Boolean = false,
+        origin: String = "attachment",
     ): List<Map<String, Any>> =
         withContext(Dispatchers.IO) {
             requireAttachmentWorkspace(workspace)
             val route = workspace["id"]?.let { "mac:$it" } ?: "local"
             val api = ChatApi(this@FlutterHomeActivity, expectedChatWorkspace = route)
-            uris.map { uri ->
+            val staged = uris.map { uri ->
                 requireAttachmentWorkspace(workspace)
                 val picked = (if (gallery) ChatFiles.readPhoto(this@FlutterHomeActivity, uri)
                     else ChatFiles.read(this@FlutterHomeActivity, uri))
                     ?: throw java.io.IOException("Could not read the selected file")
                 requireAttachmentWorkspace(workspace)
-                val remote = if (picked.image) api.uploadImage(picked.bytes, picked.mime, picked.name)
-                else api.uploadFile(picked.bytes, picked.mime, picked.name)
-                requireAttachmentWorkspace(workspace)
-                mapOf(
-                    "id" to UUID.randomUUID().toString(),
-                    "kind" to if (picked.image) "image" else "file",
-                    "name" to remote.name,
-                    "mime" to remote.mime,
-                    "path" to remote.path,
-                    "size" to remote.bytes,
-                )
+                val local = MozeV070Intake.stageBytes(
+                    this@FlutterHomeActivity,
+                    picked.name,
+                    picked.mime,
+                    picked.bytes,
+                    uri.toString(),
+                ) ?: throw java.io.IOException("Could not keep a local copy of the selected file")
+                picked to local
+            }
+            try {
+                staged.map { (picked, local) ->
+                    requireAttachmentWorkspace(workspace)
+                    val remote = if (picked.image) api.uploadImage(picked.bytes, picked.mime, picked.name)
+                    else api.uploadFile(picked.bytes, picked.mime, picked.name)
+                    requireAttachmentWorkspace(workspace)
+                    mapOf(
+                        "id" to UUID.randomUUID().toString(),
+                        "kind" to if (picked.image) "image" else "file",
+                        "name" to remote.name,
+                        "mime" to remote.mime,
+                        "path" to remote.path,
+                        "size" to remote.bytes,
+                        "localPath" to (local["path"] as? String ?: ""),
+                        "sha256" to (local["sha256"] as? String ?: ""),
+                        "bytes" to picked.bytes.size.toLong(),
+                    )
+                }
+            } catch (t: Throwable) {
+                val files = staged.map { it.second }
+                if (files.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        MozeV070Bridge.emitEvent(mapOf(
+                            "type" to "share",
+                            "event" to MozeV070Intake.localIntakeEvent(files, origin),
+                        ))
+                    }
+                }
+                throw t
             }
         }
 
@@ -701,24 +776,21 @@ open class FlutterHomeActivity : FlutterActivity() {
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "v070TakePendingShare", "v070AckShare", "v070PickFiles", "v070ContentAnalyze", "v070PickDirectory", "v070WatchSnapshot", "v070WatchOpen", "v070WatchRelease", "v070CalendarStatus", "v070RequestCalendarPermission", "v070ListCalendars", "v070ReadCalendar", "v070WriteCalendarEvent", "v070FollowUpMail", "v070DelegateList", "v070DelegateFetch", "v070DelegatePrepDoc", "v070DelegateVerify", "v070ComputerCapabilities", "v070FileAction", "v070SpeechPermission", "v070SpeechStart", "v070SpeechStop", "v070Speak", "v070StopSpeaking", "v070SyncReminders", "v070ReminderPermission" -> MozeV070Bridge.handle(this, call, result)
             "getFlutterWindow" -> result.success(
                 if (isPage) intent.getStringExtra(EXTRA_PAGE) else null
             )
             "openFlutterWindow" -> {
                 val page = call.argument<String>("page")
-                if (isFinishing || isDestroyed || pendingPage != null) {
-                    result.success(true)
-                } else if (page.isNullOrBlank() || page.length > 48000) {
+                if (isFinishing || isDestroyed || page.isNullOrBlank() || page.length > 48000) {
                     result.success(false)
                 } else {
-                    pendingPage = result
                     try {
-                        startActivityForResult(
+                        startActivity(
                             Intent(this, FlutterPageActivity::class.java).putExtra(EXTRA_PAGE, page),
-                            REQUEST_PAGE,
                         )
-                    } catch (_: android.content.ActivityNotFoundException) {
-                        pendingPage = null
+                        result.success(true)
+                    } catch (_: Throwable) {
                         result.success(false)
                     }
                 }
@@ -728,6 +800,17 @@ open class FlutterHomeActivity : FlutterActivity() {
                     result.success(withContext(Dispatchers.IO) { RemoteComputerLink.list(this@FlutterHomeActivity) })
                 } catch (t: Throwable) {
                     result.error("computer_list_failed", t.message ?: "无法读取已连接电脑。", null)
+                }
+            }
+            "setComputerHandoffAccess" -> lifecycleScope.launch {
+                val id = call.argument<String>("id")?.trim().orEmpty()
+                val allowed = call.argument<Boolean>("allowed") == true
+                try {
+                    result.success(withContext(Dispatchers.IO) {
+                        MozeV060Bridge.setComputerContinuationHandoffEnabled(this@FlutterHomeActivity, id, allowed)
+                    })
+                } catch (t: Throwable) {
+                    result.error("handoff_grant_failed", t.message ?: "无法更新跨端接力开关。", null)
                 }
             }
             "previewPhoneWorkspaceShare", "publishPhoneWorkspaceShare" -> lifecycleScope.launch {
@@ -854,6 +937,21 @@ open class FlutterHomeActivity : FlutterActivity() {
                 })
             }
             "getActiveWorkspace" -> result.success(scopedWorkspaceState())
+            "getPlanUsage" -> lifecycleScope.launch {
+                val refresh = if (call.argument<Boolean>("refresh") == true) "1" else "0"
+                try {
+                    val r = withContext(Dispatchers.IO) {
+                        SettingsApi.call(this@FlutterHomeActivity, "GET", "/api/moze/plan-usage?refresh=$refresh", null, 25_000)
+                    }
+                    if (!r.ok) {
+                        result.error("plan_usage_failed", r.error ?: "Plan usage failed (${r.code})", null)
+                    } else {
+                        result.success(jsonValue(org.json.JSONObject(r.body)))
+                    }
+                } catch (t: Throwable) {
+                    result.error("plan_usage_error", t.message ?: "无法查询额度。", null)
+                }
+            }
             "setActiveWorkspace" -> lifecycleScope.launch {
                 if (!workspaceSwitching.compareAndSet(false, true)) {
                     result.error("workspace_switch_busy", "A workspace switch is in progress.", null)
@@ -868,16 +966,17 @@ open class FlutterHomeActivity : FlutterActivity() {
                     }
                     AppState.clearAll()
                     SurfacesState.clearAll()
+                    workspaceEpoch.incrementAndGet()
+                    workspaceSwitching.set(false)
+                    result.success(state + mapOf("workspaceEpoch" to workspaceEpoch.get(),
+                        "workspaceSwitching" to false))
                     AppState.refreshAll(force = true)
                     SurfacesState.refreshEverything(force = true)
-                    result.success(state + mapOf("workspaceEpoch" to workspaceEpoch.get() + 1L,
-                        "workspaceSwitching" to false))
                 } catch (t: com.openmausbot.android.RemoteComputerFailure) {
                     result.error("computer_${t.state}", t.message, null)
                 } catch (t: Throwable) {
                     result.error("workspace_switch_failed", t.message ?: "无法切换工作区。", null)
                 } finally {
-                    workspaceEpoch.incrementAndGet()
                     workspaceSwitching.set(false)
                 }
             }
@@ -906,7 +1005,7 @@ open class FlutterHomeActivity : FlutterActivity() {
                     }
                     result.success(connected)
                 } catch (t: Throwable) {
-                    result.error("computer_pair_failed", t.message ?: "电脑配对失败。", null)
+                    result.error(RemoteComputerLink.pairingFailureCode(t), t.message ?: "电脑配对失败。", null)
                 }
             }
             "connectComputerQr" -> lifecycleScope.launch {
@@ -917,7 +1016,17 @@ open class FlutterHomeActivity : FlutterActivity() {
                     }
                     result.success(connected)
                 } catch (t: Throwable) {
-                    result.error("computer_qr_pair_failed", t.message ?: "配对二维码无效或已失效。", null)
+                    result.error(RemoteComputerLink.pairingFailureCode(t), t.message ?: "配对二维码无效或已失效。", null)
+                }
+            }
+            "checkComputerConnection" -> lifecycleScope.launch {
+                val id = call.argument<String>("id").orEmpty()
+                try {
+                    result.success(withContext(Dispatchers.IO) {
+                        RemoteComputerLink.checkConnection(this@FlutterHomeActivity, id)
+                    })
+                } catch (t: Throwable) {
+                    result.error("computer_check_failed", t.message ?: "无法完成连接自检。", null)
                 }
             }
             "scanPairingQr" -> scanPairingQr(result)
@@ -1092,8 +1201,12 @@ open class FlutterHomeActivity : FlutterActivity() {
                 desktopUploading = true
                 val id = call.argument<String>("id").orEmpty()
                 val handle = call.argument<String>("handle").orEmpty()
+                val transferId = call.argument<String>("transferId")
+                val workspace = call.argument<String>("workspace")
                 try {
-                    val saved = withContext(Dispatchers.IO) { desktopUpload.send(applicationContext, id, handle) }
+                    val saved = withContext(Dispatchers.IO) {
+                        desktopUpload.send(applicationContext, id, handle, transferId, workspace)
+                    }
                     // onDestroy() cancels the upload; never deliver a receipt to a gone activity.
                     if (!isFinishing && !isDestroyed) result.success(saved)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1518,8 +1631,184 @@ open class FlutterHomeActivity : FlutterActivity() {
                     }
                     SurfacesState.refreshEverything(force = true)
                     result.success(receipt)
+                } catch (e: com.openmausbot.android.feature.files.WorkspaceActionException) {
+                    result.error(e.code, e.message, null)
+                } catch (e: Throwable) {
+                    val code = when {
+                        e.message?.contains("Workspace changed") == true -> "workspace_changed"
+                        e is IllegalStateException -> "file_changed"
+                        else -> "file_action_failed"
+                    }
+                    result.error(code, "The operation could not be confirmed. Refresh the workspace before retrying.", null)
+                }
+            }
+            "createWorkspaceFileText" -> lifecycleScope.launch {
+                try {
+                    val expected = scopedWorkspaceState()
+                    requireWorkspace(expected)
+                    check(expected["mode"] == "local")
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    val receipt = withContext(Dispatchers.IO) {
+                        requireWorkspace(expected)
+                        val store = WorkspaceStore(this@FlutterHomeActivity)
+                        requireFileWorkspace(call, expected, store)
+                        val workspace = store.active()
+                        val operations = com.openmausbot.android.feature.files.WorkspaceFileActions(
+                            workspace.dir,
+                            { runCatching { requireWorkspace(expected); store.active().dir == workspace.dir }.getOrDefault(false) },
+                            { store.countMessageFilesReferencing(it) > 0 },
+                        )
+                        operations.createText(args)
+                    }
+                    SurfacesState.refreshEverything(force = true)
+                    result.success(receipt)
+                } catch (e: com.openmausbot.android.feature.files.WorkspaceActionException) {
+                    result.error(e.code, e.message, null)
                 } catch (_: Throwable) {
-                    result.error("file_action_failed", "The operation could not be confirmed. Refresh the workspace before retrying.", null)
+                    result.error("file_create_failed", "The file was not confirmed. Refresh before retrying.", null)
+                }
+            }
+            "reconcileWorkspaceFileAction" -> lifecycleScope.launch {
+                try {
+                    val expected = scopedWorkspaceState()
+                    requireWorkspace(expected)
+                    check(expected["mode"] == "local")
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    val state = withContext(Dispatchers.IO) {
+                        requireWorkspace(expected)
+                        val store = WorkspaceStore(this@FlutterHomeActivity)
+                        requireFileWorkspace(call, expected, store)
+                        val workspace = store.active()
+                        val operations = com.openmausbot.android.feature.files.WorkspaceFileActions(
+                            workspace.dir,
+                            { runCatching { requireWorkspace(expected); store.active().dir == workspace.dir }.getOrDefault(false) },
+                            { store.countMessageFilesReferencing(it) > 0 },
+                        )
+                        operations.reconcile(args)
+                    }
+                    result.success(state)
+                } catch (e: com.openmausbot.android.feature.files.WorkspaceActionException) {
+                    result.error(e.code, e.message, null)
+                } catch (_: Throwable) {
+                    result.error("file_reconcile_failed", "The operation could not be verified yet.", null)
+                }
+            }
+            "sha256WorkspaceFile" -> lifecycleScope.launch {
+                try {
+                    val expected = scopedWorkspaceState()
+                    requireWorkspace(expected)
+                    check(expected["mode"] == "local")
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                    val info = withContext(Dispatchers.IO) {
+                        requireWorkspace(expected)
+                        val store = WorkspaceStore(this@FlutterHomeActivity)
+                        requireFileWorkspace(call, expected, store)
+                        val workspace = store.active()
+                        val operations = com.openmausbot.android.feature.files.WorkspaceFileActions(
+                            workspace.dir,
+                            { runCatching { requireWorkspace(expected); store.active().dir == workspace.dir }.getOrDefault(false) },
+                            { store.countMessageFilesReferencing(it) > 0 },
+                        )
+                        val path = args["path"] as? String ?: throw IllegalArgumentException("missing path")
+                        operations.fileSha256(path)
+                    }
+                    result.success(info)
+                } catch (e: Throwable) {
+                    result.error("file_action_failed", "Could not read file digest.", null)
+                }
+            }
+            "mozeStorageOverview" -> lifecycleScope.launch {
+                try {
+                    val info = withContext(Dispatchers.IO) {
+                        fun dirBytes(dir: File): Long {
+                            if (!dir.isDirectory || java.nio.file.Files.isSymbolicLink(dir.toPath())) return 0L
+                            var total = 0L
+                            var count = 0
+                            val stack = java.util.ArrayDeque<File>()
+                            stack.add(dir)
+                            while (stack.isNotEmpty() && count < 20000) {
+                                val cur = stack.removeFirst()
+                                val kids = cur.listFiles() ?: continue
+                                for (k in kids) {
+                                    count++
+                                    if (java.nio.file.Files.isSymbolicLink(k.toPath())) continue
+                                    if (k.isDirectory) stack.add(k) else total += k.length()
+                                    if (count >= 20000) break
+                                }
+                            }
+                            return total
+                        }
+                        val cacheB = dirBytes(cacheDir)
+                        val extFiles = getExternalFilesDir(null)
+                        val dlB = (if (extFiles != null) dirBytes(File(extFiles, "Download")) else 0L) +
+                            dirBytes(File(filesDir, "downloads"))
+                        val wsDir = runCatching { WorkspaceStore(this@FlutterHomeActivity).active().dir }.getOrNull()
+                        val projB = if (wsDir != null) dirBytes(wsDir) else dirBytes(File(filesDir, "workspace"))
+                        val backupB = dirBytes(File(filesDir, "backups")) + dirBytes(File(filesDir, "backup"))
+                        val pm = packageManager
+                        val pi = if (Build.VERSION.SDK_INT >= 33) {
+                            pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                        }
+                        val sigBytes = if (Build.VERSION.SDK_INT >= 28) {
+                            pi.signingInfo?.apkContentsSigners?.firstOrNull()?.toByteArray()
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pi.signatures?.firstOrNull()?.toByteArray()
+                        }
+                        val certSha = if (sigBytes != null) {
+                            java.security.MessageDigest.getInstance("SHA-256").digest(sigBytes)
+                                .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                        } else ""
+                        val vCode = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+                        mapOf<String, Any>(
+                            "cacheBytes" to cacheB, "downloadsBytes" to dlB,
+                            "projectMaterialsBytes" to projB, "backupBytes" to backupB,
+                            "versionName" to (pi.versionName ?: ""), "versionCode" to vCode,
+                            "packageName" to packageName,
+                            "channel" to (if (com.openmausbot.android.BuildConfig.BYO_LOCAL_LLM_ONLY) "community-byo" else "daily"),
+                            "apkCertSha256" to certSha,
+                        )
+                    }
+                    result.success(info)
+                } catch (e: Throwable) {
+                    result.error("storage_info_failed", "Could not read storage overview.", null)
+                }
+            }
+            "mozeClearCache" -> lifecycleScope.launch {
+                try {
+                    val res = withContext(Dispatchers.IO) {
+                        fun dirBytes(dir: File): Long {
+                            if (!dir.isDirectory) return 0L
+                            var total = 0L
+                            for (k in dir.listFiles() ?: emptyArray()) {
+                                if (java.nio.file.Files.isSymbolicLink(k.toPath())) continue
+                                total += if (k.isDirectory) dirBytes(k) else k.length()
+                            }
+                            return total
+                        }
+                        fun clearDirContents(dir: File) {
+                            for (k in dir.listFiles() ?: emptyArray()) {
+                                if (java.nio.file.Files.isSymbolicLink(k.toPath())) {
+                                    k.delete()
+                                } else if (k.isDirectory) {
+                                    clearDirContents(k)
+                                    k.delete()
+                                } else {
+                                    k.delete()
+                                }
+                            }
+                        }
+                        val before = dirBytes(cacheDir)
+                        clearDirContents(cacheDir)
+                        val after = dirBytes(cacheDir)
+                        mapOf<String, Any>("freedBytes" to (before - after), "cacheBytes" to after)
+                    }
+                    result.success(res)
+                } catch (e: Throwable) {
+                    result.error("cache_clear_failed", "Cache cleanup did not complete.", null)
                 }
             }
             "renameWorkspaceFile" -> lifecycleScope.launch {
@@ -1635,6 +1924,12 @@ open class FlutterHomeActivity : FlutterActivity() {
                 result.success(true)
             }
             "getLaunchTarget" -> result.success(launchTarget())
+            "consumeLaunchTarget" -> {
+                val eventId = call.argument<String>("eventId")?.trim().orEmpty()
+                val consumed = eventId.isNotEmpty() && launchQueue.consume(eventId)
+                if (consumed) clearConsumedLaunchIntent()
+                result.success(consumed)
+            }
             "getHomeSnapshot" -> lifecycleScope.launch {
                 try {
                     // Flutter may launch before the foreground runtime is ready.
@@ -1937,6 +2232,16 @@ open class FlutterHomeActivity : FlutterActivity() {
                     result.error("vault_delete_failed", t.message ?: "The credential was not removed", null)
                 }
             }
+            "getDiagnosticsPreview" -> lifecycleScope.launch {
+                try {
+                    val payload = withContext(Dispatchers.IO) {
+                        com.openmausbot.android.DiagnosticsExporter.preview(this@FlutterHomeActivity)
+                    }
+                    result.success(payload)
+                } catch (_: Throwable) {
+                    result.error("diagnostics_failed", "Diagnostics preview unavailable", null)
+                }
+            }
             "getAboutInfo" -> lifecycleScope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
@@ -1947,6 +2252,11 @@ open class FlutterHomeActivity : FlutterActivity() {
                             "appVersion" to packageInfo.versionName,
                             "versionCode" to packageInfo.longVersionCode,
                             "packageName" to packageName,
+                            "channel" to packageName,
+                            "sourceCommit" to com.openmausbot.android.BuildConfig.MOZE_GIT_COMMIT,
+                            "assetHash" to BuildIdentityStreamHashes.assetManifestHash(assets),
+                            "binarySha256" to BuildIdentityStreamHashes.apkSha256(java.io.File(applicationInfo.sourceDir)),
+                            "runtimeEntrySha256" to BuildIdentityStreamHashes.runtimeEntrySha256(assets),
                             "android" to android.os.Build.VERSION.RELEASE,
                             "sdk" to android.os.Build.VERSION.SDK_INT,
                             "manufacturer" to android.os.Build.MANUFACTURER,
@@ -1979,6 +2289,14 @@ open class FlutterHomeActivity : FlutterActivity() {
                     result.error("about_failed", t.message ?: "App information could not be loaded", null)
                 }
             }
+            "engineSetup" -> lifecycleScope.launch {
+                try {
+                    val payload = withContext(Dispatchers.IO) { EngineSetupBridge.perform(this@FlutterHomeActivity, call) }
+                    result.success(payload)
+                } catch (t: Throwable) {
+                    result.error("engine_setup_failed", "Provider setup failed", null)
+                }
+            }
             "getAiSettings" -> lifecycleScope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
@@ -2004,6 +2322,9 @@ open class FlutterHomeActivity : FlutterActivity() {
                                     "reason" to engine.reason,
                                     "authMethod" to engine.authMethod,
                                     "install" to engine.installCommands["linux"],
+                                    "installMap" to engine.installCommands,
+                                    "installServerAvailable" to engine.installServerAvailable,
+                                    "npmPackage" to engine.npmPackage,
                                     "signInCommand" to engine.signInCommand,
                                     "docsUrl" to engine.docsUrl,
                                     "localSetup" to isLocalSetup,
@@ -2790,8 +3111,130 @@ open class FlutterHomeActivity : FlutterActivity() {
                     val botId = call.argument<String>("botId").orEmpty()
                     val groupId = call.argument<String>("groupId").orEmpty()
                     val threadId = call.argument<String>("threadId").orEmpty()
-                    result.success(withContext(Dispatchers.IO) { chatSnapshot(botId, groupId, threadId) })
-                } catch (t: Throwable) { result.error("chat_load_failed", t.message ?: "Chat could not be loaded", null) }
+                    val waitMs = (call.argument<Number>("waitForServiceMs")?.toLong() ?: 0L)
+                        .coerceIn(0L, 30_000L)
+                    result.success(withContext(Dispatchers.IO) {
+                        awaitHarnessReadyForChat(waitMs)
+                        chatSnapshot(botId, groupId, threadId)
+                    })
+                } catch (t: com.openmausbot.android.feature.chat.ChatApiException) {
+                    // 509: keep transient readiness/transport failures distinct
+                    // from a missing or revoked conversation so Dart can retry
+                    // only what can recover and explain terminal failures.
+                    val code = when (t.status) {
+                        404 -> "message_not_found"
+                        401, 403 -> "chat_access_revoked"
+                        408, 425, 429, 500, 502, 503, 504 -> "chat_not_ready"
+                        else -> "chat_load_failed"
+                    }
+                    result.error(code, t.message ?: "Chat could not be loaded", null)
+                } catch (t: java.net.SocketTimeoutException) {
+                    result.error("chat_timeout", t.message ?: "Chat request timed out", null)
+                } catch (t: java.io.IOException) {
+                    result.error("chat_not_ready", t.message ?: "Local service is not ready", null)
+                } catch (t: Throwable) {
+                    result.error("chat_load_failed", t.message ?: "Chat could not be loaded", null)
+                }
+            }
+            "loadChatMessages" -> lifecycleScope.launch {
+                try {
+                    val botId = call.argument<String>("botId").orEmpty()
+                    val groupId = call.argument<String>("groupId").orEmpty()
+                    val threadId = call.argument<String>("threadId").orEmpty()
+                    require(threadId.isNotBlank()) { "Missing conversation" }
+                    val limit = (call.argument<Number>("limit")?.toInt() ?: 80).coerceIn(1, 200)
+                    val before = call.argument<String>("before")?.takeIf { it.isNotBlank() }
+                    val around = call.argument<String>("around")?.takeIf { it.isNotBlank() }
+                    val snap = withContext(Dispatchers.IO) {
+                        chatSnapshot(botId, groupId, threadId, before = before, around = around, limit = limit)
+                    }
+                    result.success(mapOf(
+                        "messages" to snap["messages"],
+                        "hasMore" to (snap["hasMore"] == true),
+                        "activeLeafId" to snap["activeLeafId"],
+                        "threadId" to snap["threadId"],
+                    ))
+                } catch (t: com.openmausbot.android.feature.chat.ChatApiException) {
+                    val code = when (t.status) {
+                        404 -> "message_not_found"
+                        401, 403 -> "chat_access_revoked"
+                        else -> "chat_load_failed"
+                    }
+                    result.error(code, t.message ?: "Chat could not be loaded", null)
+                } catch (t: Throwable) {
+                    result.error("chat_load_failed", t.message ?: "Chat could not be loaded", null)
+                }
+            }
+            "verifyChatSend" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: error("Missing chat arguments")
+                    val verified = withContext(Dispatchers.IO) {
+                        ChatApi(this@FlutterHomeActivity).verifySendStatus(args)
+                    }
+                    result.success(verified)
+                } catch (_: Throwable) {
+                    // Never turn a transport problem into permission to resend.
+                    result.success(mapOf("ok" to false))
+                }
+            }
+            "checkChatAttachments" -> lifecycleScope.launch {
+                try {
+                    val workspace = call.argument<String>("draftWorkspace") ?: "local"
+                    val attachments = call.argument<List<Map<String, Any?>>>("attachments") ?: emptyList()
+                    val checked = withContext(Dispatchers.IO) {
+                        val api = ChatApi(this@FlutterHomeActivity, expectedChatWorkspace = workspace)
+                        attachments.mapNotNull { row ->
+                            val id = row["id"] as? String
+                            if (id.isNullOrBlank() || id.length > 120) return@mapNotNull null
+                            val path = (row["path"] as? String).orEmpty().trim()
+                            val state = if (path.isEmpty()) "missing" else api.probeAttachment(path)
+                            mapOf("id" to id, "state" to state)
+                        }
+                    }
+                    result.success(checked)
+                } catch (_: Throwable) {
+                    result.error("attachment_check_failed", "Attachments could not be checked", null)
+                }
+            }
+            "recoverChatAnswer" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: error("Missing arguments")
+                    result.success(withContext(Dispatchers.IO) {
+                        ChatApi(this@FlutterHomeActivity).recoverAnswer(args)
+                    })
+                } catch (_: Throwable) {
+                    result.success(mapOf("ok" to false, "unsupported" to true, "code" to "answer_recovery_unavailable"))
+                }
+            }
+            "continueChatAnswer" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: error("Missing arguments")
+                    result.success(withContext(Dispatchers.IO) {
+                        ChatApi(this@FlutterHomeActivity).continueAnswer(args)
+                    })
+                } catch (_: Throwable) {
+                    // A transport failure is never permission to continue again.
+                    result.success(mapOf("ok" to false, "code" to "continue_unconfirmed"))
+                }
+            }
+            "verifyHandoffTransfer", "openHandoffFile", "locateHandoffFile" -> {
+                // Handoff transfer actions live in their own bridge. Resolve it
+                // without a hard compile dependency; a missing bridge answers
+                // honestly as unsupported instead of pretending success.
+                val handled = runCatching {
+                    val type = Class.forName("com.openmausbot.android.feature.flutter.HandoffTransferBridge")
+                    val method = type.getMethod(
+                        "handle",
+                        FlutterHomeActivity::class.java,
+                        MethodCall::class.java,
+                        MethodChannel.Result::class.java,
+                    )
+                    val receiver = runCatching { type.getField("INSTANCE").get(null) }.getOrNull()
+                    (method.invoke(receiver, this@FlutterHomeActivity, call, result) as? Boolean) == true
+                }.getOrDefault(false)
+                if (!handled) {
+                    result.success(mapOf("ok" to false, "status" to "unsupported", "code" to "${call.method}_unavailable"))
+                }
             }
             "createChatThread" -> lifecycleScope.launch {
                 try {
@@ -2874,9 +3317,32 @@ open class FlutterHomeActivity : FlutterActivity() {
                                 null
                             }
                             "fork" -> {
-                                val forked = if (groupId.isNotBlank()) api.forkGroup(groupId, threadId)
-                                else api.fork(botId, threadId)
-                                forked.optJSONObject("task")?.optString("threadId")
+                                val messageId = call.argument<String>("messageId")?.takeIf { it.isNotBlank() }
+                                val branchLeafId = call.argument<String>("branchLeafId")?.takeIf { it.isNotBlank() }
+                                val forkTitle = call.argument<String>("title")?.takeIf { it.isNotBlank() }
+                                val clientRequestId = call.argument<String>("clientRequestId")?.takeIf { it.isNotBlank() }
+                                val forked = try {
+                                    if (groupId.isNotBlank()) {
+                                        api.forkGroup(groupId, threadId, messageId = messageId, title = forkTitle, clientRequestId = clientRequestId)
+                                    } else {
+                                        api.fork(botId, threadId, latest = messageId == null, messageId = messageId, branchLeafId = branchLeafId, title = forkTitle, clientRequestId = clientRequestId)
+                                    }
+                                } catch (e: ChatApiException) {
+                                    val bodyErr = runCatching { org.json.JSONObject(e.body.orEmpty()) }.getOrNull()
+                                    val errCode = bodyErr?.optString("code").orEmpty()
+                                    if (messageId != null && (e.status == 405 || e.status == 501 ||
+                                            (e.status == 400 && errCode.isEmpty()))) {
+                                        throw BridgeFailure("fork_message_unsupported", "This host does not support branching from a specific message.")
+                                    }
+                                    if (errCode.isNotEmpty()) {
+                                        throw BridgeFailure(errCode, e.message ?: "Could not create branch")
+                                    }
+                                    throw e
+                                }
+                                mapOf(
+                                    "threadId" to forked.optJSONObject("task")?.optString("threadId"),
+                                    "deduplicated" to forked.optBoolean("deduplicated", false),
+                                )
                             }
                             "delete" -> {
                                 if (groupId.isNotBlank()) api.deleteGroupThread(groupId, threadId)
@@ -2899,8 +3365,16 @@ open class FlutterHomeActivity : FlutterActivity() {
                         )
                     }
                     AppState.refreshBots(force = true)
-                    result.success(mapOf("threadId" to (value as? String), "deleted" to (action == "delete")))
-                } catch (t: Throwable) { result.error("chat_action_failed", t.message ?: "Conversation action failed", null) }
+                    if (action == "fork" && value is Map<*, *>) {
+                        result.success(mapOf(
+                            "threadId" to (value["threadId"] as? String),
+                            "deduplicated" to (value["deduplicated"] == true),
+                            "deleted" to false,
+                        ))
+                    } else {
+                        result.success(mapOf("threadId" to (value as? String), "deleted" to (action == "delete")))
+                    }
+                } catch (t: Throwable) { result.failWith(t, "chat_action_failed", "Conversation action failed") }
             }
             "sendChatMessage" -> lifecycleScope.launch {
                 try {
@@ -3011,8 +3485,10 @@ open class FlutterHomeActivity : FlutterActivity() {
                 val normalized = if (raw.startsWith("www.", ignoreCase = true)) "https://$raw" else raw
                 val uri = runCatching { android.net.Uri.parse(normalized) }.getOrNull()
                 val scheme = uri?.scheme?.lowercase()
-                if (uri == null || scheme !in setOf("http", "https") || uri.host.isNullOrBlank()) {
-                    result.error("invalid_url", "Unsupported link", null)
+                val refusal = com.openmausbot.android.SandboxUrlPolicy.virtualWebRefusal(
+                    normalized, com.openmausbot.android.BrowserBridge.ownPorts())
+                if (uri == null || scheme !in setOf("http", "https") || uri.host.isNullOrBlank() || refusal != null) {
+                    result.error("invalid_url", refusal ?: "Unsupported link", null)
                 } else try {
                     val intent = Intent(Intent.ACTION_VIEW, uri)
                         .addCategory(Intent.CATEGORY_BROWSABLE)
@@ -3188,6 +3664,93 @@ open class FlutterHomeActivity : FlutterActivity() {
                 startActivity(SurfacesActivity.intent(this, surface, fromHub = true))
                 result.success(null)
             }
+            "readEditableDocs" -> lifecycleScope.launch {
+                try {
+                    val ws = call.argument<String>("workspace").orEmpty().ifBlank { "local" }
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.readEditableDocs(this@FlutterHomeActivity, ws) })
+                } catch (t: Throwable) { result.failWith(t, "docs_read_failed", "Documents could not be loaded") }
+            }
+            "writeEditableDocs" -> lifecycleScope.launch {
+                try {
+                    val ws = call.argument<String>("workspace").orEmpty().ifBlank { "local" }
+                    val rev = (call.argument<Number>("expectedRevision"))?.toLong() ?: 0L
+                    val payload = call.argument<String>("payloadJson").orEmpty()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.writeEditableDocs(this@FlutterHomeActivity, ws, rev, payload) })
+                } catch (t: Throwable) { result.failWith(t, "docs_write_failed", "Document changes could not be saved") }
+            }
+            "exportEditableDocument" -> lifecycleScope.launch {
+                try {
+                    val title = call.argument<String>("title").orEmpty()
+                    val format = call.argument<String>("format").orEmpty()
+                    val content = call.argument<String>("content").orEmpty()
+                    val suggested = call.argument<String>("suggestedFileName").orEmpty()
+                    val allowOverwrite = call.argument<Boolean>("allowOverwrite") ?: false
+                    val openAfterExport = call.argument<Boolean>("openAfterExport") ?: false
+                    result.success(withContext(Dispatchers.IO) {
+                        MozeV060Bridge.exportEditableDocument(
+                            this@FlutterHomeActivity, title, format, content, suggested, allowOverwrite, openAfterExport,
+                        )
+                    })
+                } catch (t: Throwable) { result.failWith(t, "docs_export_failed", "Document could not be exported") }
+            }
+            "offerContinuationHandoff" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.offerContinuationHandoff(this@FlutterHomeActivity, args) })
+                } catch (t: Throwable) { result.failWith(t, "handoff_offer_failed", "Continuation handoff could not be sent") }
+            }
+            "listContinuationHandoffs" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.listContinuationHandoffs(this@FlutterHomeActivity, args) })
+                } catch (t: Throwable) { result.failWith(t, "handoff_list_failed", "Handoffs could not be loaded") }
+            }
+            "respondContinuationHandoff" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.respondContinuationHandoff(this@FlutterHomeActivity, args) })
+                } catch (t: Throwable) { result.failWith(t, "handoff_respond_failed", "Could not update handoff") }
+            }
+            "verifyContinuationHandoff" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.verifyContinuationHandoff(this@FlutterHomeActivity, args) })
+                } catch (t: Throwable) { result.failWith(t, "handoff_verify_failed", "Could not verify handoff status") }
+            }
+            "revokeContinuationHandoff" -> lifecycleScope.launch {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.revokeContinuationHandoff(this@FlutterHomeActivity, args) })
+                } catch (t: Throwable) { result.failWith(t, "handoff_revoke_failed", "Could not revoke handoff") }
+            }
+            "getReminderNotificationPermission" -> {
+                result.success(MozeReminderScheduler.permissionState(this))
+            }
+            "scheduleFollowUpReminder" -> {
+                try {
+                    val args = call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()
+                    result.success(MozeReminderScheduler.schedule(this, args))
+                } catch (t: Throwable) { result.failWith(t, "reminder_schedule_failed", "Could not schedule reminder") }
+            }
+            "cancelFollowUpReminder" -> {
+                val id = call.argument<String>("reminderId")
+                result.success(MozeReminderScheduler.cancel(this, id))
+            }
+            "syncFollowUpReminders" -> {
+                val rawItems = call.argument<List<*>>("items") ?: emptyList<Any?>()
+                result.success(MozeReminderScheduler.syncAll(this, rawItems))
+            }
+            "getWorkspaceStorageSummary" -> lifecycleScope.launch {
+                try {
+                    val ws = call.argument<String>("workspace").orEmpty().ifBlank { "local" }
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.getWorkspaceStorageSummary(this@FlutterHomeActivity, ws) })
+                } catch (t: Throwable) { result.failWith(t, "storage_summary_failed", "Could not inspect storage") }
+            }
+            "clearAppRebuildableCache" -> lifecycleScope.launch {
+                try {
+                    result.success(withContext(Dispatchers.IO) { MozeV060Bridge.clearAppRebuildableCache(this@FlutterHomeActivity) })
+                } catch (t: Throwable) { result.failWith(t, "cache_clear_failed", "Could not clear cache") }
+            }
             else -> result.notImplemented()
         }
     }
@@ -3214,11 +3777,19 @@ open class FlutterHomeActivity : FlutterActivity() {
             .distinctBy { it.threadId }
             .sortedByDescending { it.updatedAt }
             .map { thread ->
-                mapOf("threadId" to thread.threadId, "botId" to thread.botId, "botName" to thread.botName,
-                    "title" to thread.title,
-                    "unread" to if (localPhone) MozePhoneRelayDomains.effectiveUnread(this, thread) else thread.unread,
-                    "busy" to thread.busy, "updatedAt" to thread.updatedAt,
-                    "routineRunId" to thread.routineRunId)
+                buildMap<String, Any?> {
+                    put("threadId", thread.threadId)
+                    put("botId", thread.botId)
+                    put("botName", thread.botName)
+                    put("title", thread.title)
+                    put("unread", if (localPhone) MozePhoneRelayDomains.effectiveUnread(this@FlutterHomeActivity, thread) else thread.unread)
+                    put("busy", thread.busy)
+                    put("updatedAt", thread.updatedAt)
+                    put("routineRunId", thread.routineRunId)
+                    if (thread.originThreadId != null && thread.originMessageId != null) {
+                        put("origin", mapOf("threadId" to thread.originThreadId, "messageId" to thread.originMessageId))
+                    }
+                }
             }.toList()
         val routineCounts = SurfacesState.routinesFlow.value.data?.routines.orEmpty()
             .groupingBy { it.botId.orEmpty() }.eachCount()
@@ -3399,7 +3970,8 @@ open class FlutterHomeActivity : FlutterActivity() {
         else -> mapOf("error" to "Unknown surface", "loading" to false)
     }
 
-    private suspend fun chatSnapshot(botId: String, groupId: String, requestedThread: String): Map<String, Any?> {
+    private suspend fun chatSnapshot(botId: String, groupId: String, requestedThread: String,
+        before: String? = null, around: String? = null, limit: Int = 160): Map<String, Any?> {
         val api = ChatApi(this)
         val fleet = api.fleet()
         val bot = fleet.bots.firstOrNull { it.id == botId }
@@ -3411,7 +3983,8 @@ open class FlutterHomeActivity : FlutterActivity() {
             ?: bot?.mainThreadId?.takeIf { it.isNotBlank() }
             ?: bot?.threadId?.takeIf { it.isNotBlank() }
             ?: threads.firstOrNull()?.threadId.orEmpty()
-        val messages = if (threadId.isBlank()) emptyList() else api.threadPage(threadId, limit = 80).messages.map { message ->
+        val page = if (threadId.isBlank()) null else api.threadPage(threadId, limit = limit, before = before, around = around)
+        val messages = page?.messages?.map { message ->
             mapOf("id" to message.id, "role" to message.role, "kind" to message.kind,
                 "text" to message.text, "at" to message.at, "parentId" to message.parentId,
                 "sendId" to message.sendId, "queueId" to message.queueId, "local" to message.local,
@@ -3491,7 +4064,7 @@ open class FlutterHomeActivity : FlutterActivity() {
                     "settledText" to widget.settledText) },
                 "attachments" to message.attachments.map { mapOf("kind" to it.kind, "name" to it.name,
                     "mime" to it.mime, "path" to it.path, "size" to it.size) })
-        }
+        } ?: emptyList()
         val current = threads.firstOrNull { it.threadId == threadId }
         val live = if (threadId.isBlank()) null else runCatching {
             NativeBridges.liveThreadState(this, botId, groupId, threadId)
@@ -3512,10 +4085,23 @@ open class FlutterHomeActivity : FlutterActivity() {
         return mapOf("ownerName" to ownerName, "botId" to botId, "groupId" to groupId,
             "phoneReadingAnchor" to phoneReadingAnchor,
             "botProfile" to botProfile,
-            "threadId" to threadId, "threads" to threads.map { mapOf("threadId" to it.threadId, "title" to it.title,
-                "updatedAt" to it.updatedAt, "busy" to it.busy, "unread" to it.unread, "pinned" to it.pinned,
-                "archived" to it.archived) },
-            "messages" to messages, "busy" to (current?.busy ?: group?.busy ?: bot?.busy ?: false),
+            "threadId" to threadId, "threads" to threads.map {
+                buildMap<String, Any?> {
+                    put("threadId", it.threadId)
+                    put("title", it.title)
+                    put("updatedAt", it.updatedAt)
+                    put("busy", it.busy)
+                    put("unread", it.unread)
+                    put("pinned", it.pinned)
+                    put("archived", it.archived)
+                    if (it.originThreadId != null && it.originMessageId != null) {
+                        put("origin", mapOf("threadId" to it.originThreadId, "messageId" to it.originMessageId))
+                    }
+                }
+            },
+            "messages" to messages, "hasMore" to (page?.hasMore ?: false),
+            "activeLeafId" to page?.activeLeafId,
+            "busy" to (current?.busy ?: group?.busy ?: bot?.busy ?: false),
             "busySince" to live?.busySince,
             "activity" to (live?.activity ?: current?.activity.orEmpty()),
             "archived" to (live?.archived ?: (current?.archived == true)),
@@ -3528,6 +4114,27 @@ open class FlutterHomeActivity : FlutterActivity() {
             "showToolCalls" to (com.openmausbot.android.SettingsApi.config(this)?.optJSONObject("features")?.optBoolean("showToolCalls") == true))
     }
 
+    /**
+     * 509: a cold upgrade can take much longer than the old 5.6s Dart retry
+     * window. Follow the real harness phase instead of guessing with sleeps;
+     * the caller supplies the bounded wait so leaving the page cannot leave a
+     * long-lived polling loop behind. ERROR/STOPPED return early and the normal
+     * read path reports the failure.
+     */
+    private suspend fun awaitHarnessReadyForChat(waitMs: Long) {
+        if (waitMs <= 0L) return
+        val terminal = setOf(HarnessPhase.READY, HarnessPhase.ERROR, HarnessPhase.STOPPED)
+        if (AppState.harnessFlow.value.phase in terminal) return
+        try {
+            withTimeout(waitMs) {
+                AppState.harnessFlow.first { it.phase in terminal }
+            }
+        } catch (_: Throwable) {
+            // The deadline is shared with Dart's open watchdog; let chatSnapshot
+            // produce the real transport error or the caller's timeout.
+        }
+    }
+
     /** Waits for the shared bot snapshot a patch invalidated, so Home cannot
      * paint the previous list for one frame after hiding or restoring a bot. */
     private suspend fun awaitBotsSettled() {
@@ -3538,24 +4145,121 @@ open class FlutterHomeActivity : FlutterActivity() {
         }
     }
 
-    private fun launchTarget(): Map<String, Any?> {
-        val chat = ShellIntentRouter.chatTargetOf(intent)
+    private fun welcomePending(): Boolean {
         val startup = getSharedPreferences("moze_startup", MODE_PRIVATE)
         if (!startup.contains("welcomePending")) {
             @Suppress("DEPRECATION")
             val info = packageManager.getPackageInfo(packageName, 0)
             startup.edit().putBoolean("welcomePending", info.firstInstallTime == info.lastUpdateTime).apply()
         }
+        return startup.getBoolean("welcomePending", false)
+    }
+
+    private fun baseLaunchPayload(): Map<String, Any?> {
+        val launchIntent = intent
+        val chat = ShellIntentRouter.chatTargetOf(launchIntent)
+        val workspaceId = MozeLaunchFields.cleanId(launchIntent?.getStringExtra(NotificationHelper.EXTRA_WORKSPACE_ID), 120)
+        val workspaceMode = MozeLaunchFields.cleanMode(launchIntent?.getStringExtra(NotificationHelper.EXTRA_WORKSPACE_MODE))
         return mapOf(
-            "showWelcome" to startup.getBoolean("welcomePending", false),
-            "surface" to intent?.getStringExtra(EXTRA_OPEN_SURFACE),
-            "page" to intent?.getStringExtra(EXTRA_OPEN_PAGE),
-            "settingsPage" to intent?.getStringExtra(EXTRA_OPEN_SETTINGS_PAGE),
-            "newBot" to intent?.getBooleanExtra(EXTRA_OPEN_NEW_BOT, false),
+            "showWelcome" to welcomePending(),
+            "surface" to launchIntent?.getStringExtra(EXTRA_OPEN_SURFACE),
+            "page" to launchIntent?.getStringExtra(EXTRA_OPEN_PAGE),
+            "settingsPage" to launchIntent?.getStringExtra(EXTRA_OPEN_SETTINGS_PAGE),
+            "newBot" to launchIntent?.getBooleanExtra(EXTRA_OPEN_NEW_BOT, false),
             "botId" to chat?.botId?.takeIf(String::isNotBlank),
             "groupId" to chat?.groupId?.takeIf(String::isNotBlank),
             "threadId" to chat?.threadId,
             "skin" to chat?.skin,
+            "workspaceId" to workspaceId,
+            "workspaceMode" to workspaceMode,
+            "workspace" to MozeLaunchFields.workspaceScope(workspaceId, workspaceMode),
+            "deviceId" to MozeLaunchFields.cleanId(launchIntent?.getStringExtra(NotificationHelper.EXTRA_DEVICE_ID), 80),
+            "messageId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_MESSAGE_ID)),
+            "turnId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_TURN_ID)),
+            "runId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_RUN_ID)),
+            "noticeId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_NOTICE_ID)),
+            "reminderId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_REMINDER_ID)),
+            "docId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_DOC_ID)),
+            "docVersionId" to MozeLaunchFields.cleanRef(launchIntent?.getStringExtra(NotificationHelper.EXTRA_DOC_VERSION_ID)),
+            // Notification intents carry the bot/thread extras; deep links use VIEW data.
+            "fromNotification" to (launchIntent?.hasExtra(NotificationHelper.EXTRA_BOT_ID) == true ||
+                launchIntent?.hasExtra(NotificationHelper.EXTRA_THREAD_ID) == true ||
+                launchIntent?.hasExtra(NotificationHelper.EXTRA_REMINDER_ID) == true),
+        )
+    }
+
+    private fun launchEventId(target: Intent?): String {
+        if (target == null) return UUID.randomUUID().toString()
+        val existing = MozeLaunchFields.cleanId(target.getStringExtra(NotificationHelper.EXTRA_LAUNCH_EVENT_ID), 120)
+        if (existing != null) return existing
+        val created = UUID.randomUUID().toString()
+        target.putExtra(NotificationHelper.EXTRA_LAUNCH_EVENT_ID, created)
+        return created
+    }
+
+    private fun publishLaunchEvent(target: Intent?): MozeLaunchEvent? =
+        launchQueue.offer(launchEventId(target), baseLaunchPayload())
+
+    private fun clearConsumedLaunchIntent() {
+        val current = intent ?: return
+        for (key in arrayOf(
+            NotificationHelper.EXTRA_BOT_ID,
+            NotificationHelper.EXTRA_THREAD_ID,
+            NotificationHelper.EXTRA_WORKSPACE_ID,
+            NotificationHelper.EXTRA_WORKSPACE_MODE,
+            NotificationHelper.EXTRA_DEVICE_ID,
+            NotificationHelper.EXTRA_MESSAGE_ID,
+            NotificationHelper.EXTRA_TURN_ID,
+            NotificationHelper.EXTRA_RUN_ID,
+            NotificationHelper.EXTRA_NOTICE_ID,
+            NotificationHelper.EXTRA_LAUNCH_EVENT_ID,
+            NotificationHelper.EXTRA_REMINDER_ID,
+            NotificationHelper.EXTRA_DOC_ID,
+            NotificationHelper.EXTRA_DOC_VERSION_ID,
+            NativeChatEntry.EXTRA_BOT_ID,
+            NativeChatEntry.EXTRA_GROUP_ID,
+            NativeChatEntry.EXTRA_THREAD_ID,
+            NativeChatEntry.EXTRA_SKIN,
+            EXTRA_OPEN_SURFACE,
+            EXTRA_OPEN_PAGE,
+            EXTRA_OPEN_SETTINGS_PAGE,
+            EXTRA_OPEN_NEW_BOT,
+        )) current.removeExtra(key)
+        if (current.action == Intent.ACTION_VIEW) current.data = null
+    }
+
+    private fun launchTarget(): Map<String, Any?> {
+        dartReady = true
+        launchQueue.pending?.let { return it.payload }
+        if (!launchEventSeeded) {
+            launchEventSeeded = true
+            publishLaunchEvent(intent)?.let { return it.payload }
+        }
+        // Acknowledged (or duplicate) events never replay their route; only
+        // the onboarding preference stays readable on later polls.
+        return mapOf(
+            "showWelcome" to welcomePending(),
+            "surface" to null,
+            "page" to null,
+            "settingsPage" to null,
+            "newBot" to false,
+            "botId" to null,
+            "groupId" to null,
+            "threadId" to null,
+            "skin" to null,
+            "workspaceId" to null,
+            "workspaceMode" to null,
+            "workspace" to null,
+            "deviceId" to null,
+            "messageId" to null,
+            "turnId" to null,
+            "runId" to null,
+            "noticeId" to null,
+            "reminderId" to null,
+            "docId" to null,
+            "docVersionId" to null,
+            "fromNotification" to false,
+            "eventId" to null,
         )
     }
 
@@ -3667,7 +4371,6 @@ open class FlutterHomeActivity : FlutterActivity() {
         const val CHANNEL = "com.openmausbot.android/frontend"
         const val CLI_TERMINAL_CHANNEL = "com.openmausbot.android/cli-tools"
         const val LANGUAGE_PREFS = "openmausbot-language"
-        const val REQUEST_PAGE = 7820
         const val EXTRA_PAGE = "app.moze.android.PAGE"
         const val REQUEST_UPLOAD_PICKER = 7814
         const val REQUEST_VOICE_INPUT = 7815
@@ -3685,3 +4388,50 @@ open class FlutterHomeActivity : FlutterActivity() {
 }
 
 class FlutterPageActivity : FlutterHomeActivity()
+
+
+private object BuildIdentityStreamHashes {
+    private val lock = Any()
+    private var cachedApkPath: String? = null
+    private var cachedApkHash: String? = null
+    @Volatile private var cachedRuntimeHash: String? = null
+    private var cachedManifestHash: String? = null
+
+    private fun digestBytes(readChunk: (ByteArray) -> Int): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = readChunk(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+        return md.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    fun apkSha256(file: java.io.File): String? = synchronized(lock) {
+        val path = file.absolutePath
+        if (cachedApkPath == path && cachedApkHash != null) return@synchronized cachedApkHash
+        val result = runCatching {
+            java.io.FileInputStream(file).use { stream -> digestBytes { stream.read(it) } }
+        }.getOrNull()
+        cachedApkPath = path
+        cachedApkHash = result
+        result
+    }
+
+    fun runtimeEntrySha256(assets: android.content.res.AssetManager): String? {
+        cachedRuntimeHash?.let { return it }
+        return runCatching {
+            assets.open("app/dist-server/index.js").use { input -> digestBytes { input.read(it) } }
+        }.getOrNull().also { cachedRuntimeHash = it }
+    }
+
+    fun assetManifestHash(assets: android.content.res.AssetManager): String? {
+        cachedManifestHash?.let { return it }
+        return runCatching {
+            assets.open("asset-manifest.json").bufferedReader().use { it.readText() }.let { text ->
+                org.json.JSONObject(text).optString("assetHash").takeIf { it.isNotBlank() }
+            }
+        }.getOrNull().also { cachedManifestHash = it }
+    }
+}

@@ -146,4 +146,51 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     draft.dispose();
   });
+
+  testWidgets('composing emoji and multiline edits send once, keep text when paused and never log it',
+      (tester) async {
+    final events = <Map<String, Object?>>[];
+    final logs = <String>[];
+    final original = debugPrint;
+    debugPrint = (message, {wrapWidth}) {
+      if (message != null) logs.add(message);
+    };
+    addTearDown(() => debugPrint = original);
+    final session = RemoteEditSession('Test', value('原文'), (event) async {
+      events.add(event);
+      return true;
+    });
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: RemoteEditField(
+                session: session, live: () {}, reload: () {}))));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('mac-synced-editor'));
+    await tester.showKeyboard(field);
+    tester.testTextInput.updateEditingValue(value('原文ni')
+        .copyWith(composing: const TextRange(start: 2, end: 4)));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(events, isEmpty);
+    tester.testTextInput.updateEditingValue(value('原文你好😀\n第二行'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(events, hasLength(1));
+    expect(events.single['type'], 'edit');
+    expect(events.single['from'], 2);
+    expect(events.single['length'], 0);
+    expect(events.single['insert'], '你好😀\n第二行');
+    await tester.pump();
+    expect(session.dirty, isFalse);
+    expect(logs.where((line) => line.contains('你好')), isEmpty);
+
+    session.controller.value = value('原文你好😀\n第二行 + 草稿');
+    await tester.pump(const Duration(milliseconds: 100));
+    session.pause();
+    await tester.pump();
+    expect(session.controller.text, contains('草稿'));
+    expect(find.text('Copy'), findsOneWidget);
+    expect(find.byKey(const ValueKey('remote-live-input')), findsOneWidget);
+    expect(find.byKey(const ValueKey('remote-reload')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+  });
 }

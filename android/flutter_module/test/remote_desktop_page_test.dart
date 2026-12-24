@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -78,6 +79,7 @@ void main() {
         final surface=key('mac-desktop-surface');
         final height=t.getSize(surface).height;
         expect(height,greaterThanOrEqualTo(size.height-96));
+        expect(key('remote-upload'),findsNothing); await t.tap(find.byKey(const ValueKey('remote-windows'))); await t.pump();
         for(final name in ['remote-mode','right-click','drag-lock-toggle','remote-local-fit','remote-touch','remote-upload','remote-shortcuts','remote-fit-phone','remote-keyboard-toggle']){
           expect(key(name).hitTestable(),findsOneWidget);
           expect(t.getSize(key(name)).shortestSide,greaterThanOrEqualTo(48));
@@ -91,6 +93,7 @@ void main() {
         await t.tap(key('remote-return-to-screen'));t.view.resetViewInsets();await t.pump();
         expect(t.getSize(surface).height,height);
         var sample = 1;
+        await t.tap(find.byKey(const ValueKey('remote-windows'))); await t.pump();
         for(final mode in ['fill','actual','fit']){
           await t.tap(key('remote-local-fit'));await t.pumpAndSettle();
           expect(key('resize-mac-window'),findsNothing);
@@ -198,6 +201,7 @@ void main() {
     expect(stale,findsOneWidget);
     await t.tap(right);await t.pump();expect(inputs,0);
     await t.pump(const Duration(milliseconds:1100));
+    await t.tap(find.byKey(const ValueKey('remote-status-expand'))); await t.pump();
     expect(find.textContaining('MJPEG'),findsOneWidget);
     await t.pump(const Duration(milliseconds:3100));await t.pump();
     expect(starts,2);
@@ -330,6 +334,7 @@ void main() {
     expect(sent.where((event) => event['type'] == 'mouse'), isEmpty);
     video.success({'textureId': 7, 'rendered': 15, 'fps': 30, 'renderIntervalMs': 33.3});
     await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
     await tester.tap(find.byKey(const ValueKey('remote-status-collapse')));
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('remote-status-expand')));
@@ -542,6 +547,7 @@ void main() {
     expect(find.text('Mouse'), findsOneWidget);
     expect(find.text('Right'), findsOneWidget);
     expect(find.byKey(const ValueKey('drag-lock-toggle')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
     await tester.tap(find.byKey(const ValueKey('remote-status-collapse')));
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('remote-status-expand')));
@@ -633,6 +639,7 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
       await tester.pump(const Duration(milliseconds: 50));
     }
+    await tester.tap(find.byKey(const ValueKey('remote-windows'))); await tester.pump();
     expect(find.byKey(const ValueKey('remote-upload')).hitTestable(), findsOneWidget);
     await tester.pump();
     expect(find.text('Cursor'), findsOneWidget);
@@ -673,6 +680,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('remote-windows'))); await tester.pump();
     expect(find.byTooltip('Upload to Mac'), findsOneWidget);
     await tester.tap(find.byTooltip('Keyboard'));
     await tester.pump();
@@ -960,4 +968,544 @@ void main() {
     expect(find.byType(RemoteDesktopPage), findsNothing);
     expect(find.text('Open Remote'), findsOneWidget);
   });
+
+  testWidgets('picture stays live while control is off; toolbar separates status and re-check keeps the stream',
+      (tester) async {
+    final host = _FakeHost(
+        info: const {
+          'running': true,
+          'screenRecording': true,
+          'accessibility': false,
+          'controlAvailable': false,
+        });
+    host.install(tester.binding);
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(computer: {'id': 'fixture', 'label': 'Mac'})));
+    await tester.pump();
+    expect(host.starts, 1);
+    host.frame(seq: 1);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('mac-desktop-texture')), findsOneWidget);
+    expect(find.text('Mac needs two macOS permissions'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-picture-status')))
+            .data,
+        contains('Live'));
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-control-status')))
+            .data,
+        contains('Mac accessibility off'));
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-last-confirmed')))
+            .data,
+        contains('None yet'));
+    expect(find.byKey(const ValueKey('remote-control-blocked')), findsOneWidget);
+    final hint = tester
+        .widget<Text>(find.byKey(const ValueKey('remote-control-restore-hint')))
+        .data!;
+    expect(hint, contains('System Settings'));
+    expect(hint, contains('Accessibility'));
+    expect(hint, contains('Moze'));
+
+    // Input is disabled immediately while the picture keeps streaming.
+    for (final key in [
+      'right-click',
+      'drag-lock-toggle',
+      'remote-keyboard-toggle',
+    ]) {
+      await tester.tap(find.byKey(ValueKey(key)));
+      await tester.pump();
+    }
+    await tester.tap(find.byKey(const ValueKey('remote-shortcuts')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('shortcut-copy')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('mac-desktop-surface')));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(host.actionEvents(), isEmpty);
+    expect(find.byKey(const ValueKey('mac-desktop-keyboard')), findsNothing);
+
+    // Permission restored on the Mac: re-check updates control without restarting video.
+    host.info = const {
+      'running': true,
+      'screenRecording': true,
+      'accessibility': true,
+      'controlAvailable': true,
+    };
+    await tester.tap(find.byKey(const ValueKey('remote-control-check')));
+    await tester.pump();
+    await tester.pump();
+    expect(host.starts, 1);
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-control-status')))
+            .data,
+        contains('Available'));
+    expect(find.byKey(const ValueKey('remote-control-blocked')), findsNothing);
+    await _letNoticePass(tester, host);
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    expect(
+        host.actionEvents().where((event) =>
+            event['type'] == 'mouse' && event['action'] == 'click'),
+        hasLength(1));
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-last-confirmed')))
+            .data,
+        isNot(contains('None yet')));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('revoked control during live video disables input at once and keeps the picture',
+      (tester) async {
+    final host = _FakeHost();
+    host.install(tester.binding);
+    host.inputHandler = (events, args) async {
+      throw PlatformException(
+          code: 'computer_permission',
+          message:
+              'browser control is off for this device — enable it in Remote access settings on the host computer');
+    };
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(computer: {'id': 'fixture', 'label': 'Mac'})));
+    await tester.pump();
+    host.frame(seq: 1);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('mac-desktop-texture')), findsOneWidget);
+    expect(find.text('The Mac did not grant this'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-control-status')))
+            .data,
+        contains('Permission revoked'));
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-control-restore-hint')))
+            .data,
+        contains('Remote access'));
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-last-confirmed')))
+            .data,
+        contains('None yet'));
+    host.reset();
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('drag-lock-toggle')));
+    await tester.pump();
+    expect(host.inputCalls, isEmpty);
+    expect(host.starts, 1);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('partial, empty, timeout and exception input results give feedback without replay',
+      (tester) async {
+    final host = _FakeHost();
+    host.install(tester.binding);
+    Completer<Map<String, Object?>>? heldDown;
+    host.inputHandler = (events, args) async {
+      if (events.first['type'] == 'mouse' && events.first['action'] == 'down') {
+        heldDown = Completer<Map<String, Object?>>();
+        return heldDown!.future;
+      }
+      if (events.any((e) => e['action'] == 'drag')) {
+        return {'ok': true, 'applied': 1};
+      }
+      return {'ok': true, 'applied': events.length};
+    };
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(computer: {'id': 'fixture', 'label': 'Mac'})));
+    await tester.pump();
+    host.frame(seq: 1);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('drag-lock-toggle')));
+    await tester.pump();
+    expect(heldDown, isNotNull);
+    final surface = find.byKey(const ValueKey('mac-desktop-surface'));
+    final gesture = await tester.startGesture(tester.getCenter(surface));
+    await gesture.moveBy(const Offset(12, 0));
+    await gesture.moveBy(const Offset(12, 0));
+    heldDown!.complete({'ok': true, 'applied': 1});
+    await tester.pump(const Duration(milliseconds: 30));
+    await tester.pump();
+    expect(find.textContaining('Only 1 of 2 input actions were confirmed'),
+        findsOneWidget);
+    final dragSent = host
+        .actionEvents()
+        .where((e) => e['type'] == 'mouse' && e['action'] == 'drag')
+        .length;
+    expect(dragSent, 2);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(
+        host
+            .actionEvents()
+            .where((e) => e['type'] == 'mouse' && e['action'] == 'drag')
+            .length,
+        dragSent);
+    await _letNoticePass(tester, host);
+    await tester.tap(find.byKey(const ValueKey('drag-lock-toggle')));
+    await tester.pump();
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 30));
+
+    // Empty response: unconfirmed notice, no automatic replay.
+    host.reset();
+    host.inputHandler = (events, args) async => null;
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('Input not confirmed'), findsOneWidget);
+    var clicks = host
+        .actionEvents()
+        .where((e) => e['type'] == 'mouse' && e['action'] == 'click')
+        .length;
+    expect(clicks, 1);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(
+        host
+            .actionEvents()
+            .where((e) => e['type'] == 'mouse' && e['action'] == 'click')
+            .length,
+        clicks);
+    await _letNoticePass(tester, host);
+
+    // Timeout: reported, never replayed.
+    host.reset();
+    host.inputHandler = (events, args) async =>
+        throw TimeoutException('no answer');
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('Input timed out'), findsOneWidget);
+    clicks = host
+        .actionEvents()
+        .where((e) => e['type'] == 'mouse' && e['action'] == 'click')
+        .length;
+    expect(clicks, 1);
+    // Rate limit: a different failure within the notice window is not shown.
+    host.inputHandler = (events, args) async =>
+        throw PlatformException(code: 'computer_offline', message: 'offline');
+    final surfaceCenter = tester.getCenter(
+        find.byKey(const ValueKey('mac-desktop-surface')));
+    await tester.tapAt(surfaceCenter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('Input timed out'), findsOneWidget);
+    expect(find.textContaining('Input not sent'), findsNothing);
+    expect(
+        host
+            .actionEvents()
+            .where((e) => e['type'] == 'mouse' && e['action'] == 'click')
+            .length,
+        2);
+    await _letNoticePass(tester, host);
+
+    // PlatformException on a shortcut (copy) is reported too and not replayed.
+    host.reset();
+    host.inputHandler = (events, args) async =>
+        throw PlatformException(code: 'computer_offline', message: 'offline');
+    await tester.tap(find.byKey(const ValueKey('remote-shortcuts')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('shortcut-copy')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('Input not sent'), findsOneWidget);
+    final keySent = host
+        .actionEvents()
+        .where((e) => e['type'] == 'key' && e['key'] == 'c')
+        .length;
+    expect(keySent, 1);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(
+        host
+            .actionEvents()
+            .where((e) => e['type'] == 'key' && e['key'] == 'c')
+            .length,
+        keySent);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('stale response arriving after reconnect is fenced and cannot block new input',
+      (tester) async {
+    final host = _FakeHost();
+    host.install(tester.binding);
+    final firstClick = Completer<Map<String, Object?>>();
+    final secondClick = Completer<Map<String, Object?>>();
+    var clicks = 0;
+    host.inputHandler = (events, args) {
+      if (events.any((e) => e['type'] == 'mouse')) {
+        clicks++;
+        return clicks == 1 ? firstClick.future : secondClick.future;
+      }
+      return Future.value({'ok': true, 'applied': events.length});
+    };
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(computer: {'id': 'fixture', 'label': 'Mac'})));
+    await tester.pump();
+    host.frame(seq: 1);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    expect(clicks, 1);
+    // Background/lock interrupts the in-flight request.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    host.frame(seq: 1);
+    await tester.pump();
+    // A new session registers and sends even though the old response is pending.
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    expect(clicks, 2);
+    secondClick.complete({'ok': true, 'applied': 1, 'cursor': 'notAllowed'});
+    await tester.pump();
+    expect(find.byKey(const ValueKey('remote-cursor-windows-notAllowed')),
+        findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('remote-status-expand'))); await tester.pump();
+    final confirmedBefore = tester
+        .widget<Text>(find.byKey(const ValueKey('remote-last-confirmed')))
+        .data;
+    // Old response arrives late and out of order: ignored completely.
+    firstClick.complete({'ok': false, 'applied': 0, 'cursor': 'pointer'});
+    await tester.pump();
+    expect(find.byKey(const ValueKey('remote-cursor-windows-notAllowed')),
+        findsOneWidget);
+    expect(find.textContaining('Input not confirmed'), findsNothing);
+    expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('remote-last-confirmed')))
+            .data,
+        isNot(contains('None yet')));
+    expect(confirmedBefore, isNotNull);
+    final sessions = host.allEvents
+        .where((e) => e['type'] == 'control')
+        .map((e) => e['session'])
+        .toSet();
+    expect(sessions.length, greaterThanOrEqualTo(2));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('rotation and device switch release held input and fence the old Mac',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(400, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final host = _FakeHost();
+    host.install(tester.binding);
+    final oldClick = Completer<Map<String, Object?>>();
+    var clickCount = 0;
+    host.inputHandler = (events, args) {
+      if (events.any(
+          (e) => e['type'] == 'mouse' && e['action'] == 'click')) {
+        clickCount++;
+        if (clickCount == 1) return oldClick.future;
+        return Future.value({'ok': true, 'applied': events.length});
+      }
+      return Future.value({'ok': true, 'applied': events.length});
+    };
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(
+            computer: {'id': 'mac-A', 'label': 'Mac A'})));
+    await tester.pump();
+    await tester.pump();
+    host.frame(seq: 1);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('drag-lock-toggle')));
+    await tester.pump();
+    expect(
+        host.actionEvents().any(
+            (e) => e['type'] == 'mouse' && e['action'] == 'down'),
+        isTrue);
+    // Rotation releases the active drag and sends a release fence.
+    final beforeRotation = host.inputCalls.length;
+    tester.view.physicalSize = const Size(800, 400);
+    await tester.pump();
+    await tester.pump();
+    final rotatedEvents = host.inputCalls
+        .skip(beforeRotation)
+        .expand((c) => (c['events'] as List).cast<Map<String, Object?>>())
+        .toList();
+    expect(rotatedEvents.any((e) => e['type'] == 'release'), isTrue);
+    expect(
+        rotatedEvents
+            .where((e) => e['type'] == 'mouse')
+            .last['action'],
+        'up');
+    expect(
+        rotatedEvents.any(
+            (e) => e['type'] == 'mouse' && e['action'] == 'down'),
+        isFalse);
+
+    // Start an input on Mac A that will answer after switching to Mac B.
+    tester.view.physicalSize = const Size(400, 800);
+    await tester.pump();
+    await tester.pump();
+    host.frame(seq: 2);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    expect(clickCount, 1);
+    host.inputCalls.clear();
+
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(
+            computer: {'id': 'mac-B', 'label': 'Mac B'})));
+    await tester.pump();
+    final releasedToOld = host.inputCalls
+        .where((c) => c['id'] == 'mac-A')
+        .expand((c) => (c['events'] as List).cast<Map<String, Object?>>())
+        .toList();
+    expect(releasedToOld.any((e) => e['type'] == 'release'), isTrue);
+    expect(
+        host.inputCalls.any((c) => c['id'] == 'mac-B'), isFalse);
+
+    // Mac B needs its own fresh frame before input is accepted.
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    expect(host.inputCalls.where((c) => c['id'] == 'mac-B'), isEmpty);
+    host.frame(seq: 1);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('right-click')));
+    await tester.pump();
+    final toB = host.inputCalls
+        .where((c) => c['id'] == 'mac-B')
+        .expand((c) => (c['events'] as List).cast<Map<String, Object?>>())
+        .toList();
+    expect(
+        toB.where((e) =>
+            e['type'] == 'mouse' &&
+            e['action'] == 'click' &&
+            e['button'] == 'right'),
+        hasLength(1));
+    expect(
+        host.actionEvents().where((e) => e['type'] == 'mouse' && e['action'] == 'down'),
+        isEmpty);
+    // The old Mac response arriving late must not affect Mac B's screen.
+    oldClick.complete({'ok': false, 'applied': 0});
+    await tester.pump();
+    expect(find.textContaining('Input not confirmed'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+}
+
+class _FakeHost {
+  _FakeHost({Map<String, Object?>? info})
+      : info = info ??
+            const {
+              'running': true,
+              'screenRecording': true,
+              'accessibility': true,
+              'controlAvailable': true,
+            };
+  Map<String, Object?> info;
+  final inputCalls = <Map<String, Object?>>[];
+  Future<Object?> Function(List<Map<String, Object?>> events, Map args)?
+      inputHandler;
+  int starts = 0;
+  int frameSeq = 0;
+  late MockStreamHandlerEventSink video;
+  static const _channel = MethodChannel('com.openmausbot.android/frontend');
+  static const _videoEvents =
+      EventChannel('com.openmausbot.android/frontend/desktop-video-events');
+  static const _stream =
+      EventChannel('com.openmausbot.android/frontend/desktop-stream');
+
+  void install(TestWidgetsFlutterBinding binding) {
+    final messenger = binding.defaultBinaryMessenger;
+    messenger.setMockStreamHandler(
+        _stream,
+        MockStreamHandler.inline(onListen: (_, sink) {
+          sink.error(code: 'stream_unsupported');
+        }));
+    messenger.setMockStreamHandler(
+        _videoEvents,
+        MockStreamHandler.inline(onListen: (_, sink) {
+          video = sink;
+        }));
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      switch (call.method) {
+        case 'getComputerDesktopInfo':
+          return info;
+        case 'startDesktopVideo':
+          return {'textureId': ++starts};
+        case 'stopDesktopVideo':
+          return null;
+        case 'getComputerDesktopWindows':
+          return {'activeWindowId': 0, 'windows': const []};
+        case 'focusComputerDesktopWindow':
+          return {'ok': true};
+        case 'sendComputerDesktopInput':
+          final args = Map<String, Object?>.from(call.arguments as Map);
+          final events = (args['events'] as List? ?? const [])
+              .map((e) => Map<String, Object?>.from(e as Map))
+              .toList();
+          inputCalls.add({'id': args['id'], 'events': events});
+          if (events.every(
+              (e) => e['type'] == 'control' || e['type'] == 'release')) {
+            return {'ok': true, 'applied': 0};
+          }
+          if (inputHandler != null) return inputHandler!(events, args);
+          return {'ok': true, 'applied': events.length};
+      }
+      return null;
+    });
+  }
+
+  void frame({int? seq}) {
+    final next = seq ?? ++frameSeq;
+    if (next > frameSeq) frameSeq = next;
+    video.success({
+      'textureId': starts,
+      'rendered': 1,
+      'seq': next,
+      'width': 1280,
+      'height': 832,
+      'fps': 30,
+    });
+  }
+
+  List<Map<String, Object?>> get allEvents => inputCalls
+      .expand((call) => (call['events'] as List).cast<Map<String, Object?>>())
+      .toList();
+
+  List<Map<String, Object?>> actionEvents() => allEvents
+      .where((e) => e['type'] != 'control' && e['type'] != 'release' && e['type'] != 'cursorConfig')
+      .toList();
+
+  void reset() {
+    inputCalls.clear();
+    inputHandler = null;
+  }
+}
+
+Future<void> _letNoticePass(WidgetTester tester, _FakeHost host) async {
+  // Keep the picture fresh while the SnackBar's own 4s timer runs out.
+  for (var i = 0; i < 12; i++) {
+    host.frame();
+    await tester.pump(const Duration(milliseconds: 450));
+  }
+  await tester.pump(const Duration(milliseconds: 300));
 }

@@ -29,7 +29,7 @@ export const MOZE_BOARDS_PROMPT = [
   "- Table: {\"board_id\":\"<board>\",\"block_id\":\"compare\",\"block\":{\"type\":\"table\",\"title\":\"Compare\",\"content\":{\"columns\":[\"Plan\",\"Price\"],\"rows\":[[\"Basic\",\"10\"],[\"Pro\",\"20\"]]}}}",
   "- Attachment (attach_file first): {\"board_id\":\"<board>\",\"block_id\":\"report\",\"block\":{\"type\":\"attachment\",\"title\":\"Report\",\"content\":{\"attachments\":[{\"path\":\"<boardAttachmentPath>\",\"name\":\"report.pdf\"}]}}}",
   "- OpenCode Go live usage: {\"board_id\":\"<board>\",\"block_id\":\"usage\",\"block\":{\"type\":\"opencode-go\",\"title\":\"OpenCode Go\",\"content\":{}}}",
-  "- Any other usage/quota card (ChatGPT, Claude, VPS — native bars + refresh, never markdown/html): {\"board_id\":\"<board>\",\"block_id\":\"chatgpt\",\"block\":{\"type\":\"usage\",\"title\":\"ChatGPT\",\"content\":{\"service\":\"ChatGPT\",\"badge\":\"Plus\",\"meters\":[{\"label\":\"5h\",\"percent\":1,\"resetsAt\":\"...\"}],\"refreshPrompt\":\"刷新额度并更新此卡片\"}}}",
+  "- Any other subscription usage/quota card (ChatGPT, Claude, Kimi Code — native bars refreshed directly from provider APIs by Moze, never markdown/html and never model-prompt refresh): {\"board_id\":\"<board>\",\"block_id\":\"chatgpt\",\"block\":{\"type\":\"usage\",\"title\":\"ChatGPT\",\"content\":{\"service\":\"ChatGPT\",\"badge\":\"Plus\",\"meters\":[{\"label\":\"5h\",\"percent\":1,\"resetsAt\":\"...\"}]}}}",
   "- Other native types: status {summary?,items:[{label,state,value?,detail?}]}, kv {items:[{label,value,copyable?,badge?}]}, progress {percent?,summary?,steps:[{label,state}]}, metric {value,unit?,detail?,delta?,trend?}.",
   "- Only write boards from moze_board_list, leave user blocks alone, and never put credentials.",
 ].join("\n");
@@ -55,7 +55,7 @@ export const MOZE_BOARD_TOOL_DEFINITIONS = [
   },
   {
     name: "moze_board_put",
-    description: "Add or replace a result block on a Moze board using the same block_id for updates. Use only boards from moze_board_list/create. Leave user blocks to the user. Use opencode-go for OpenCode Go usage, and usage for any other quota/usage card (native bars + refreshPrompt). For file blocks attach_file in this chat first, then use its returned saved path. Never include credentials.",
+    description: "Add or replace a result block on a Moze board using the same block_id for updates. Use only boards from moze_board_list/create. Leave user blocks to the user. Use opencode-go for OpenCode Go usage, and usage for any subscription quota card (ChatGPT, Claude, Kimi Code; native bars refreshed directly by Moze from provider APIs — omit refreshPrompt on usage cards). For file blocks attach_file in this chat first, then use its returned saved path. Never include credentials.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["board_id", "block_id", "block"],
       properties: {

@@ -6,7 +6,7 @@ import { CONTROL_TOKEN_HEADER, createControlServer } from "../src/control.ts";
 import { DeviceRegistry } from "../src/devices.ts";
 import { createE2EOrigin } from "../src/e2e/origin.ts";
 import { createPhoneSnapshotStore } from "../src/phone-workspace-snapshot.ts";
-import { createPhoneRelay, relayId, validPhoneRequest } from "../src/phone-relay.ts";
+import { createContinuationHandoffStore, createPhoneRelay, relayId, validPhoneRequest } from "../src/phone-relay.ts";
 import { createProxyHandler } from "../src/proxy.ts";
 import { ensureCompanionTls } from "../src/tls.ts";
 
@@ -386,3 +386,188 @@ it("runs control → pinned local TLS → real paired registry → control; deni
     relay.clear(other.device.id);
   }
 }, 15000);
+
+it("gates bidirectional continuation handoff independently, deduplicates lost receipts, and refuses revoking accepted copies", async () => {
+  const {mkdtempSync, rmSync} = await import("node:fs");
+  const {tmpdir} = await import("node:os");
+  const {join} = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "omb-handoff-600-"));
+  vi.resetModules();
+  vi.stubEnv("HOME", dir);
+  vi.stubEnv("OMB_DATA_DIR", dir);
+  const { DeviceRegistry: FreshDevices } = await import("../src/devices.ts");
+  const devices = new FreshDevices();
+  const handoffs = createContinuationHandoffStore();
+  const controlToken = "t".repeat(43);
+  const tls = ensureCompanionTls(dir);
+  const proxy = createProxyHandler({
+    continuationHandoffs: handoffs,
+    harnessPort: 9,
+    authenticate: (t) => devices.authenticate(t),
+    confirmClientCapabilities: (id, v) => { devices.confirmClientCapabilities(id, v); },
+    redeem: (c, n, r, rep, v) => devices.redeem(c, n, r, rep, v),
+    serverName: () => "Mac-QA",
+    desktop: () => null,
+  });
+  const control = createControlServer({
+    continuationHandoffs: handoffs,
+    devices,
+    controlToken: () => controlToken,
+    companionPort: 0,
+    discovery: () => ({ advertising: false, name: "Mac-QA" }),
+  });
+  const listenSrv = (s: Server) => new Promise<number>((res) => s.listen(0, "127.0.0.1", () => res((s.address() as { port: number }).port)));
+  const lan = httpsServer({ key: tls.key, cert: tls.cert }, (req, res) => proxy(req, res, "lan"));
+  const lanPort = await listenSrv(lan);
+  const ctrlPort = await listenSrv(control);
+
+  const phoneReq = (method: string, path: string, token: string, body?: object) =>
+    new Promise<{ status: number; data: Record<string, unknown> }>((resolve, reject) => {
+      const payload = body ? JSON.stringify(body) : "";
+      const req = httpsRequest({
+        hostname: "127.0.0.1", port: lanPort, path, method, rejectUnauthorized: false,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "x-moze-client-capabilities": "2",
+          ...(body ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+        },
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, data: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+      });
+      req.on("error", reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+
+  const ctrlReq = async (method: string, path: string, body?: object) => {
+    const res = await fetch(`http://127.0.0.1:${ctrlPort}${path}`, {
+      method,
+      headers: {
+        [CONTROL_TOKEN_HEADER]: controlToken,
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, data: await res.json() as Record<string, unknown> };
+  };
+
+  try {
+    const win = devices.openPairing();
+    const paired = devices.redeem(win.code, "Phone-QA", undefined, undefined, 2);
+    if ("error" in paired) throw new Error(paired.error);
+    const { device, token } = paired;
+    expect(device.continuationHandoffAccess).toBe(false);
+
+    // Even if desktopControl is turned on, continuationHandoff must NOT be inherited!
+    expect((await ctrlReq("POST", `/devices/${device.id}/desktop-control`)).status).toBe(200);
+    const offerBody = {
+      schemaVersion: 1,
+      handoffId: "handoff_phone_1",
+      workspaceScope: "local",
+      hasSharedWorkspaceAccess: true,
+      location: { kind: "composer", botId: "bot1", threadId: "t1", cursorOffset: 12 },
+      contentConsent: { includeLocation: true, includeDraft: true, includeDocCopy: false, includeAttachments: false },
+      draftText: "请先确认预算表格",
+    };
+    expect((await phoneReq("POST", "/api/companion/handoff/offer", token, offerBody)).status).toBe(403);
+
+    // Explicitly enable continuationHandoffAccess.
+    expect((await ctrlReq("POST", `/devices/${device.id}/continuation-handoff`)).status).toBe(200);
+    const firstOffer = await phoneReq("POST", "/api/companion/handoff/offer", token, offerBody);
+    expect(firstOffer.status).toBe(201);
+    expect(firstOffer.data.deduplicated).toBe(false);
+
+    // Lost-receipt retry with identical handoffId + payload deduplicates (no second copy).
+    const retryOffer = await phoneReq("POST", "/api/companion/handoff/offer", token, offerBody);
+    expect(retryOffer.status).toBe(200);
+    expect(retryOffer.data.deduplicated).toBe(true);
+
+    // Mac accepts once -> writeCount == 1; read-only status verify never increments writeCount.
+    const accepted = await ctrlReq("POST", "/handoff/handoff_phone_1/respond", { decision: "accept" });
+    expect(accepted.status).toBe(200);
+    expect((accepted.data.handoff as { status: string; writeCount: number }).status).toBe("accepted");
+    expect((accepted.data.handoff as { writeCount: number }).writeCount).toBe(1);
+
+    const readVerify = await phoneReq("GET", "/api/companion/handoff/handoff_phone_1", token);
+    expect(readVerify.status).toBe(200);
+    expect((readVerify.data.handoff as { writeCount: number }).writeCount).toBe(1);
+
+    // Revoking an already-accepted handoff must fail honestly without claiming remote copy deletion.
+    const revokeAccepted = await phoneReq("POST", "/api/companion/handoff/handoff_phone_1/revoke", token, {});
+    expect(revokeAccepted.status).toBe(409);
+    expect(revokeAccepted.data.code).toBe("already_accepted");
+
+    // Mac -> Phone handoff + revoke while pending succeeds.
+    const macOffer = await ctrlReq("POST", "/handoff/offer-to-phone", {
+      deviceId: device.id,
+      schemaVersion: 1,
+      handoffId: "handoff_mac_1",
+      workspaceScope: "local",
+      hasSharedWorkspaceAccess: false,
+      location: { kind: "doc", docId: "doc_1", cursorOffset: 0 },
+      contentConsent: { includeLocation: true, includeDraft: false, includeDocCopy: true, includeAttachments: false },
+      docCopy: { docId: "doc_1", title: "Pitch", markdown: "# Pitch\nHello" },
+    });
+    expect(macOffer.status).toBe(201);
+    const macRevoke = await ctrlReq("POST", "/handoff/handoff_mac_1/revoke");
+    expect(macRevoke.status).toBe(200);
+    expect((macRevoke.data.handoff as { status: string }).status).toBe("revoked");
+
+    // Non-shared workspace cannot send draft without docCopy.
+    const restricted = await phoneReq("POST", "/api/companion/handoff/offer", token, {
+      ...offerBody,
+      handoffId: "handoff_restricted",
+      hasSharedWorkspaceAccess: false,
+    });
+    expect(restricted.status).toBe(403);
+    expect(restricted.data.code).toBe("handoff_workspace_restricted");
+  } finally {
+    await new Promise<void>((r) => lan.close(() => r()));
+    await new Promise<void>((r) => control.close(() => r()));
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15000);
+
+it("persists continuation handoffs across restart with zero writes on read-only verify", async () => {
+  const { mkdtempSync, rmSync, statSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "omb-handoff-persist-601-"));
+  const file = join(dir, "continuation-handoffs.json");
+  try {
+    const storeA = createContinuationHandoffStore(Date.now, file);
+    const offered = storeA.offer("dev_1", "Pixel", "phoneToMac", {
+      schemaVersion: 1,
+      handoffId: "hoff_persist_001",
+      workspaceScope: "mac:qa",
+      hasSharedWorkspaceAccess: true,
+      location: { kind: "chat", threadId: "t_friday", messageId: "m_21", title: "Friday" },
+      contentConsent: { includeLocation: true, includeDraft: true },
+      draftText: "继续修改预算段落",
+    });
+    expect(offered.ok).toBe(true);
+    if (!offered.ok) return;
+    const accepted = storeA.respond("dev_1", "hoff_persist_001", "accept", "phoneToMac");
+    expect(accepted.ok).toBe(true);
+    const writesBeforeRestart = storeA.diskWriteCount();
+    expect(writesBeforeRestart).toBe(2);
+    const mode = statSync(file).mode & 0o777;
+    expect(mode).toBe(0o600);
+    const mtimeBefore = statSync(file).mtimeMs;
+
+    // Simulate Companion restart with brand-new store reading persisted file.
+    const storeB = createContinuationHandoffStore(Date.now, file);
+    const readBack = storeB.getReadOnly("dev_1", "hoff_persist_001");
+    expect(readBack).not.toBeNull();
+    expect(readBack?.digestSha256).toBe(offered.handoff.digestSha256);
+    expect(readBack?.status).toBe("accepted");
+    expect(readBack?.writeCount).toBe(1);
+    expect(storeB.diskWriteCount()).toBe(0);
+    expect(statSync(file).mtimeMs).toBe(mtimeBefore);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -41,7 +41,7 @@ describe("brand", () => {
 
   it("names the product Moze only in Community mode and preserves custom branding", () => {
     applyBrand({ brand: DEFAULT_BRAND, source: "default", file: "" });
-    if (import.meta.env.MODE === "moze-community") expect(productName()).toBe("Moze");
+    if (["moze-community", "moze-daily"].includes(import.meta.env.MODE)) expect(productName()).toBe("Moze");
     else expect(productName()).toBe("MausBot");
     expect(brand().name).toBe("OpenMausBot");
     applyBrand({ brand: { name: "Acme Bots" }, source: "file", file: "/data/brand.json" });
@@ -71,5 +71,5 @@ describe("the tab icon", () => {
 it.each(["index.html", "rail.html"])("%s starts with the product's name as its title", (page) => {
   const html = readFileSync(new URL(`../../${page}`, import.meta.url), "utf8");
   expect(html).toContain("<title>Moze</title>");
-  if (import.meta.env.MODE === "moze-community") expect(PRODUCT_NAME).toBe("Moze");
+  if (["moze-community", "moze-daily"].includes(import.meta.env.MODE)) expect(PRODUCT_NAME).toBe("Moze");
 });

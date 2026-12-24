@@ -9,9 +9,11 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'moze_selectable_text.dart';
+import 'core/moze_diagnostics_log.dart';
 
 const _board = MethodChannel('com.openmausbot.android/moze-board');
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
+const _exampleVpsEndpoint = 'https://vps.example.invalid';
 
 typedef _VpsMap = Map<String, Object?>;
 
@@ -55,7 +57,9 @@ class _VpsSitesPageState extends State<VpsSitesPage> {
       if (mounted && rawWs != null) {
         setState(() => _activeWorkspace = _asMap(rawWs));
       }
-    } catch (_) {}
+    } catch (e, st) {
+          mozeLog.warn('vps_sites_page', 'caught exception in vps_sites_page._asMap', e, st);
+        }
   }
 
   Future<void> _load() async {
@@ -99,12 +103,12 @@ class _VpsSitesPageState extends State<VpsSitesPage> {
     final endpointCtl = TextEditingController(
       text: '${_config['endpoint'] ?? ''}'.isNotEmpty
           ? '${_config['endpoint']}'
-          : 'https://vps.example.invalid',
+          : '',
     );
     final labelCtl = TextEditingController(
       text: '${_config['label'] ?? ''}'.isNotEmpty
           ? '${_config['label']}'
-          : 'Example VPS',
+          : '',
     );
     final tokenCtl = TextEditingController();
     final hasToken = _config['hasToken'] == true;
@@ -119,7 +123,7 @@ class _VpsSitesPageState extends State<VpsSitesPage> {
               controller: endpointCtl,
               decoration: InputDecoration(
                 labelText: _label(dialogContext, 'Control Endpoint URL', '托管控制地址'),
-                hintText: 'https://vps.example.invalid',
+                hintText: _exampleVpsEndpoint,
               ),
             ),
             const SizedBox(height: 12),
@@ -260,7 +264,7 @@ class _VpsSitesPageState extends State<VpsSitesPage> {
     }
     if (!mounted) return;
     await showModalBottomSheet<void>(
-      sheetAnimationStyle: MozeMotion.style(context),
+      sheetAnimationStyle: MozeMotion.sheetStyle(context),
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
@@ -383,7 +387,7 @@ class _VpsSitesPageState extends State<VpsSitesPage> {
               child: Text(
                 '${_config['label'] ?? ''}'.trim().isNotEmpty
                     ? '${_config['label']}'
-                    : '${_overview['domain'] ?? 'Example VPS'}',
+                    : '${_overview['domain'] ?? 'VPS'}',
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),

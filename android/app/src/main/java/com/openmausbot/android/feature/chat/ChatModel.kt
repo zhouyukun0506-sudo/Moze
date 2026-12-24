@@ -467,11 +467,14 @@ internal data class ChatThread(
     val fusion: Map<String, Any>? = null,
     val contextTokens: Int? = null,
     val contextWindow: Int? = null,
+    val originThreadId: String? = null,
+    val originMessageId: String? = null,
 ) {
     companion object {
         fun from(json: JSONObject): ChatThread {
             val selection = json.optJSONObject("modelSelection")
             val context = json.optJSONObject("usage")?.optJSONObject("context")
+            val origin = json.optJSONObject("origin")
             return ChatThread(
                 fusion = json.optJSONObject("fusion")?.let {
                     mapOf("enabled" to it.optBoolean("enabled"), "note" to it.optString("note"),
@@ -493,6 +496,8 @@ internal data class ChatThread(
                 model = selection?.optString("model")?.takeIf { it.isNotBlank() },
                 variant = selection?.optString("variant")?.takeIf { it.isNotBlank() },
                 effort = selection?.optString("effort")?.takeIf { it.isNotBlank() },
+                originThreadId = origin?.optString("threadId")?.takeIf { it.isNotBlank() },
+                originMessageId = origin?.optString("messageId")?.takeIf { it.isNotBlank() },
             )
         }
     }
@@ -680,7 +685,7 @@ internal data class ChatModelCatalog(val options: List<ChatModelOption>) {
     }
 }
 
-internal class ChatApiException(message: String, val status: Int = 0) : Exception(message)
+internal class ChatApiException(message: String, val status: Int = 0, val body: String? = null) : Exception(message)
 
 /** The `attached-file` tags the web composer embeds for its attachment chips. */
 internal val ATTACHED_TAG = Regex("<attached-(?:file|image)\\b[^>]*?/?>")

@@ -9,9 +9,9 @@ import { resolveClaudeConfigDir } from "./drivers/claude.ts";
 import { codexHome } from "./drivers/codex-identity.ts"; import { chatgptAccountHome, chatgptAccountSignsInByDevice } from "./drivers/codex-account-home.ts";
 import { codexHasCredits } from "./codex-credits.ts";
 import { antigravityNativePlanUsage, antigravityPlanUsage, antigravityRunsNativeCli } from "./drivers/antigravity-usage-limits.ts";
-import { harnessHome, sealedFixture } from "./env-path.ts";
+import { harnessHome, sealedFixture } from "./env-path.ts"; import { fetchKimiPlanUsage, readKimiPlanCredential } from "./plan-usage-kimi.ts";
 
-export type PlanDriver = "claude" | "codex" | "grok" | "opencode" | "antigravity";
+export type PlanDriver = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "kimi";
 
 export interface PlanWindow {
   available: boolean;
@@ -79,7 +79,7 @@ export interface PlanAccount {
 export interface PlanCredential {
   token: string | null;
   accountId: string | null;
-  expired: boolean;
+  expired: boolean; refreshToken?: string | null; credentialPath?: string | null;
 }
 
 export interface CredentialReader {
@@ -136,14 +136,14 @@ const WEEK_MAX_SECONDS = 9 * 86400;
 const MONTH_MIN_SECONDS = 27 * 86400;
 const MONTH_MAX_SECONDS = 32 * 86400;
 
-const DRIVER_OF: Record<string, PlanDriver> = { claudeAgent: "claude", codex: "codex", grokAgent: "grok", opencodeGo: "opencode", antigravityAgent: "antigravity" };
+const DRIVER_OF: Record<string, PlanDriver> = { claudeAgent: "claude", codex: "codex", grokAgent: "grok", opencodeGo: "opencode", antigravityAgent: "antigravity", kimiAgent: "kimi" };
 
 const PRODUCT_NAME: Record<PlanDriver, string> = {
   claude: "Claude",
   codex: "Codex",
   grok: "Grok",
   opencode: "OpenCode",
-  antigravity: "Antigravity",
+  antigravity: "Antigravity", kimi: "Kimi Code",
 };
 
 export function planAccountsFromInstances(instances: InstanceConfigMap, env: NodeJS.ProcessEnv = process.env): PlanAccount[] {
@@ -265,7 +265,7 @@ export function fileCredentialReader(source: CredentialSource): CredentialReader
       const at = now();
       if (account.driver === "claude") return readClaudeCredential(account, merged, source, at);
       if (account.driver === "codex") return readCodexCredential(merged, source.readText, at);
-      if (account.driver === "opencode") return readOpenCodeCredential(merged, source.readText, at);
+      if (account.driver === "opencode") return readOpenCodeCredential(merged, source.readText, at); if (account.driver === "kimi") return readKimiPlanCredential(merged, source.readText, at, account.configDir);
       return readGrokCredential(merged, source.readText, at);
     },
   };
@@ -919,7 +919,7 @@ async function fetchProvider(account: PlanAccount, deps: PlanUsageDeps): Promise
   } catch {
     return account.driver === "opencode" ? null : errorRow(account, signInAgain(account.driver));
   }
-  if (credential.expired || !credential.token) return account.driver === "opencode" && !credential.expired ? null : errorRow(account, signInAgain(account.driver));
+  if (account.driver === "kimi") return fetchKimiPlanUsage(account, credential, deps); if (credential.expired || !credential.token) return account.driver === "opencode" && !credential.expired ? null : errorRow(account, signInAgain(account.driver));
   try {
     if (account.driver === "claude") return await fetchClaude(account, credential.token, deps);
     if (account.driver === "codex") return await fetchCodex(account, credential.token, credential.accountId, deps);

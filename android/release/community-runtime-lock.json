@@ -1,0 +1,210 @@
+{
+  "evidenceSha256": {
+    "android": "9781f2c92a0becf0fc1f10ea57efe3dfa0b55dffe3c36e8659debb0156b6ae0b",
+    "mac": "7888691f6e11db4556087bd2cde810476323aeb11c4e74c26b512b613018c08e"
+  },
+  "platforms": {
+    "android": {
+      "androidAssets": {
+        "files": 4708,
+        "sha256": "c6e3039094f6bdff54923a7a6100d917a5670239d95e41170790b1113f65dc00"
+      },
+      "androidJni": {
+        "files": 3,
+        "sha256": "40658f42f7ad9146c45d13e2977ecaf66471205851af6b41c3e39ab5d5182395"
+      },
+      "server": {
+        "files": 2258,
+        "sha256": "6287691d8e6ed6dfa10ae6d811097eb7fb66fc96f84dd472b0caca2f9ee054a3"
+      }
+    },
+    "mac": {
+      "companion": {
+        "files": 42,
+        "sha256": "cf294996b9bc00e97bba180a734dcae73f21229c04f789aafb4637e011313508"
+      },
+      "macNode": {
+        "files": 2,
+        "sha256": "16c438baeb762da4ab620e794a8a418db5ae354a3083b77a67ce28233b3394dc"
+      },
+      "server": {
+        "files": 2242,
+        "sha256": "07c578222548a86e8a4c7dc6de4a726345479a46cc1b88faa16a4161bafc3e74"
+      }
+    }
+  },
+  "profile": "community-byo",
+  "publishable": false,
+  "schema": 2,
+  "scope": "unsigned-local-candidate",
+  "source": {
+    "android/app/build.gradle.kts": {
+      "files": 1,
+      "sha256": "4db229b496c929521f66c2fea1c7732ee6f99ca37f3a0d9ed3fbbe6a35ad3c01"
+    },
+    "android/app/src/main/AndroidManifest.xml": {
+      "files": 1,
+      "sha256": "a5eef441ee24d340d16bbf673477533dcb7d2cf52da9989fe2f7e6355a2fdc0e"
+    },
+    "android/app/src/main/java": {
+      "files": 224,
+      "sha256": "c241c998d05f17cb0c2bb26dc7166087dcbfcaffbc54006c2f5caaa6f20ab009"
+    },
+    "android/app/src/main/res": {
+      "files": 96,
+      "sha256": "42bf5ccfc73d1dd8c7675579881ef3f516879dcd4e03c82d8d90c8dcf9393270"
+    },
+    "android/cloud": {
+      "files": 5,
+      "sha256": "2b8d4f24d9ca9f00e472d1da67ae23b9f209383b1172145719564eae7f26caee"
+    },
+    "android/flutter_module/assets": {
+      "files": 122,
+      "sha256": "138659863cab4ba2665b514257b70aeb57401f9f5bfbf8c4696d1281615fb4d5"
+    },
+    "android/flutter_module/lib": {
+      "files": 249,
+      "sha256": "a861b307dfa3424f33ccd29ba7df40a07b7a577e3a3865998a43bd9fba80b260"
+    },
+    "android/flutter_module/pubspec.lock": {
+      "files": 1,
+      "sha256": "11673ec2007d7a940cc1797df1ce5388d1fa2c9c8534081c70b6c7dbf4aaf175"
+    },
+    "android/flutter_module/pubspec.yaml": {
+      "files": 1,
+      "sha256": "d026f86ab51fbd506bbe0fe021252801bb28bfc4b4a60c25e959b698e5fbf5e4"
+    },
+    "android/macos_host/lib": {
+      "files": 1,
+      "sha256": "debfa98a4c0cd7f76e9f89ac335c87e1002901f279f0ba337bc4a12640c11042"
+    },
+    "android/macos_host/macos/Runner.xcodeproj/project.pbxproj": {
+      "files": 1,
+      "sha256": "6f15958c4d49c4c877ddd609c4994acf1248f310bbd2c06e8ca494fda27a4456"
+    },
+    "android/macos_host/macos/Runner/Info.plist": {
+      "files": 1,
+      "sha256": "0d24658c899cbfeab2dc79d18a361de2d596e7f29f0e7112074e60a02d40d5d7"
+    },
+    "android/macos_host/macos/Runner/MozeFrontendBridge.swift": {
+      "files": 1,
+      "sha256": "99e059408c5110e41f4e99e82a51961b5e1c8cfb274d896b83510a9cf60bae56"
+    },
+    "android/macos_host/pubspec.lock": {
+      "files": 1,
+      "sha256": "7f59a28b21b571988dd76436b72965630dac6326b49b8f8c14c1cabe0575b728"
+    },
+    "android/scripts": {
+      "files": 63,
+      "sha256": "c7aeb5775557338b6d57af23a43d33be253781ad9afcc19d6be8bc399ea57f81"
+    },
+    "docs/licenses": {
+      "files": 1,
+      "sha256": "54a0061fc79d7f63d070e0484b0a404c75a633f5b3dd93418c259354ebbbd535"
+    },
+    "docs/upstream-notice-provenance.json": {
+      "files": 1,
+      "sha256": "3505311fa04476fd16e06c6ce25c945e17497a6aad21426552b470f305527f7e"
+    },
+    "patches": {
+      "files": 9,
+      "sha256": "550da0ddf10ad1e4c93262a5becb6bdb5ee1a2ca3af1b87f85964ddbc66dffd5"
+    },
+    "scripts": {
+      "files": 25,
+      "sha256": "377fdd2857f34856132394f901d381cd15e485b5d18a27b7193378f01df49f0f"
+    },
+    "tools/runtime-locks": {
+      "files": 3,
+      "sha256": "fd65ddc1bfe5150414b81c588e3c7ea873d45642f0ab3ae2b8d09781b65cda13"
+    },
+    "tools/stage-community-macos-inputs.py": {
+      "files": 1,
+      "sha256": "24bf32fa5cf7541ea12c6d9b774b214bd76186d31f001c849145528a1e5a6c75"
+    },
+    "upstream/LICENSE": {
+      "files": 1,
+      "sha256": "81d91c70b7da1c0cce7af9de919deeff48110b84053c4484199ee29352a874da"
+    },
+    "upstream/LICENSING.md": {
+      "files": 1,
+      "sha256": "4f1a240713eded321b2aae1e47c596f13f6af17b21e96753d9a7299890c8803e"
+    },
+    "upstream/NOTICE": {
+      "files": 1,
+      "sha256": "34f60a0df5768239383ca85a59c72a227ca2bf9c1d7c75275e2d748f6e1dba86"
+    },
+    "upstream/companion": {
+      "files": 102,
+      "sha256": "28108cb8fd6362c86faf407d6ffef58d8127f6a497666e83191263d802f9542a"
+    },
+    "upstream/connector": {
+      "files": 45,
+      "sha256": "df5450469427a93674d18fa70686bcdc151e8b2fcd720284d45ea23d92474601"
+    },
+    "upstream/electron": {
+      "files": 607,
+      "sha256": "b351e85b64fa9c3e3ea8c1f9f8318bbc760c46bf68270f9ebb532bceaea30c70"
+    },
+    "upstream/index.html": {
+      "files": 1,
+      "sha256": "8499f635b32932b491b6e26963a1e22f523e197b399f5da5e0af1713e5284c9c"
+    },
+    "upstream/package.json": {
+      "files": 1,
+      "sha256": "25510de48e1016ceb1a18bc31e236a9a46e9551330b771a8469bc0b6aa636afc"
+    },
+    "upstream/packages": {
+      "files": 135,
+      "sha256": "f1e49c31e2c3abc31615051d2709ece5abffc0c5a571223a932c9678caf590eb"
+    },
+    "upstream/pnpm-lock.yaml": {
+      "files": 1,
+      "sha256": "798b059dd778cf15c915895d9be34d5c26ee6b60b0985ef41008a9e2d98c24be"
+    },
+    "upstream/pnpm-workspace.yaml": {
+      "files": 1,
+      "sha256": "582a532f2ca4089f811852441628cf0e9cfc6c7b5e89da05151ee85facda82ed"
+    },
+    "upstream/public": {
+      "files": 3,
+      "sha256": "71296e6d4102bb23778ce046980d22427e2084653ba91c56c7b94920fb32fcde"
+    },
+    "upstream/rail.html": {
+      "files": 1,
+      "sha256": "4f82deed8f528a2b62a42c0cb36c4b4e994c40bce013bf3e5157b5bc90e7d784"
+    },
+    "upstream/scripts": {
+      "files": 365,
+      "sha256": "46df940e7e7bf351515694467f6b49f3bd387bbddd2fe447da658e7e6c037f22"
+    },
+    "upstream/server": {
+      "files": 4222,
+      "sha256": "12ede71fc8ca218e351cc201df783e799286b173a3e9262d02992920a051e426"
+    },
+    "upstream/shared": {
+      "files": 331,
+      "sha256": "94b1dc092258e8a08758938aadf5ccd3a525b909fea8d43e33fbd1dad94c9e11"
+    },
+    "upstream/src": {
+      "files": 2573,
+      "sha256": "fe7a49c560e1cb2ad4cfe617d87693a98c778571af8f3fa0e78411d6fb884896"
+    },
+    "upstream/third_party": {
+      "files": 21,
+      "sha256": "235c962ddc8ed465350504d1dca192c9b991e23c6aa82b0e1ee149148ae4ab27"
+    },
+    "upstream/tsconfig.server.build.json": {
+      "files": 1,
+      "sha256": "e46a8fdb03d23dd9b72152cd0262eaa6bcc073cc3218651dd60e7521d1883848"
+    },
+    "upstream/tsconfig.server.json": {
+      "files": 1,
+      "sha256": "35df811da31272b8c753878fd1c265166d35d7684500deea6f99bcf1520ee416"
+    },
+    "upstream/vite.config.ts": {
+      "files": 1,
+      "sha256": "683fc303013c638057e2fbf789ece7c1c1afe7b4563131781d8e153bde1fba17"
+    }
+  }
+}

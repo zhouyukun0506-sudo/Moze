@@ -30,6 +30,18 @@ MAC_NODE_SHA = {
     "node": "d23e520f5bcd497bdd0c6a6242356a4fd255abaceba7c3549727caacb936ddae",
     "LICENSE": "148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5",
 }
+PAIR = "android/release/pair.json"
+
+def check_pair_reference(root):
+    pair_path = root / PAIR
+    require(pair_path.is_file() and not pair_path.is_symlink(), "missing Community release pair.json")
+    pair = json.loads(pair_path.read_text())
+    require(pair.get("runtimeLock") == "community-runtime-lock.json",
+            "Community pair.json must reference community-runtime-lock.json, not daily runtime-lock.json")
+    require(pair.get("schema") == 1 and type(pair.get("build")) is int,
+            "invalid Community pair.json")
+    return pair
+
 DIRS = {
     "android": {
         "androidAssets": "android/app/src/main/assets",
@@ -195,6 +207,7 @@ def lock_for(root):
 def check(root, platform):
     chosen=tuple(DIRS) if platform=="both" else (platform,)
     lock=lock_for(root)
+    check_pair_reference(root)
     require(lock.get("source")==source_hashes(root), "Community source drift; repeat independent public runtime build")
     for p in chosen:
         require(p in lock.get("platforms",{}),"this platform has no independent core input receipt: "+p)
