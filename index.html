@@ -1,50 +1,237 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#f4f5f8">
-<meta name="description" content="Moze Community — 面向 Android 和 macOS 的开源个人 AI 工作台。带上自己的模型，连接自己的设备。">
-<meta property="og:title" content="Moze — 让你的 AI 有自己的工作空间">
-<meta property="og:description" content="An open-source, cross-device AI workspace for Android and macOS.">
+<meta name="theme-color" content="#0e1520">
+<meta name="description" content="Moze Community — 面向 Android 和 macOS 的开源个人 AI 工作台。自带模型，连接自己的设备。真实应用界面截图。">
+<meta property="og:title" content="Moze — 你的 AI，你的工作空间。">
+<meta property="og:description" content="Open-source, cross-device AI workspace for Android and macOS. Bring your own models.">
+<meta property="og:type" content="website">
 <link rel="icon" href="assets/moze.svg" type="image/svg+xml">
+<link rel="preload" as="image" href="assets/screenshots/chat-code.webp">
 <link rel="stylesheet" href="style.css">
-<title>Moze — Your AI workspace, everywhere.</title>
+<title>Moze — 你的 AI，你的工作空间。</title>
 </head>
 <body>
-<a class="skip" href="#main">跳至正文 / Skip to content</a>
-<header class="bar"><div class="bar-inner">
-<a class="brand" href="#main" aria-label="Moze"><img src="assets/moze.svg" alt="" width="34" height="34"><span>moze<span class="brand-dot">.</span></span></a>
-<nav aria-label="Main navigation"><a href="#workspace" data-zh="工作空间" data-en="Workspace">工作空间</a><a href="#features" data-zh="能力" data-en="Features">能力</a><a href="#start" data-zh="开始使用" data-en="Get started">开始使用</a></nav>
-<div class="actions"><button id="lang" class="subtle" type="button" aria-label="Switch to English">EN</button><button id="theme" class="subtle" type="button" aria-label="切换主题 / Toggle theme"><svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" stroke-width="1.6"><path d="M20.8 15.1A9 9 0 0 1 8.9 3.2a9 9 0 1 0 11.9 11.9Z"/></svg></button><a class="nav-cta" href="https://github.com/zhouyukun0506-sudo/Moze">GitHub <span>↗</span></a></div>
-</div></header>
+<a class="skip" href="#main" data-zh="跳至正文" data-en="Skip to content">跳至正文</a>
+
+<header class="bar">
+  <div class="bar-inner">
+    <a class="brand" href="#main" aria-label="Moze"><img src="assets/moze.svg" alt="" width="34" height="34"><span>moze<span class="brand-dot">.</span></span></a>
+    <nav aria-label="Main navigation">
+      <a href="#tour" data-zh="真实界面" data-en="Screenshots">真实界面</a>
+      <a href="#features" data-zh="核心能力" data-en="Features">核心能力</a>
+      <a href="#start" data-zh="源码构建" data-en="Build">源码构建</a>
+      <a href="#open" data-zh="开放文档" data-en="Open docs">开放文档</a>
+    </nav>
+    <div class="actions">
+      <button id="lang" class="subtle lang-btn" type="button" aria-label="Switch to English">EN</button>
+      <button id="theme" class="subtle" type="button" aria-label="切换主题 / Toggle theme">
+        <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.8 15.1A9 9 0 0 1 8.9 3.2a9 9 0 1 0 11.9 11.9Z"/></svg>
+      </button>
+      <a class="nav-cta" href="https://github.com/zhouyukun0506-sudo/Moze" target="_blank" rel="noopener">GitHub <span>↗</span></a>
+    </div>
+  </div>
+</header>
+
 <main id="main">
-<section class="hero shell">
-<div class="hero-copy"><div class="eyebrow"><span class="bullet"></span><span data-zh="开源社区版 · 0.8.5 源码" data-en="OPEN SOURCE · 0.8.5 SOURCE">开源社区版 · 0.8.5 源码</span></div>
-<h1><span data-zh="你的 AI，" data-en="Your AI.">你的 AI，</span><br><span class="secondary" data-zh="你的工作空间。" data-en="Your workspace.">你的工作空间。</span></h1>
-<p class="lede" data-zh="把助手、任务和工具连接起来。从手机到电脑，保持同一个工作流。带上自己的模型，用你自己的方式工作。" data-en="Bring assistants, tasks and tools together. Move between your phone and computer, with your own models and your own workflow.">把助手、任务和工具连接起来。从手机到电脑，保持同一个工作流。带上自己的模型，用你自己的方式工作。</p>
-<div class="hero-buttons"><a class="button primary" href="https://github.com/zhouyukun0506-sudo/Moze"><span data-zh="探索源码" data-en="Explore source">探索源码</span><span>↗</span></a><a class="button ghost" href="#start" data-zh="阅读构建指南" data-en="Build guide">阅读构建指南</a></div>
-<div class="platforms"><span><svg viewBox="0 0 24 24" width="17" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M10 19h4"/></svg>Android</span><span><svg viewBox="0 0 24 24" width="19" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 20h8m-4-4v4"/></svg>macOS</span><span>GPL-3.0</span></div>
-</div>
-<div class="hero-art" aria-label="Conceptual cross-device workspace graphic"><div class="art-header"><span class="tiny-label">MOZE WORKSPACE</span><span class="art-index">01 / 02</span></div>
-<div class="desktop"><div class="window-top"><span class="window-dots"><i></i><i></i><i></i></span><span>Moze</span><span>⌘ K</span></div><div class="app-body"><aside class="mini-side"><div class="mini-logo"><img src="assets/moze.svg" alt="" width="22" height="22"> <b>Moze</b></div><div class="mini-line selected"><span>✦</span><span data-zh="助手" data-en="Assistants">助手</span></div><div class="mini-line"><span>□</span><span data-zh="工作台" data-en="Workspace">工作台</span></div><div class="mini-line"><span>◷</span><span data-zh="任务" data-en="Tasks">任务</span></div><div class="mini-line"><span>⌘</span><span data-zh="终端" data-en="Terminal">终端</span></div></aside><div class="mini-content"><div class="mini-kicker" data-zh="个人工作空间" data-en="PERSONAL WORKSPACE">个人工作空间</div><h2 data-zh="今天想做什么？" data-en="What are we working on?">今天想做什么？</h2><div class="chat-grid"><div class="task-mini"><span class="mini-icon">✦</span><b data-zh="开始对话" data-en="Start a chat">开始对话</b><small data-zh="助手与你一起工作" data-en="Work with your assistant">助手与你一起工作</small></div><div class="task-mini"><span class="mini-icon blue-icon">↗</span><b data-zh="跨端协作" data-en="Across devices">跨端协作</b><small data-zh="连接已配对设备" data-en="Connect paired devices">连接已配对设备</small></div></div><div class="mini-input"><span data-zh="输入你的想法…" data-en="Type your idea…">输入你的想法…</span><span class="send">↑</span></div></div></div></div>
-<div class="phone"><div class="sensor"></div><div class="phone-header"><img src="assets/moze.svg" alt="" width="24" height="24"> Moze<span>•••</span></div><p class="mini-kicker" data-zh="随时接续" data-en="PICK UP ANYWHERE">随时接续</p><div class="phone-title" data-zh="你的工作台" data-en="Your workspace">你的工作台</div><div class="phone-entry"><span>✦</span><div><b data-zh="我的助手" data-en="My assistant">我的助手</b><small data-zh="开始新的对话" data-en="Start a conversation">开始新的对话</small></div></div><div class="phone-entry"><span>◷</span><div><b data-zh="任务" data-en="Tasks">任务</b><small data-zh="查看工作进展" data-en="See your progress">查看工作进展</small></div></div><div class="phone-entry"><span>⇄</span><div><b data-zh="设备" data-en="Devices">设备</b><small data-zh="配对与协作" data-en="Pair and collaborate">配对与协作</small></div></div><div class="phone-dock"><span>⌂</span><span>✦</span><span>□</span><span>•••</span></div></div>
-<div class="art-footer"><span data-zh="功能概念示意 · 非实际应用截图" data-en="Concept illustration · Not an app screenshot">功能概念示意 · 非实际应用截图</span><span>ANDROID × MACOS</span></div></div>
-</section>
-<section id="workspace" class="statement shell"><div class="section-tag">01 / <span data-zh="工作空间" data-en="WORKSPACE">工作空间</span></div><h2 data-zh="一个助手，不止一个屏幕。" data-en="One assistant. More than one screen.">一个助手，不止一个屏幕。</h2><p data-zh="Moze 将 AI 对话、工作台与设备协作放在同一个应用里。手机与 Mac 可以通过配对授权连接，按你的设备与服务配置展开工作。" data-en="Moze brings AI conversations, workspaces and device collaboration into a single app. Connect your phone and Mac through authorized pairing and work with the services you configure.">Moze 将 AI 对话、工作台与设备协作放在同一个应用里。手机与 Mac 可以通过配对授权连接，按你的设备与服务配置展开工作。</p></section>
-<section id="features" class="shell features"><div class="section-tag">02 / <span data-zh="核心能力" data-en="CAPABILITIES">核心能力</span></div><div class="section-heading"><h2 data-zh="关于工作，而不只是聊天。" data-en="Built for work, not just chat.">关于工作，而不只是聊天。</h2><p data-zh="社区版的核心功能" data-en="Core features in Community">社区版的核心功能</p></div>
-<div class="feature-grid">
-<article class="tile"><span class="feature-number">01</span><span class="feature-icon">✦</span><h3 data-zh="助手与会话" data-en="Assistants & chats">助手与会话</h3><p data-zh="创建助手、切换会话，将模型与日常任务集中到统一界面。" data-en="Create assistants, switch conversations and organize models and daily tasks in a shared interface.">创建助手、切换会话，将模型与日常任务集中到统一界面。</p></article>
-<article class="tile"><span class="feature-number">02</span><span class="feature-icon">⇄</span><h3 data-zh="跨端协作" data-en="Cross-device collaboration">跨端协作</h3><p data-zh="手机与 Mac 通过设备配对和授权接入工作空间，保留各自的设备边界。" data-en="Connect your phone and Mac through device pairing and authorization, respecting device boundaries.">手机与 Mac 通过设备配对和授权接入工作空间，保留各自的设备边界。</p></article>
-<article class="tile"><span class="feature-number">03</span><span class="feature-icon">◷</span><h3 data-zh="工作台与任务" data-en="Workspace & tasks">工作台与任务</h3><p data-zh="在专门的工作空间里组织任务、会话和进展，减少在多个工具间来回切换。" data-en="Organize tasks, sessions and progress in a dedicated workspace with fewer context switches.">在专门的工作空间里组织任务、会话和进展，减少在多个工具间来回切换。</p></article>
-<article class="tile"><span class="feature-number">04</span><span class="feature-icon">◈</span><h3 data-zh="选择你的模型" data-en="Bring your own model">选择你的模型</h3><p data-zh="配置兼容的模型服务与自己的凭据。社区版不捆绑模型权重或推理引擎。" data-en="Configure your compatible model service and credentials. Community does not bundle model weights or inference engines.">配置兼容的模型服务与自己的凭据。社区版不捆绑模型权重或推理引擎。</p></article>
-<article class="tile"><span class="feature-number">05</span><span class="feature-icon mono">&gt;_</span><h3 data-zh="终端与可选 CLI" data-en="Terminal & optional CLI">终端与可选 CLI</h3><p data-zh="Android 提供 PTY、Node、npm 与 npx 的构建支持；按需要自行安装兼容的 CLI。" data-en="Android provides build support for PTY, Node, npm and npx. Install compatible optional CLIs as needed.">Android 提供 PTY、Node、npm 与 npx 的构建支持；按需要自行安装兼容的 CLI。</p></article>
-<article class="tile"><span class="feature-number">06</span><span class="feature-icon">⊕</span><h3 data-zh="连接应用" data-en="Connected apps">连接应用</h3><p data-zh="通过应用连接与工具能力，将支持的外部服务接入你的助手工作流。" data-en="Bring supported external services into your assistant workflow through connected apps and tools.">通过应用连接与工具能力，将支持的外部服务接入你的助手工作流。</p></article>
-</div></section>
-<section id="start" class="shell get-started"><div class="start-copy"><div class="section-tag">03 / <span data-zh="从这里开始" data-en="GET STARTED">从这里开始</span></div><h2 data-zh="开源，等你来创造。" data-en="Open for you to build.">开源，等你来创造。</h2><p data-zh="社区版当前提供源码。完整安装包需要单独准备运行时并验证构建、签名；官方 Releases 暂无安装包。你可以从 GitHub 查阅源码及构建指南。" data-en="Community currently ships source code. Installers require separately prepared runtime inputs, build and signing verification; no installer is currently listed in official Releases. Explore the source and build guide on GitHub.">社区版当前提供源码。完整安装包需要单独准备运行时并验证构建、签名；官方 Releases 暂无安装包。你可以从 GitHub 查阅源码及构建指南。</p><a class="inline-link" href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/docs/BUILD.md"><span data-zh="完整构建文档" data-en="Full build documentation">完整构建文档</span> ↗</a></div><div class="terminal"><div class="terminal-header"><span>TERMINAL</span><button id="copy" type="button" data-zh="复制命令" data-en="Copy commands">复制命令</button></div><pre id="commands"><code><span class="prompt-mark">$ </span>git clone https://github.com/zhouyukun0506-sudo/Moze.git
+  <!-- HERO -->
+  <section class="hero shell">
+    <div class="hero-copy">
+      <div class="eyebrow"><span class="bullet"></span><span data-zh="MOZE COMMUNITY 0.8.5 · 开源社区版" data-en="MOZE COMMUNITY 0.8.5 · OPEN SOURCE">MOZE COMMUNITY 0.8.5 · 开源社区版</span></div>
+      <h1><span data-zh="你的 AI，" data-en="Your AI.">你的 AI，</span><br><span class="secondary" data-zh="你的工作空间。" data-en="Your workspace.">你的工作空间。</span></h1>
+      <p class="lede" data-zh="把多助手对话、代码审查、任务追踪和跨设备协作放进同一个工作台。支持 Android 与 macOS，接入你自己的本地或兼容模型服务。" data-en="Multi-assistant conversations, code review, task tracking and cross-device collaboration in one workspace. Built for Android and macOS, powered by your own local or compatible model services.">把多助手对话、代码审查、任务追踪和跨设备协作放进同一个工作台。支持 Android 与 macOS，接入你自己的本地或兼容模型服务。</p>
+      <div class="hero-buttons">
+        <a class="button primary" href="https://github.com/zhouyukun0506-sudo/Moze" target="_blank" rel="noopener"><span data-zh="在 GitHub 查看源码" data-en="View source on GitHub">在 GitHub 查看源码</span><span>↗</span></a>
+        <a class="button ghost" href="#tour"><span data-zh="查看真实界面" data-en="See real screens">查看真实界面</span><span>↓</span></a>
+      </div>
+      <ul class="platforms" aria-label="Highlights">
+        <li>Android</li>
+        <li>macOS</li>
+        <li data-zh="自带模型 BYO" data-en="Bring your own model">自带模型 BYO</li>
+        <li>GPL-3.0</li>
+      </ul>
+      <div class="trust-row">
+        <div><strong data-zh="不捆绑模型权重" data-en="No bundled weights">不捆绑模型权重</strong><span data-zh="community-byo 配置" data-en="community-byo profile">community-byo 配置</span></div>
+        <div><strong data-zh="本地模型接入" data-en="Local model support">本地模型接入</strong><span>Ollama / OpenAI-compatible</span></div>
+        <div><strong data-zh="跨端 TLS 配对" data-en="TLS device pairing">跨端 TLS 配对</strong><span data-zh="授权后连接你的 Mac" data-en="Authorized Mac pairing">授权后连接你的 Mac</span></div>
+      </div>
+    </div>
+
+    <div class="hero-stage">
+      <div class="stage-glow" aria-hidden="true"></div>
+      <div class="hero-caption-top">
+        <span class="live-dot"></span>
+        <span data-zh="真实应用截图 · 非概念示意图" data-en="Real app capture · Not a mockup">真实应用截图 · 非概念示意图</span>
+      </div>
+      <div class="phone-frame hero-phone">
+        <div class="phone-bezel-top" aria-hidden="true"></div>
+        <img id="hero-shot" src="assets/screenshots/chat-code.webp" alt="Moze Code Reviewer conversation on Android" width="720" height="1600">
+      </div>
+      <div class="hero-mini-card card-a">
+        <span class="mini-badge-dot"></span>
+        <div><b>Local Lab (Ollama)</b><small data-zh="本地兼容接口已连接" data-en="Local endpoint connected">本地兼容接口已连接</small></div>
+      </div>
+      <div class="hero-mini-card card-b">
+        <span class="mono-tag">dart</span>
+        <div><b data-zh="Markdown 与代码块" data-en="Markdown & code blocks">Markdown 与代码块</b><small data-zh="富文本回复与模型标识" data-en="Rich replies with model badge">富文本回复与模型标识</small></div>
+      </div>
+      <p class="stage-footnote" data-zh="Community 0.8.5 Android · 在隔离模拟器中以合成演示数据拍摄，无真实账号或隐私信息。" data-en="Community 0.8.5 Android · Captured in an isolated emulator with synthetic demo data. No real accounts or personal data.">Community 0.8.5 Android · 在隔离模拟器中以合成演示数据拍摄，无真实账号或隐私信息。</p>
+    </div>
+  </section>
+
+  <!-- REAL UI TOUR -->
+  <section id="tour" class="tour shell">
+    <div class="section-tag">01 / <span data-zh="真实界面实拍" data-en="REAL APP SCREENS">真实界面实拍</span></div>
+    <div class="tour-heading">
+      <h2 data-zh="界面长什么样？直接看实拍。" data-en="What does it look like? See the real screens.">界面长什么样？直接看实拍。</h2>
+      <p data-zh="以下全部为 Moze Community 0.8.5 Android 应用内的真实截图。点击右侧任意场景切换手机画面，点击手机画面可查看大图。" data-en="Every image below is captured inside the Moze Community 0.8.5 Android app. Pick a scenario on the right to switch the screen, or click the phone to enlarge.">以下全部为 Moze Community 0.8.5 Android 应用内的真实截图。点击右侧任意场景切换手机画面，点击手机画面可查看大图。</p>
+    </div>
+
+    <div class="tour-grid">
+      <div class="tour-viewer">
+        <button class="phone-zoom" id="zoom-btn" type="button" aria-label="Enlarge screenshot">
+          <div class="phone-frame tour-phone">
+            <div class="phone-bezel-top" aria-hidden="true"></div>
+            <img id="tour-img" src="assets/screenshots/chat-code.webp" alt="Code review chat" width="720" height="1600">
+          </div>
+          <span class="zoom-hint"><span data-zh="点击放大查看" data-en="Click to enlarge">点击放大查看</span> ⤢</span>
+        </button>
+        <div class="viewer-bar">
+          <div class="viewer-dots" role="group" aria-label="Screenshot navigation">
+            <button type="button" class="dot-btn active" data-shot="0" aria-label="Screen 1"></button>
+            <button type="button" class="dot-btn" data-shot="1" aria-label="Screen 2"></button>
+            <button type="button" class="dot-btn" data-shot="2" aria-label="Screen 3"></button>
+            <button type="button" class="dot-btn" data-shot="3" aria-label="Screen 4"></button>
+            <button type="button" class="dot-btn" data-shot="4" aria-label="Screen 5"></button>
+          </div>
+          <span class="viewer-counter" id="shot-counter">1 / 5</span>
+        </div>
+      </div>
+
+      <div class="tour-list" role="list">
+        <button class="tour-item active" type="button" data-index="0" aria-pressed="true">
+          <span class="tour-num">01</span>
+          <span class="tour-text">
+            <strong data-zh="代码审查与富文本对话" data-en="Code review & rich chat">代码审查与富文本对话</strong>
+            <small data-zh="独立助手配备专属模型（如 qwen3.5-coder:14b），支持有序列表、行内代码与语法代码块渲染。" data-en="Each assistant can use its own model (such as qwen3.5-coder:14b), with numbered lists, inline code and fenced code blocks.">独立助手配备专属模型（如 qwen3.5-coder:14b），支持有序列表、行内代码与语法代码块渲染。</small>
+          </span>
+          <span class="tour-arrow">→</span>
+        </button>
+        <button class="tour-item" type="button" data-index="1" aria-pressed="false">
+          <span class="tour-num">02</span>
+          <span class="tour-text">
+            <strong data-zh="多助手首页与继续工作" data-en="Multi-assistant home & resume">多助手首页与继续工作</strong>
+            <small data-zh="Code Reviewer、Release Copilot、Research Scout 分栏管理，顶部一键接续最近任务。" data-en="Manage assistants side by side, with one-tap resume of your latest task right at the top.">Code Reviewer、Release Copilot、Research Scout 分栏管理，顶部一键接续最近任务。</small>
+          </span>
+          <span class="tour-arrow">→</span>
+        </button>
+        <button class="tour-item" type="button" data-index="2" aria-pressed="false">
+          <span class="tour-num">03</span>
+          <span class="tour-text">
+            <strong data-zh="模型与本地提供商管理" data-en="Models & local providers">模型与本地提供商管理</strong>
+            <small data-zh="集中管理可用、已登录与 CLI 模型源，设置工作区默认模型并连接兼容 Ollama 的服务。" data-en="Manage available, signed-in and CLI model sources, set a workspace default, and connect Ollama-compatible services.">集中管理可用、已登录与 CLI 模型源，设置工作区默认模型并连接兼容 Ollama 的服务。</small>
+          </span>
+          <span class="tour-arrow">→</span>
+        </button>
+        <button class="tour-item" type="button" data-index="3" aria-pressed="false">
+          <span class="tour-num">04</span>
+          <span class="tour-text">
+            <strong data-zh="AI 任务中心与状态筛选" data-en="AI task center & filters">AI 任务中心与状态筛选</strong>
+            <small data-zh="按“需要你 / 运行中 / 待检查 / 已完成”过滤任务，清晰查看执行助手、模型和完成状态。" data-en="Filter tasks by Needs you, Running, Review or Done, with the assistant, model and completion status on each row.">按“需要你 / 运行中 / 待检查 / 已完成”过滤任务，清晰查看执行助手、模型和完成状态。</small>
+          </span>
+          <span class="tour-arrow">→</span>
+        </button>
+        <button class="tour-item" type="button" data-index="4" aria-pressed="false">
+          <span class="tour-num">05</span>
+          <span class="tour-text">
+            <strong data-zh="设备配对与工作台工具" data-en="Devices, pairing & tools">设备配对与工作台工具</strong>
+            <small data-zh="扫码或 Wi-Fi 发现并配对 Mac，通过 TLS 浏览电脑端助手、文件和桌面，并管理工作台工具入口。" data-en="Scan a QR code or discover your Mac over Wi-Fi to browse its bots, files and desktop over TLS, plus workspace tools.">扫码或 Wi-Fi 发现并配对 Mac，通过 TLS 浏览电脑端助手、文件和桌面，并管理工作台工具入口。</small>
+          </span>
+          <span class="tour-arrow">→</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- FEATURES -->
+  <section id="features" class="shell features">
+    <div class="section-tag">02 / <span data-zh="核心能力" data-en="CAPABILITIES">核心能力</span></div>
+    <div class="section-heading">
+      <h2 data-zh="关于工作，而不只是聊天。" data-en="Built for work, not just chat.">关于工作，而不只是聊天。</h2>
+      <p data-zh="社区版当前开放的核心能力" data-en="Core capabilities in Community">社区版当前开放的核心能力</p>
+    </div>
+    <div class="feature-grid">
+      <article class="tile"><span class="feature-number">01</span><span class="feature-icon">✦</span><h3 data-zh="多助手与独立模型" data-en="Assistants with own models">多助手与独立模型</h3><p data-zh="为不同任务创建专属助手，每个助手可绑定不同模型与职责，会话支持 Markdown、表格与代码块。" data-en="Create dedicated assistants for different jobs, bind each to its own model, and chat with Markdown, tables and code blocks.">为不同任务创建专属助手，每个助手可绑定不同模型与职责，会话支持 Markdown、表格与代码块。</p></article>
+      <article class="tile"><span class="feature-number">02</span><span class="feature-icon">◈</span><h3 data-zh="自带模型与本地推理" data-en="Bring your own model">自带模型与本地推理</h3><p data-zh="接入 OpenAI 兼容接口、本地 Ollama 服务或可选 CLI。社区版不内置模型权重或商业推理引擎。" data-en="Connect OpenAI-compatible endpoints, local Ollama servers or optional CLIs. Community bundles no model weights or commercial inference engines.">接入 OpenAI 兼容接口、本地 Ollama 服务或可选 CLI。社区版不内置模型权重或商业推理引擎。</p></article>
+      <article class="tile"><span class="feature-number">03</span><span class="feature-icon">⇄</span><h3 data-zh="跨端 TLS 设备配对" data-en="Cross-device TLS pairing">跨端 TLS 设备配对</h3><p data-zh="手机与 Mac 通过二维码或局域网发现并授权配对，在加密连接下访问电脑端助手、文件与桌面。" data-en="Pair phone and Mac via QR code or local network discovery. Browse computer bots, files and desktop over an encrypted connection.">手机与 Mac 通过二维码或局域网发现并授权配对，在加密连接下访问电脑端助手、文件与桌面。</p></article>
+      <article class="tile"><span class="feature-number">04</span><span class="feature-icon">◷</span><h3 data-zh="任务中心与执行追踪" data-en="Task center & run tracking">任务中心与执行追踪</h3><p data-zh="在 Activity 中按状态追踪每一次任务运行，区分需要人工介入、运行中与已完成的任务。" data-en="Track agent runs by state in Activity, separating tasks that need attention, are running, or have completed.">在 Activity 中按状态追踪每一次任务运行，区分需要人工介入、运行中与已完成的任务。</p></article>
+      <article class="tile"><span class="feature-number">05</span><span class="feature-icon mono">&gt;_</span><h3 data-zh="终端与可选 CLI 边界" data-en="Terminal & optional CLI">终端与可选 CLI 边界</h3><p data-zh="Android 保留 PTY、Node、npm 与 npx 核心运行时支持；Codex 等可选 CLI 由用户按需手动安装管理。" data-en="Android keeps core PTY, Node, npm and npx support. Optional CLIs are installed and managed manually by the user.">Android 保留 PTY、Node、npm 与 npx 核心运行时支持；可选 CLI 由用户按需手动安装管理。</p></article>
+      <article class="tile"><span class="feature-number">06</span><span class="feature-icon">⊕</span><h3 data-zh="工作台工具与连接" data-en="Workspace tools & apps">工作台工具与连接</h3><p data-zh="内置 Boards、Files、Tasks、Inbox、Rooms 等工作台入口，并支持接入外部连接应用。" data-en="Built-in Boards, Files, Tasks, Inbox and Rooms entries, with support for connecting supported external apps.">内置 Boards、Files、Tasks、Inbox、Rooms 等工作台入口，并支持接入外部连接应用。</p></article>
+    </div>
+  </section>
+
+  <!-- BUILD -->
+  <section id="start" class="shell get-started">
+    <div class="start-copy">
+      <div class="section-tag">03 / <span data-zh="源码构建" data-en="BUILD FROM SOURCE">源码构建</span></div>
+      <h2 data-zh="开源，透明，自己构建。" data-en="Open, transparent, build it yourself.">开源，透明，自己构建。</h2>
+      <p data-zh="Moze Community 0.8.5 (805) 采用 community-byo 配置：不捆绑模型权重、推理引擎或可选 CLI。当前官方 GitHub Releases 未提供预编译安装包，你可以从公开源码构建并自行签名。" data-en="Moze Community 0.8.5 (805) uses the community-byo profile: no bundled model weights, inference engine or optional CLI. Official GitHub Releases currently list no prebuilt installer — build and sign from public source.">Moze Community 0.8.5 (805) 采用 community-byo 配置：不捆绑模型权重、推理引擎或可选 CLI。当前官方 GitHub Releases 未提供预编译安装包，你可以从公开源码构建并自行签名。</p>
+      <ul class="build-reqs">
+        <li><b>Flutter</b> stable <code>ae9b586f</code></li>
+        <li><b>Android</b> Java 21 · Gradle 8.13</li>
+        <li><b>Node / pnpm</b> Node ≥24 · pnpm 10.33.0</li>
+        <li><b>macOS</b> <span data-zh="Xcode（发布打包需独立核验运行时与签名）" data-en="Xcode (release packaging requires verified runtime & signing)">Xcode（发布打包需独立核验运行时与签名）</span></li>
+      </ul>
+      <a class="inline-link" href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/docs/BUILD.md" target="_blank" rel="noopener"><span data-zh="阅读完整构建文档 BUILD.md" data-en="Read full build guide BUILD.md">阅读完整构建文档 BUILD.md</span> ↗</a>
+    </div>
+    <div class="terminal">
+      <div class="terminal-header">
+        <span>QUICK CHECK · BASH</span>
+        <button id="copy" type="button" data-zh="复制命令" data-en="Copy">复制命令</button>
+      </div>
+      <pre id="commands"><code><span class="prompt-mark">$ </span>git clone https://github.com/zhouyukun0506-sudo/Moze.git
 <span class="prompt-mark">$ </span>cd Moze
-<span class="prompt-mark">$ </span>make check</code></pre><div class="terminal-footer" data-zh="基础源码检查 · Git / Make / Python 3.9+ / Bash" data-en="Source checks · Git / Make / Python 3.9+ / Bash">基础源码检查 · Git / Make / Python 3.9+ / Bash</div><p id="copy-status" class="sr-only" role="status"></p></div></section>
-<section class="shell open-source"><div class="section-tag">04 / <span data-zh="开放与透明" data-en="OPEN & TRANSPARENT">开放与透明</span></div><h2 data-zh="由社区一起使它更好。" data-en="Better, together.">由社区一起使它更好。</h2><div class="doc-links"><a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/CONTRIBUTING.md"><span data-zh="参与贡献" data-en="Contribute">参与贡献</span><span>↗</span></a><a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/SECURITY.md"><span data-zh="安全与隐私" data-en="Security & privacy">安全与隐私</span><span>↗</span></a><a href="https://github.com/zhouyukun0506-sudo/Moze/releases"><span data-zh="发行记录" data-en="Releases">发行记录</span><span>↗</span></a><a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/docs/PROVENANCE.md"><span data-zh="许可与来源" data-en="Licenses & provenance">许可与来源</span><span>↗</span></a></div></section>
+<span class="prompt-mark">$ </span>python3 -B tools/bootstrap-public-inputs.py
+<span class="prompt-mark">$ </span>make check</code></pre>
+      <div class="terminal-footer" data-zh="先拉取固定哈希的公开字体与 Gradle wrapper，再运行离线源码检查。" data-en="Fetch pinned public fonts and the Gradle wrapper first, then run offline source checks.">先拉取固定哈希的公开字体与 Gradle wrapper，再运行离线源码检查。</div>
+      <p id="copy-status" class="sr-only" role="status"></p>
+    </div>
+  </section>
+
+  <!-- OPEN -->
+  <section id="open" class="shell open-source">
+    <div class="section-tag">04 / <span data-zh="开放与透明" data-en="OPEN & TRANSPARENT">开放与透明</span></div>
+    <h2 data-zh="代码、许可与隐私说明，全部公开可查。" data-en="Source, licenses and security notes — all public.">代码、许可与隐私说明，全部公开可查。</h2>
+    <div class="doc-links">
+      <a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener"><span data-zh="参与贡献" data-en="Contributing">参与贡献</span><span>↗</span></a>
+      <a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/SECURITY.md" target="_blank" rel="noopener"><span data-zh="安全与隐私" data-en="Security & privacy">安全与隐私</span><span>↗</span></a>
+      <a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/docs/PROVENANCE.md" target="_blank" rel="noopener"><span data-zh="许可与来源" data-en="Provenance">许可与来源</span><span>↗</span></a>
+      <a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/NOTICE.md" target="_blank" rel="noopener"><span data-zh="第三方声明 NOTICE" data-en="Third-party NOTICE">第三方声明 NOTICE</span><span>↗</span></a>
+    </div>
+    <p class="privacy-note" data-zh="本网站为纯静态 GitHub Pages 页面，不加载第三方统计脚本，不收集访客信息。页面内应用截图均来自隔离模拟器的合成演示数据。" data-en="This site is a static GitHub Pages page with no third-party analytics scripts and no visitor tracking. App screenshots were captured from synthetic demo data in an isolated emulator.">本网站为纯静态 GitHub Pages 页面，不加载第三方统计脚本，不收集访客信息。页面内应用截图均来自隔离模拟器的合成演示数据。</p>
+  </section>
 </main>
-<footer class="shell footer"><a class="brand" href="#main"><img src="assets/moze.svg" width="28" height="28" alt="">moze<span class="brand-dot">.</span></a><p data-zh="Moze Community · 自有代码 GPL-3.0-only，改编自 OpenMausBot。" data-en="Moze Community · Own code GPL-3.0-only, derived from OpenMausBot.">Moze Community · 自有代码 GPL-3.0-only，改编自 OpenMausBot。</p><div><a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/LICENSE">GPL-3.0</a><a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/NOTICE.md">Notice</a><a href="https://github.com/zhouyukun0506-sudo/Moze">GitHub ↗</a></div></footer>
-<script src="site.js" defer></script></body></html>
+
+<footer class="shell footer">
+  <a class="brand" href="#main"><img src="assets/moze.svg" width="28" height="28" alt="">moze<span class="brand-dot">.</span></a>
+  <p data-zh="Moze Community · 自有代码 GPL-3.0-only，改编自 OpenMausBot。" data-en="Moze Community · Own code GPL-3.0-only, derived from OpenMausBot.">Moze Community · 自有代码 GPL-3.0-only，改编自 OpenMausBot。</p>
+  <div>
+    <a href="https://github.com/zhouyukun0506-sudo/Moze/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0</a>
+    <a href="https://github.com/zhouyukun0506-sudo/Moze/issues" target="_blank" rel="noopener">Issues</a>
+    <a href="https://github.com/zhouyukun0506-sudo/Moze" target="_blank" rel="noopener">GitHub ↗</a>
+  </div>
+</footer>
+
+<dialog id="lightbox" class="lightbox">
+  <div class="lightbox-top">
+    <span id="lightbox-title">Screenshot</span>
+    <button id="lightbox-close" type="button" aria-label="Close">✕</button>
+  </div>
+  <img id="lightbox-img" src="assets/screenshots/chat-code.webp" alt="">
+</dialog>
+
+<script src="site.js" defer></script>
+</body>
+</html>
