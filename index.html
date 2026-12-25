@@ -9,7 +9,7 @@
 <meta property="og:description" content="Open-source personal AI assistant for Android and macOS. Intelligence UI, multi-device collaboration, and models you choose.">
 <meta property="og:type" content="website">
 <link rel="icon" href="assets/moze.svg" type="image/svg+xml">
-<link rel="preload" as="image" href="assets/screenshots/chat-code.webp">
+<link rel="preload" as="image" href="assets/screenshots/iui-hero-radar.webp">
 <link rel="stylesheet" href="style.css">
 <script>
   (function(){try{var t=localStorage.getItem('moze-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}})();
@@ -27,6 +27,7 @@
       <span class="brand-tag">Community</span>
     </a>
     <nav aria-label="Main navigation">
+      <a href="#iui" class="nav-iui" data-zh="Intelligence UI" data-en="Intelligence UI">Intelligence UI</a>
       <a href="#tour" data-zh="真实界面" data-en="Screenshots">真实界面</a>
       <a href="#features" data-zh="核心能力" data-en="Features">核心能力</a>
       <a href="#start" data-zh="源码构建" data-en="Build">源码构建</a>
@@ -61,32 +62,37 @@
         <span class="h1-top" data-zh="你的个人" data-en="Your personal">你的个人</span>
         <span class="h1-accent" data-zh="全能助理。" data-en="all-in-one AI.">全能助理。</span>
       </h1>
-      <p class="lede" data-zh="工作、学习与生活，一件事从交代到办完都在同一个地方。回答不只是文字墙，行程、预算、清单与比选直接变成可操作的卡片；需要重活时，手机可以把任务委托给已配对的 Mac。" data-en="Work, study and everyday life in one assistant — from asking to getting things done. Answers become interactive cards for trips, budgets, checklists and comparisons, and your phone can hand heavy tasks to your paired Mac.">工作、学习与生活，一件事从交代到办完都在同一个地方。回答不只是文字墙，行程、预算、清单与比选直接变成可操作的卡片；需要重活时，手机可以把任务委托给已配对的 Mac。</p>
+      <p class="lede" data-zh="招牌能力 Intelligence UI，把助手的回答直接渲染成能点、能调、能核对的卡片：改配方人数、拖三维曲面、比航班高铁、逐项采纳改稿。19 个分组、158 个内置示例，显示频率由你控制；需要重活时，手机还能把任务委托给已配对的 Mac。" data-en="Signature Intelligence UI turns answers into cards you can tap, adjust and verify: scale a recipe, rotate a 3D surface, compare flights and rail, accept edits paragraph by paragraph. 19 groups and 158 built-in examples with display frequency you control, plus phone-to-Mac task handoff.">招牌能力 Intelligence UI，把助手的回答直接渲染成能点、能调、能核对的卡片：改配方人数、拖三维曲面、比航班高铁、逐项采纳改稿。19 个分组、158 个内置示例，显示频率由你控制；需要重活时，手机还能把任务委托给已配对的 Mac。</p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://github.com/zhouyukun0506-sudo/Moze" target="_blank" rel="noopener">
           <span data-zh="在 GitHub 查看源码" data-en="View source on GitHub">在 GitHub 查看源码</span>
           <span class="arr">↗</span>
         </a>
-        <a class="btn btn-ghost" href="#tour">
-          <span data-zh="浏览真实界面" data-en="Explore real screens">浏览真实界面</span>
+        <a class="btn btn-ghost" href="#iui">
+          <span data-zh="体验 Intelligence UI 实拍" data-en="Explore Intelligence UI">体验 Intelligence UI 实拍</span>
           <span class="arr">↓</span>
         </a>
       </div>
     </div>
 
-    <!-- 3-phone fan composition with real app screenshots -->
+    <!-- 3-phone fan composition with real Intelligence UI captures -->
     <div class="fan-wrap">
+      <div class="fan-label-row">
+        <a class="fan-label" href="#iui">
+          <span class="fan-label-dot"></span>
+          <span data-zh="首屏三机均为 Intelligence UI 实拍 · 进入卡片画廊" data-en="All three phones show real Intelligence UI · Open card gallery">首屏三机均为 Intelligence UI 实拍 · 进入卡片画廊</span>
+          <span aria-hidden="true">→</span>
+        </a>
+      </div>
       <div class="fan-stage">
-        <button class="fan-phone fan-left" type="button" data-goto-shot="1" aria-label="View assistant home screen">
-          <span class="device"><img src="assets/screenshots/assistants-home.webp" alt="Moze multi-assistant home screen" width="720" height="1600" loading="eager"></span>
+        <button class="fan-phone fan-left" type="button" data-goto-iui="recipe" aria-label="查看配方换算 Intelligence UI 卡片">
+          <span class="device"><img src="assets/screenshots/iui-hero-recipe.webp" alt="Moze Intelligence UI 配方换算与咖啡计时卡片实拍" width="720" height="1600" loading="eager"></span>
         </button>
-        <div class="fan-phone fan-center">
-          <button class="device device-btn" type="button" data-open-lightbox="0" aria-label="Enlarge code review screenshot">
-            <img src="assets/screenshots/chat-code.webp" alt="Moze assistant chat with structured reply and code block" width="720" height="1600" fetchpriority="high">
-          </button>
-        </div>
-        <button class="fan-phone fan-right" type="button" data-goto-shot="3" aria-label="View models screen">
-          <span class="device"><img src="assets/screenshots/models-local.webp" alt="Moze Models and AI page with Ollama provider" width="720" height="1600" loading="eager"></span>
+        <button class="fan-phone fan-center" type="button" data-goto-iui="radar" aria-label="查看雷达图对比 Intelligence UI 卡片">
+          <span class="device"><img src="assets/screenshots/iui-hero-radar.webp" alt="Moze Intelligence UI 雷达图与热力图卡片实拍" width="720" height="1600" fetchpriority="high"></span>
+        </button>
+        <button class="fan-phone fan-right" type="button" data-goto-iui="doc-review" aria-label="查看文档改稿 Intelligence UI 卡片">
+          <span class="device"><img src="assets/screenshots/iui-hero-office.webp" alt="Moze Intelligence UI 段落改稿与回信起草卡片实拍" width="720" height="1600" loading="eager"></span>
         </button>
       </div>
     </div>
@@ -100,7 +106,7 @@
       <div class="spec-strip">
         <div class="spec">
           <strong>Intelligence UI</strong>
-          <span data-zh="行程 · 预算 · 清单 · 比选" data-en="Trips · Budgets · Lists · Compare">行程 · 预算 · 清单 · 比选</span>
+          <span data-zh="19 个分组 · 158 个示例组件" data-en="19 groups · 158 sample components">19 个分组 · 158 个示例组件</span>
         </div>
         <div class="spec">
           <strong data-zh="手机 × Mac 协同" data-en="Phone × Mac">手机 × Mac 协同</strong>
@@ -118,11 +124,116 @@
     </div>
   </section>
 
+  <!-- INTELLIGENCE UI SHOWCASE -->
+  <section id="iui" class="section shell">
+    <div class="sec-head">
+      <div>
+        <div class="eyebrow">01 / INTELLIGENCE UI</div>
+        <h2 data-zh="Intelligence UI：回答直接长成能用的样子。" data-en="Intelligence UI: answers you can act on.">Intelligence UI：回答直接长成能用的样子。</h2>
+      </div>
+      <p class="sec-sub" data-zh="Intelligence UI 把回答里的规划、比选、计算和修改组织成可操作的控件：拖滑块换算用量、按来源核对事实、逐段审阅改稿。以下均为应用内「智能卡片示例预览」的真实运行裁图。" data-en="Intelligence UI organizes plans, comparisons, calculations and edits into interactive controls: drag sliders to rescale, cross-check sources, review edits paragraph by paragraph. Every image below is a real capture from the in-app example preview.">Intelligence UI 把回答里的规划、比选、计算和修改组织成可操作的控件：拖滑块换算用量、按来源核对事实、逐段审阅改稿。以下均为应用内「智能卡片示例预览」的真实运行裁图。</p>
+    </div>
+
+    <div class="iui-facts">
+      <div class="iui-fact">
+        <strong>19 <span data-zh="个分组" data-en="groups">个分组</span></strong>
+        <p data-zh="助理规划、图表表达、解题讲解、科学模拟、办公协作等" data-en="Assistant planning, charts, study steps, science simulations, office work and more">助理规划、图表表达、解题讲解、科学模拟、办公协作等</p>
+      </div>
+      <div class="iui-fact">
+        <strong>158 <span data-zh="个示例" data-en="examples">个示例</span></strong>
+        <p data-zh="设置里打开「查看示例」，不用发消息就能逐个试用" data-en="Open the example preview in Settings and try each component without sending a prompt">设置里打开「查看示例」，不用发消息就能逐个试用</p>
+      </div>
+      <div class="iui-fact">
+        <strong data-zh="频率可调" data-en="Frequency control">频率可调</strong>
+        <p data-zh="总是显示 / 经常 / 自动 / 不显示，由你决定卡片出现多频繁" data-en="Always, Often, Auto or Off — you decide how often cards appear">总是显示 / 经常 / 自动 / 不显示，由你决定卡片出现多频繁</p>
+      </div>
+      <div class="iui-fact">
+        <strong data-zh="安全试用" data-en="Side-effect-free preview">安全试用</strong>
+        <p data-zh="示例预览明确标注「不会保存状态或发送消息」，放心试交互" data-en="The example preview states it saves no state and sends no messages">示例预览明确标注「不会保存状态或发送消息」，放心试交互</p>
+      </div>
+    </div>
+
+    <div class="iui-studio">
+      <div class="iui-stage-col">
+        <div class="iui-stage">
+          <div class="iui-stage-top">
+            <span class="iui-group-badge" id="iui-group-badge">生活与日程</span>
+            <div class="iui-stage-tools">
+              <span class="iui-counter" id="iui-counter">1 / 3</span>
+              <button class="round-btn iui-zoom" id="iui-zoom" type="button" aria-label="Enlarge Intelligence UI card">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/></svg>
+              </button>
+            </div>
+          </div>
+          <button class="iui-img-wrap" id="iui-img-btn" type="button" aria-label="Enlarge current Intelligence UI card">
+            <img id="iui-main-img" src="assets/screenshots/iui-cards/recipe.webp" alt="番茄炖牛腩（按人数换算）">
+          </button>
+          <div class="iui-stage-nav">
+            <button id="iui-prev" class="round-btn" type="button" aria-label="Previous card">←</button>
+            <span id="iui-kind" class="iui-kind">Intelligence UI</span>
+            <button id="iui-next" class="round-btn" type="button" aria-label="Next card">→</button>
+          </div>
+        </div>
+        <div class="iui-detail">
+          <div class="iui-detail-kicker" id="iui-kicker">LIFE &amp; PLAN</div>
+          <h3 id="iui-title">番茄炖牛腩（按人数换算）</h3>
+          <p id="iui-desc"></p>
+          <div class="iui-controls" id="iui-controls"></div>
+          <div class="iui-prompt">
+            <span class="iui-prompt-label" data-zh="典型提问场景（示意）" data-en="Example prompt scenario">典型提问场景（示意）</span>
+            <p id="iui-prompt-text"></p>
+          </div>
+          <ul class="tour-points" id="iui-points"></ul>
+        </div>
+      </div>
+
+      <div class="iui-side">
+        <div class="iui-tabs-label" data-zh="按场景看卡片" data-en="Browse by scenario">按场景看卡片</div>
+        <div class="iui-tabs" id="iui-tabs" role="tablist" aria-label="Intelligence UI categories"></div>
+        <div class="iui-sublist-label">
+          <span id="iui-sublist-label-text" data-zh="这一类的代表卡片" data-en="Cards in this category">这一类的代表卡片</span>
+          <button type="button" id="iui-clear-filter" hidden data-zh="清除分组筛选 ×" data-en="Clear group filter ×">清除分组筛选 ×</button>
+        </div>
+        <div class="iui-sublist" id="iui-sublist" role="group" aria-label="Cards in selected category"></div>
+      </div>
+    </div>
+
+    <div class="iui-groups-panel">
+      <div class="iui-groups-head">
+        <div>
+          <h3 data-zh="19 个真实分组，覆盖回答到动手的完整链路" data-en="All 19 real groups, from answers to action">19 个真实分组，覆盖回答到动手的完整链路</h3>
+          <p data-zh="点击任一分组可在上方画廊中筛选该组的实拍卡。App 内打开路径：设置 → 模型与 AI（模型与 Intelligence UI）→ 右上角 ⋮ → 智能卡片，可设显示频率或进入「查看示例」。" data-en="Select a group below to filter the gallery above. In the app: Settings → Models & AI (Models & Intelligence UI) → ⋮ menu → Intelligence UI, to set frequency or open Example preview.">点击任一分组可在上方画廊中筛选该组的实拍卡。App 内打开路径：设置 → 模型与 AI（模型与 Intelligence UI）→ 右上角 ⋮ → 智能卡片，可设显示频率或进入「查看示例」。</p>
+        </div>
+      </div>
+      <div class="iui-group-chips" id="iui-group-chips"></div>
+      <div class="iui-wall-entry-row">
+        <a class="iui-wall-entry" href="#iui-wall">
+          <span data-zh="想看全部卡片一次铺开？打开 32 张完整实拍墙（覆盖全部 19 个分组）" data-en="Want every card at once? Open the 32-capture wall covering all 19 groups">想看全部卡片一次铺开？打开 32 张完整实拍墙（覆盖全部 19 个分组）</span>
+          <span aria-hidden="true">↓</span>
+        </a>
+      </div>
+    </div>
+
+    <div class="iui-wall-panel" id="iui-wall">
+      <div class="iui-wall-head">
+        <div class="eyebrow">INTELLIGENCE UI · CAPTURE WALL</div>
+        <h3 data-zh="全部实拍卡片墙：32 张完整运行裁图，覆盖 App 全部 19 个分组" data-en="All real captures in one wall: 32 full component crops across all 19 app groups">全部实拍卡片墙：32 张完整运行裁图，覆盖 App 全部 19 个分组</h3>
+        <p data-zh="每张图都来自应用内「智能卡片示例预览」的真实运行截图，使用合成示例数据拍摄。App 内置 19 个分组、共 158 个示例；这里把已核实的 32 张完整卡片一次铺开，可按关键词或分组筛选。点「在画廊中查看」可阅读完整交互说明，点「放大」可高清查看。" data-en="Every image is a real capture from the in-app example preview using synthetic demo data. The app includes 158 examples across 19 groups; this wall lays out 32 fully verified captures with keyword and group filters. Use View in gallery for full notes or Enlarge for a closer look.">每张图都来自应用内「智能卡片示例预览」的真实运行截图，使用合成示例数据拍摄。App 内置 19 个分组、共 158 个示例；这里把已核实的 32 张完整卡片一次铺开，可按关键词或分组筛选。点「在画廊中查看」可阅读完整交互说明，点「放大」可高清查看。</p>
+      </div>
+      <div class="iui-wall-toolbar">
+        <input id="iui-wall-search" type="search" placeholder="搜索标题、功能或控件，例如 SUM、咖啡、核对…" autocomplete="off">
+        <select id="iui-wall-group"></select>
+        <p id="iui-wall-count" class="iui-wall-count" aria-live="polite"></p>
+      </div>
+      <div class="iui-wall-grid" id="iui-wall-grid"></div>
+    </div>
+  </section>
+
   <!-- REAL UI TOUR -->
   <section id="tour" class="section shell">
     <div class="sec-head">
       <div>
-        <div class="eyebrow">01 / REAL INTERFACE</div>
+        <div class="eyebrow">02 / REAL INTERFACE</div>
         <h2 data-zh="每一帧，都是真实运行画面。" data-en="Every frame is the real app.">每一帧，都是真实运行画面。</h2>
       </div>
       <p class="sec-sub" data-zh="没有设计稿占位图。点击右侧场景或下方缩略图切换画面，点击手机查看高清原图。" data-en="No mockup renders. Switch scenes from the list or thumbnails, and click the phone for full resolution.">没有设计稿占位图。点击右侧场景或下方缩略图切换画面，点击手机查看高清原图。</p>
@@ -131,11 +242,11 @@
     <div class="showcase">
       <div class="showcase-stage">
         <div class="stage-top">
-          <span class="counter-badge" id="shot-counter">1 / 6</span>
+          <span class="counter-badge" id="shot-counter">1 / 8</span>
           <span class="live-tag"><span class="mini-dot"></span><span data-zh="Android 实拍" data-en="Android capture">Android 实拍</span></span>
         </div>
         <button id="zoom-btn" class="device device-btn stage-phone" type="button" aria-label="Enlarge current screenshot">
-          <img id="tour-img" src="assets/screenshots/chat-code.webp" alt="Moze assistant chat with structured reply and code block" width="720" height="1600">
+          <img id="tour-img" src="assets/screenshots/iui-tour-radar.webp" alt="Moze Intelligence UI radar chart comparison" width="720" height="1600">
           <span class="zoom-hint">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/></svg>
             <span data-zh="点击放大" data-en="Click to enlarge">点击放大</span>
@@ -160,40 +271,50 @@
           <ul class="tour-points" id="tour-points"></ul>
         </div>
         <div class="tour-list" role="group" aria-label="Screenshot scenarios">
-          <button class="tour-item active" type="button" data-index="0"><span class="tour-num">01</span><span class="tour-label" data-zh="自然对话与代码块" data-en="Chat & code blocks">自然对话与代码块</span><span class="tour-arrow">→</span></button>
-          <button class="tour-item" type="button" data-index="1"><span class="tour-num">02</span><span class="tour-label" data-zh="结构化整理与比选" data-en="Structured answers">结构化整理与比选</span><span class="tour-arrow">→</span></button>
-          <button class="tour-item" type="button" data-index="2"><span class="tour-num">03</span><span class="tour-label" data-zh="多助手分工与续聊" data-en="Assistants & recents">多助手分工与续聊</span><span class="tour-arrow">→</span></button>
-          <button class="tour-item" type="button" data-index="3"><span class="tour-num">04</span><span class="tour-label" data-zh="模型来源自由选择" data-en="Choose your models">模型来源自由选择</span><span class="tour-arrow">→</span></button>
-          <button class="tour-item" type="button" data-index="4"><span class="tour-num">05</span><span class="tour-label" data-zh="任务进度与执行记录" data-en="Tasks & run history">任务进度与执行记录</span><span class="tour-arrow">→</span></button>
-          <button class="tour-item" type="button" data-index="5"><span class="tour-num">06</span><span class="tour-label" data-zh="连接 Mac 与设备协同" data-en="Mac pairing & tools">连接 Mac 与设备协同</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item active" type="button" data-index="0"><span class="tour-num">01</span><span class="tour-label" data-zh="雷达图与多维比选" data-en="Radar & comparisons">雷达图与多维比选</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="1"><span class="tour-num">02</span><span class="tour-label" data-zh="可调配方与换算卡片" data-en="Interactive recipe cards">可调配方与换算卡片</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="2"><span class="tour-num">03</span><span class="tour-label" data-zh="文档修改与逐项采纳" data-en="Paragraph-level review">文档修改与逐项采纳</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="3"><span class="tour-num">04</span><span class="tour-label" data-zh="自然对话与代码块" data-en="Chat & code blocks">自然对话与代码块</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="4"><span class="tour-num">05</span><span class="tour-label" data-zh="多助手分工与续聊" data-en="Assistants & recents">多助手分工与续聊</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="5"><span class="tour-num">06</span><span class="tour-label" data-zh="模型来源自由选择" data-en="Choose your models">模型来源自由选择</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="6"><span class="tour-num">07</span><span class="tour-label" data-zh="任务进度与执行记录" data-en="Tasks & run history">任务进度与执行记录</span><span class="tour-arrow">→</span></button>
+          <button class="tour-item" type="button" data-index="7"><span class="tour-num">08</span><span class="tour-label" data-zh="连接 Mac 与设备协同" data-en="Mac pairing & tools">连接 Mac 与设备协同</span><span class="tour-arrow">→</span></button>
         </div>
       </div>
     </div>
 
     <div class="filmstrip">
-      <button class="film-card active" type="button" data-film="0" aria-label="Select code review screenshot">
+      <button class="film-card active" type="button" data-film="0" aria-label="Select screenshot 1">
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-radar.webp" alt="" loading="lazy"></span>
+        <span class="film-cap"><span>01</span><span data-zh="多维评分雷达" data-en="Radar compare">多维评分雷达</span></span>
+      </button>
+      <button class="film-card" type="button" data-film="1" aria-label="Select screenshot 2">
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-recipe.webp" alt="" loading="lazy"></span>
+        <span class="film-cap"><span>02</span><span data-zh="配方换算" data-en="Recipe scale">配方换算</span></span>
+      </button>
+      <button class="film-card" type="button" data-film="2" aria-label="Select screenshot 3">
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-office.webp" alt="" loading="lazy"></span>
+        <span class="film-cap"><span>03</span><span data-zh="改稿采纳" data-en="Doc review">改稿采纳</span></span>
+      </button>
+      <button class="film-card" type="button" data-film="3" aria-label="Select screenshot 4">
         <span class="film-thumb"><img src="assets/screenshots/chat-code.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>01</span><span data-zh="助手对话" data-en="Chat">助手对话</span></span>
+        <span class="film-cap"><span>04</span><span data-zh="助手对话" data-en="Assistant chat">助手对话</span></span>
       </button>
-      <button class="film-card" type="button" data-film="1" aria-label="Select markdown table screenshot">
-        <span class="film-thumb"><img src="assets/screenshots/chat-table.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>02</span><span data-zh="结构整理" data-en="Compare">结构整理</span></span>
-      </button>
-      <button class="film-card" type="button" data-film="2" aria-label="Select assistants home screenshot">
+      <button class="film-card" type="button" data-film="4" aria-label="Select screenshot 5">
         <span class="film-thumb"><img src="assets/screenshots/assistants-home.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>03</span><span data-zh="多助手首页" data-en="Assistants">多助手首页</span></span>
+        <span class="film-cap"><span>05</span><span data-zh="多助手首页" data-en="Assistants">多助手首页</span></span>
       </button>
-      <button class="film-card" type="button" data-film="3" aria-label="Select models screenshot">
+      <button class="film-card" type="button" data-film="5" aria-label="Select screenshot 6">
         <span class="film-thumb"><img src="assets/screenshots/models-local.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>04</span><span data-zh="模型管理" data-en="Models">模型管理</span></span>
+        <span class="film-cap"><span>06</span><span data-zh="模型管理" data-en="Models">模型管理</span></span>
       </button>
-      <button class="film-card" type="button" data-film="4" aria-label="Select task center screenshot">
+      <button class="film-card" type="button" data-film="6" aria-label="Select screenshot 7">
         <span class="film-thumb"><img src="assets/screenshots/activity-tasks.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>05</span><span data-zh="任务中心" data-en="Tasks">任务中心</span></span>
+        <span class="film-cap"><span>07</span><span data-zh="任务中心" data-en="Tasks">任务中心</span></span>
       </button>
-      <button class="film-card" type="button" data-film="5" aria-label="Select devices screenshot">
+      <button class="film-card" type="button" data-film="7" aria-label="Select screenshot 8">
         <span class="film-thumb"><img src="assets/screenshots/devices-tools.webp" alt="" loading="lazy"></span>
-        <span class="film-cap"><span>06</span><span data-zh="设备工具" data-en="Devices">设备工具</span></span>
+        <span class="film-cap"><span>08</span><span data-zh="设备工具" data-en="Devices">设备工具</span></span>
       </button>
     </div>
   </section>
@@ -202,7 +323,7 @@
   <section id="features" class="section shell">
     <div class="sec-head">
       <div>
-        <div class="eyebrow">02 / CAPABILITIES</div>
+        <div class="eyebrow">03 / CAPABILITIES</div>
         <h2 data-zh="不只陪聊，把事办完。" data-en="Beyond chat, gets things done.">不只陪聊，把事办完。</h2>
       </div>
       <p class="sec-sub" data-zh="以下能力均来自社区版当前公开源码，预览图同样取自应用实拍。" data-en="All capabilities reflect the current public Community source. Previews below are crops of real app captures.">以下能力均来自社区版当前公开源码，预览图同样取自应用实拍。</p>
@@ -271,11 +392,126 @@
         <div class="b-copy">
           <span class="b-tag">INTELLIGENCE UI</span>
           <h3 data-zh="回答直接长成能用的样子" data-en="Answers you can act on">回答直接长成能用的样子</h3>
-          <p data-zh="行程分段、预算明细、清单勾选、方案比选与改稿对照，以卡片形式直接展示，关键步骤顺着读就能看懂。手机端另内置 PTY、Node 与文件管理。" data-en="Itineraries, budgets, checklists, comparisons and revision diffs render as purpose-built cards you can read and act on. Android also includes a PTY terminal, Node and file tools.">行程分段、预算明细、清单勾选、方案比选与改稿对照，以卡片形式直接展示，关键步骤顺着读就能看懂。手机端另内置 PTY、Node 与文件管理。</p>
+          <p data-zh="从滑块换算到段落级改稿采纳，都是真实控件而不只是静态图。上方 Intelligence UI 专区有 19 组能力的分类实拍画廊。" data-en="From sliders to paragraph-level revision review, these are real controls, not static mockups. See the categorized gallery above for 19 groups.">从滑块换算到段落级改稿采纳，都是真实控件而不只是静态图。上方 Intelligence UI 专区有 19 组能力的分类实拍画廊。</p>
         </div>
-        <div class="tool-chips" aria-hidden="true">
-          <span data-zh="行程" data-en="Itinerary">行程</span><span data-zh="预算" data-en="Budget">预算</span><span data-zh="清单" data-en="Checklist">清单</span><span data-zh="比选" data-en="Compare">比选</span><span data-zh="改稿" data-en="Revision">改稿</span><span>PTY</span>
+        <div class="b-crop b-crop-iui" aria-hidden="true">
+          <img src="assets/screenshots/iui-cards/doc-review.webp" alt="" loading="lazy">
         </div>
+      </article>
+    </div>
+
+    <div class="cap-matrix-head">
+      <h3 data-zh="完整能力清单：九个方向的 54 项具体功能" data-en="Full capability map: 54 features across nine areas">完整能力清单：九个方向的 54 项具体功能</h3>
+      <p data-zh="以下条目均核对过社区版 0.8.5 公开源码中的界面入口、设置项或模块接入，不写未核实的概念。" data-en="Every item is verified against UI entry points, settings entries or module wiring in public Community 0.8.5 source.">以下条目均核对过社区版 0.8.5 公开源码中的界面入口、设置项或模块接入，不写未核实的概念。</p>
+    </div>
+    <div class="cap-matrix">
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 01 · ANSWER &amp; UI</span>
+        <h4 data-zh="回答呈现与 Intelligence UI" data-en="Answers &amp; Intelligence UI">回答呈现与 Intelligence UI</h4>
+        <ul>
+          <li><strong data-zh="19 组 158 示例卡片" data-en="19 groups, 158 examples">19 组 158 示例卡片</strong><span data-zh="覆盖规划、图表、事实核对、解题、行程、写作、计算、输入、设备与阅读等分组。" data-en="Spanning planning, charts, fact checks, study, travel, writing, math, inputs, devices and reading.">覆盖规划、图表、事实核对、解题、行程、写作、计算、输入、设备与阅读等分组。</span></li>
+          <li><strong data-zh="显示频率与示例预览" data-en="Frequency &amp; example preview">显示频率与示例预览</strong><span data-zh="在模型与 AI 菜单里设置总是 / 经常 / 自动 / 不显示，预览不保存状态、不发消息。" data-en="Choose Always, Often, Auto or Off in the Models &amp; AI menu; previews save no state and send no messages.">在模型与 AI 菜单里设置总是 / 经常 / 自动 / 不显示，预览不保存状态、不发消息。</span></li>
+          <li><strong data-zh="行程、预算与规划卡" data-en="Trip, budget &amp; planning cards">行程、预算与规划卡</strong><span data-zh="往返交通比选、分段日程、预算拆解与多步跟进卡片直接在回答里展开。" data-en="Flight/rail comparisons, leg-by-leg itineraries, budget breakdowns and multi-step follow-ups inline.">往返交通比选、分段日程、预算拆解与多步跟进卡片直接在回答里展开。</span></li>
+          <li><strong data-zh="引用溯源与事实核对" data-en="Source tracing &amp; fact checks">引用溯源与事实核对</strong><span data-zh="来源卡片与多来源交叉核对表，把结论和依据放在一起看。" data-en="Citation lists and cross-source matrices put claims next to their evidence.">来源卡片与多来源交叉核对表，把结论和依据放在一起看。</span></li>
+          <li><strong data-zh="文件差异与多文件代码" data-en="Diffs &amp; multi-file code">文件差异与多文件代码</strong><span data-zh="代码差异对照、多文件标签查看与代码块一键复制。" data-en="File diff views, tabbed multi-file code and one-tap code copy.">代码差异对照、多文件标签查看与代码块一键复制。</span></li>
+          <li><strong data-zh="可编辑公式表与表单" data-en="Formula sheets &amp; forms">可编辑公式表与表单</strong><span data-zh="表格公式、条件联动表单与选择控件，填完直接产出结构化结果。" data-en="Spreadsheet-style formulas, conditional forms and pickers that produce structured results.">表格公式、条件联动表单与选择控件，填完直接产出结构化结果。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 02 · CONVERSATION</span>
+        <h4 data-zh="对话组织与思考推进" data-en="Conversation &amp; reasoning flow">对话组织与思考推进</h4>
+        <ul>
+          <li><strong data-zh="对话岔路与分支树" data-en="Forks &amp; branch tree">对话岔路与分支树</strong><span data-zh="从任意节点岔开新方向，并在分支树里回看不同尝试。" data-en="Branch off from any turn and revisit alternative threads in a branch tree.">从任意节点岔开新方向，并在分支树里回看不同尝试。</span></li>
+          <li><strong data-zh="上下文文件夹" data-en="Context folders">上下文文件夹</strong><span data-zh="把多份资料打包成上下文带进对话，不必逐条重复粘贴。" data-en="Bundle multiple reference files into a folder and attach it to a conversation.">把多份资料打包成上下文带进对话，不必逐条重复粘贴。</span></li>
+          <li><strong data-zh="划选与携带引用追问" data-en="Selection &amp; quoted follow-ups">划选与携带引用追问</strong><span data-zh="选中一段内容或携带引用条目继续追问，指代更明确。" data-en="Quote selected text or carry reference items into your next question.">选中一段内容或携带引用条目继续追问，指代更明确。</span></li>
+          <li><strong data-zh="计划局部采纳与对照" data-en="Partial plan adoption">计划局部采纳与对照</strong><span data-zh="只采纳计划里认可的部分，或带入新条件做差异调整。" data-en="Adopt only the steps you approve, or bring in new constraints to compare adjustments.">只采纳计划里认可的部分，或带入新条件做差异调整。</span></li>
+          <li><strong data-zh="可编辑文档视图" data-en="Editable document view">可编辑文档视图</strong><span data-zh="长文和稿件可以直接在文档视图里继续修改完善。" data-en="Edit long-form drafts directly in a document view.">长文和稿件可以直接在文档视图里继续修改完善。</span></li>
+          <li><strong data-zh="会话内查找" data-en="In-conversation find">会话内查找</strong><span data-zh="搜索入口提供「在会话中查找 / 搜索此会话」，按关键词定位具体对话内容。" data-en="Search supports Find in conversation / Search this conversation to locate messages by keyword.">搜索入口提供「在会话中查找 / 搜索此会话」，按关键词定位具体对话内容。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 03 · PROACTIVE &amp; TASKS</span>
+        <h4 data-zh="主动助手与任务跟进" data-en="Proactive assistant &amp; tasks">主动助手与任务跟进</h4>
+        <ul>
+          <li><strong data-zh="主动助手与今日事项" data-en="Proactive assistant &amp; Today">主动助手与今日事项</strong><span data-zh="在「主动助手」入口集中查看值得关注的简报、进度与变化监控规则。" data-en="Review proactive briefs, progress and watch rules from the Proactive assistant entry.">在「主动助手」入口集中查看值得关注的简报、进度与变化监控规则。</span></li>
+          <li><strong data-zh="主动规则策略" data-en="Proactive rules &amp; policies">主动规则策略</strong><span data-zh="配置助手何时主动提醒或跟进，减少被动刷屏。" data-en="Control when the assistant proactively checks in or follows up.">配置助手何时主动提醒或跟进，减少被动刷屏。</span></li>
+          <li><strong data-zh="语音交互与打断" data-en="Voice input &amp; spoken replies">语音交互与打断</strong><span data-zh="系统语音识别输入与语音播报，支持打断和文字回退。" data-en="System speech recognition and TTS with barge-in and text fallback.">系统语音识别输入与语音播报，支持打断和文字回退。</span></li>
+          <li><strong data-zh="收集箱与日历写入" data-en="Intake inbox &amp; calendar write">收集箱与日历写入</strong><span data-zh="统一收集零散事项、划选关键句解析预览，并写入系统日历日程。" data-en="Capture loose items, parse highlighted dates/titles with preview, and write to system calendar.">统一收集零散事项、划选关键句解析预览，并写入系统日历日程。</span></li>
+          <li><strong data-zh="跟进与证据" data-en="Follow-ups &amp; evidence">跟进与证据</strong><span data-zh="等回复或交付时可设期限，只有来源证据或你明确的手动确认才算完成，不会自动发送消息。" data-en="Track replies and deliverables with deadlines — completion requires source evidence or your manual confirmation.">等回复或交付时可设期限，只有来源证据或你明确的手动确认才算完成，不会自动发送消息。</span></li>
+          <li><strong data-zh="动作草稿预演与确认" data-en="Action draft preview">动作草稿预演与确认</strong><span data-zh="批量操作执行前统一预演影响，可逐项确认或取消，取消不外写。" data-en="Preview impact before batch actions run; confirm item by item or cancel without external writes.">批量操作执行前统一预演影响，可逐项确认或取消，取消不外写。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 04 · WORK &amp; LIFE</span>
+        <h4 data-zh="办公协同与生活工具" data-en="Office &amp; everyday tools">办公协同与生活工具</h4>
+        <ul>
+          <li><strong data-zh="Boards 看板" data-en="Boards">Boards 看板</strong><span data-zh="用看板组织项目卡片与推进状态。" data-en="Organize work and projects on visual boards.">用看板组织项目卡片与推进状态。</span></li>
+          <li><strong data-zh="运行日历" data-en="Run calendar">运行日历</strong><span data-zh="按日期回看任务与助手的运行安排。" data-en="Review scheduled and past assistant runs by date.">按日期回看任务与助手的运行安排。</span></li>
+          <li><strong data-zh="连接应用与 MCP" data-en="Connected apps &amp; MCP">连接应用与 MCP</strong><span data-zh="集中管理本机应用、MCP 服务器与连接密钥。" data-en="Manage local apps, MCP servers and connection keys in one place.">集中管理本机应用、MCP 服务器与连接密钥。</span></li>
+          <li><strong data-zh="拍照加入对话" data-en="Camera into chat">拍照加入对话</strong><span data-zh="拍照或从相册选图直接带进对话提问和分析。" data-en="Snap a photo or pick an image straight into your prompt.">拍照或从相册选图直接带进对话提问和分析。</span></li>
+          <li><strong data-zh="生活微工具卡片" data-en="Everyday micro-tool cards">生活微工具卡片</strong><span data-zh="手冲分段计时、多时区对照、单位换算、聚餐分摊与房贷月供试算。" data-en="Pour-over timers, world clocks, unit converters, bill splitting and mortgage estimates.">手冲分段计时、多时区对照、单位换算、聚餐分摊与房贷月供试算。</span></li>
+          <li><strong data-zh="文档改稿与逐项采纳" data-en="Paragraph-level doc review">文档改稿与逐项采纳</strong><span data-zh="段落修改前后对照，支持逐项采纳、批量处理或只看差异。" data-en="Before/after paragraph diffs with per-item accept, batch actions and differences-only filter.">段落修改前后对照，支持逐项采纳、批量处理或只看差异。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 05 · PHONE × MAC</span>
+        <h4 data-zh="手机 × Mac 跨端协同" data-en="Phone × Mac collaboration">手机 × Mac 跨端协同</h4>
+        <ul>
+          <li><strong data-zh="TLS 配对与分开授权" data-en="TLS pairing &amp; separate grants">TLS 配对与分开授权</strong><span data-zh="扫码或局域网发现 Mac；「设备配对」与「允许操作电脑」分开授权。" data-en="Pair via QR or LAN discovery; device pairing and computer-control grants are independent switches.">扫码或局域网发现 Mac；「设备配对」与「允许操作电脑」分开授权。</span></li>
+          <li><strong data-zh="跨设备任务委托" data-en="Cross-device task delegation">跨设备任务委托</strong><span data-zh="手机上发起任务，交给 Mac 侧执行并回传进度。" data-en="Start work on your phone and delegate execution to your Mac.">手机上发起任务，交给 Mac 侧执行并回传进度。</span></li>
+          <li><strong data-zh="远程桌面与双指手势" data-en="Remote desktop &amp; gestures">远程桌面与双指手势</strong><span data-zh="在手机上查看电脑远程桌面，支持触控板式点击与双指手势操作。" data-en="View your Mac desktop with trackpad-style taps and two-finger gesture handling.">在手机上查看电脑远程桌面，支持触控板式点击与双指手势操作。</span></li>
+          <li><strong data-zh="远程键盘与特殊按键" data-en="Remote keyboard &amp; keys">远程键盘与特殊按键</strong><span data-zh="远程桌面可呼出键盘输入，并提供 Esc、Tab 等特殊按键。" data-en="Toggle an on-screen keyboard for remote input with Esc, Tab and other special keys.">远程桌面可呼出键盘输入，并提供 Esc、Tab 等特殊按键。</span></li>
+          <li><strong data-zh="远程文件管理与编辑" data-en="Remote file manager &amp; editor">远程文件管理与编辑</strong><span data-zh="浏览电脑文件、传输与远程编辑文本内容。" data-en="Browse Mac files, transfer items and edit text files remotely.">浏览电脑文件、传输与远程编辑文本内容。</span></li>
+          <li><strong data-zh="跨端交接与借用 Mac 算力" data-en="Handoff &amp; Mac compute">跨端交接与借用 Mac 算力</strong><span data-zh="会话在工作区间交接并保留历史；可在会话中借用已绑定 Mac 的桌面环境。" data-en="Hand off threads with history, and let a session borrow the bound Mac desktop environment.">会话在工作区间交接并保留历史；可在会话中借用已绑定 Mac 的桌面环境。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 06 · MODELS &amp; LOCAL</span>
+        <h4 data-zh="模型自选与本地模型" data-en="Cloud &amp; local models">模型自选与本地模型</h4>
+        <ul>
+          <li><strong data-zh="多来源模型接入" data-en="Multi-source providers">多来源模型接入</strong><span data-zh="连接云端模型服务、本地 Ollama 等兼容接口或已登录的模型来源。" data-en="Connect cloud providers, local Ollama-compatible endpoints or signed-in model sources.">连接云端模型服务、本地 Ollama 等兼容接口或已登录的模型来源。</span></li>
+          <li><strong data-zh="按助手选模型" data-en="Default &amp; per-assistant models">按助手选模型</strong><span data-zh="设置工作区默认模型，也能给不同助手单独挑模型。" data-en="Set a workspace default model or pick a dedicated model per assistant.">设置工作区默认模型，也能给不同助手单独挑模型。</span></li>
+          <li><strong data-zh="本地模型 · 说人话助手" data-en="Local GGUF &amp; Humanizer">本地模型 · 说人话助手</strong><span data-zh="导入或连接 GGUF 本地模型，既能离线聊天，也能把其他模型的官腔回复改得更自然。" data-en="Import or connect local GGUF models for offline chat or to rewrite stiff replies from other models into natural language.">导入或连接 GGUF 本地模型，既能离线聊天，也能把其他模型的官腔回复改得更自然。</span></li>
+          <li><strong data-zh="流式「说人话」与手动开关" data-en="Auto / manual rewrite modes">流式「说人话」与手动开关</strong><span data-zh="支持手动触发改写或开启自动改写，外部「说人话」服务发送范围在界面明示。" data-en="Choose manual or automatic humanizing, with clear on-screen disclosure of what is sent to an external service.">支持手动触发改写或开启自动改写，外部「说人话」服务发送范围在界面明示。</span></li>
+          <li><strong data-zh="用量与调用轨迹" data-en="Usage stats &amp; call traces">用量与调用轨迹</strong><span data-zh="查看模型用量统计和调用轨迹，花在哪一目了然。" data-en="Inspect token/cost usage and model call traces.">查看模型用量统计和调用轨迹，花在哪一目了然。</span></li>
+          <li><strong data-zh="Community BYO 边界" data-en="Community BYO boundaries">Community BYO 边界</strong><span data-zh="不捆绑模型权重、推理引擎或可选 CLI；外部服务只按你的配置接收数据。" data-en="No bundled weights, inference engine or optional CLI; external services only receive data per your configuration.">不捆绑模型权重、推理引擎或可选 CLI；外部服务只按你的配置接收数据。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 07 · TERMINAL &amp; AUTOMATION</span>
+        <h4 data-zh="终端、任务与自动化" data-en="Terminal, tasks &amp; automation">终端、任务与自动化</h4>
+        <ul>
+          <li><strong data-zh="任务中心四态分流" data-en="Task center tabs">任务中心四态分流</strong><span data-zh="Needs you / Running / Review / Done 四种状态，执行记录标明助手与模型。" data-en="Needs you, Running, Review and Done tabs with owning assistant and model on each run.">Needs you / Running / Review / Done 四种状态，执行记录标明助手与模型。</span></li>
+          <li><strong data-zh="定时任务与 Webhook" data-en="Scheduled &amp; webhook tasks">定时任务与 Webhook</strong><span data-zh="支持按计划定时运行任务，也支持通过 Webhook 触发任务。" data-en="Run routines on a schedule or trigger tasks from external webhooks.">支持按计划定时运行任务，也支持通过 Webhook 触发任务。</span></li>
+          <li><strong data-zh="内置 PTY 终端" data-en="Built-in PTY terminal">内置 PTY 终端</strong><span data-zh="Android 端内置伪终端，可直接在手机里执行命令行操作。" data-en="A real PTY terminal on Android for running command-line work on the phone.">Android 端内置伪终端，可直接在手机里执行命令行操作。</span></li>
+          <li><strong data-zh="Node / npm / npx 环境" data-en="Node, npm &amp; npx runtime">Node / npm / npx 环境</strong><span data-zh="终端环境提供 Node、npm 与 npx 支持，方便运行脚本与工具链。" data-en="Terminal ships with Node, npm and npx support for scripts and tooling.">终端环境提供 Node、npm 与 npx 支持，方便运行脚本与工具链。</span></li>
+          <li><strong data-zh="可选 CLI 自行安装" data-en="Optional CLIs, user-installed">可选 CLI 自行安装</strong><span data-zh="外部 CLI 由用户自行安装管理；缺少隔离工作区时会明确失败而非降级乱跑。" data-en="Optional CLIs are installed by you; missing workspace isolation fails explicitly instead of running unsafely.">外部 CLI 由用户自行安装管理；缺少隔离工作区时会明确失败而非降级乱跑。</span></li>
+          <li><strong data-zh="主核设备模式" data-en="Primary device mode">主核设备模式</strong><span data-zh="在设置里指定主核设备为「手机优先」或「电脑优先」。" data-en="Choose phone-first or computer-first as your primary device in Settings.">在设置里指定主核设备为「手机优先」或「电脑优先」。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 08 · LEARNING &amp; SCIENCE</span>
+        <h4 data-zh="学习解题与科学图解" data-en="Learning, math &amp; science">学习解题与科学图解</h4>
+        <ul>
+          <li><strong data-zh="分步解题与公式讲解" data-en="Step-by-step solutions">分步解题与公式讲解</strong><span data-zh="定积分与曲边梯形面积等题目按步骤拆解，公式与图形同步呈现。" data-en="Definite integrals and curve areas broken into clear steps with formulas and figures.">定积分与曲边梯形面积等题目按步骤拆解，公式与图形同步呈现。</span></li>
+          <li><strong data-zh="函数参数探索" data-en="Function explorer">函数参数探索</strong><span data-zh="拖动滑块实时改变二次函数等曲线参数，直观看参数对图像的影响。" data-en="Drag sliders to change quadratic and other curve parameters and watch the plot respond.">拖动滑块实时改变二次函数等曲线参数，直观看参数对图像的影响。</span></li>
+          <li><strong data-zh="受力分解与几何图解" data-en="Vectors &amp; geometry figures">受力分解与几何图解</strong><span data-zh="函数阴影、受力分解、直角三角形与不等式数轴区间四类图解。" data-en="Area sketches, force vectors, right triangles and inequality number lines.">函数阴影、受力分解、直角三角形与不等式数轴区间四类图解。</span></li>
+          <li><strong data-zh="三维曲面与电路模拟" data-en="3D surfaces &amp; circuits">三维曲面与电路模拟</strong><span data-zh="三维波纹曲面可拖动旋转，欧姆定律电路与斜抛轨迹参数可调。" data-en="Drag-to-rotate 3D wave surfaces plus adjustable Ohm's law circuit and projectile simulations.">三维波纹曲面可拖动旋转，欧姆定律电路与斜抛轨迹参数可调。</span></li>
+          <li><strong data-zh="测验与术语闪卡" data-en="Quizzes &amp; flashcards">测验与术语闪卡</strong><span data-zh="互动选择题即时判分、看提示，术语闪卡支持翻面与让助手讲解。" data-en="Interactive quiz options with hints and flashcards you can flip or ask the assistant to explain.">互动选择题即时判分、看提示，术语闪卡支持翻面与让助手讲解。</span></li>
+          <li><strong data-zh="思维导图与知识梳理" data-en="Mind maps">思维导图与知识梳理</strong><span data-zh="把章节或概念整理成树状结构导图，方便建立整体框架。" data-en="Organize chapters and concepts into tree-structured mind maps.">把章节或概念整理成树状结构导图，方便建立整体框架。</span></li>
+        </ul>
+      </article>
+      <article class="cap-group">
+        <span class="cap-kicker">CAPABILITY 09 · PRIVACY &amp; APPEARANCE</span>
+        <h4 data-zh="隐私、凭据与外观个性化" data-en="Privacy, credentials &amp; look">隐私、凭据与外观个性化</h4>
+        <ul>
+          <li><strong data-zh="隐私排除名单" data-en="Privacy exclusions">隐私排除名单</strong><span data-zh="把不希望被处理的会话或内容加入排除名单。" data-en="Keep selected conversations or items on an exclusion list.">把不希望被处理的会话或内容加入排除名单。</span></li>
+          <li><strong data-zh="凭据库" data-en="Credential vault">凭据库</strong><span data-zh="集中管理已保存的密码、API 密钥与令牌。" data-en="Manage saved passwords, API keys and tokens in one place.">集中管理已保存的密码、API 密钥与令牌。</span></li>
+          <li><strong data-zh="深色 / 浅色 / AMOLED" data-en="Dark, Light &amp; AMOLED">深色 / 浅色 / AMOLED</strong><span data-zh="支持跟随系统、浅色、深色与纯黑 AMOLED 外观模式。" data-en="Follow system, light, dark and pure-black AMOLED appearance modes.">支持跟随系统、浅色、深色与纯黑 AMOLED 外观模式。</span></li>
+          <li><strong data-zh="色板、字号与界面细节" data-en="Palette, font scale &amp; details">色板、字号与界面细节</strong><span data-zh="可调整主题色板、字体大小缩放、侧边栏样式与切换动画。" data-en="Customize color palettes, font scale, sidebar styling and transition animations.">可调整主题色板、字体大小缩放、侧边栏样式与切换动画。</span></li>
+          <li><strong data-zh="助手头像与形象编辑" data-en="Assistant avatars">助手头像与形象编辑</strong><span data-zh="提供头像编辑面板，为不同助手设置各自的视觉形象。" data-en="Dedicated avatar editor panel to give each assistant its own look.">提供头像编辑面板，为不同助手设置各自的视觉形象。</span></li>
+          <li><strong data-zh="数据边界清楚可查" data-en="Clear data boundary">数据边界清楚可查</strong><span data-zh="服务端组件运行在你自己的设备上；外部模型与第三方服务只按你的配置接收内容。" data-en="Companion services run on your own devices; external providers only receive what your configuration sends.">服务端组件运行在你自己的设备上；外部模型与第三方服务只按你的配置接收内容。</span></li>
+        </ul>
       </article>
     </div>
   </section>
@@ -284,12 +520,12 @@
   <section id="start" class="section shell">
     <div class="build-grid">
       <div class="build-copy">
-        <div class="eyebrow">03 / BUILD FROM SOURCE</div>
+        <div class="eyebrow">04 / BUILD FROM SOURCE</div>
         <h2 data-zh="开源，透明，自己构建。" data-en="Open, transparent, build it yourself.">开源，透明，自己构建。</h2>
         <p class="build-lede" data-zh="Moze Community 0.8.5 (805) 采用 community-byo 配置：不捆绑模型权重、推理引擎或可选 CLI。官方 GitHub Releases 当前未提供预编译安装包，你可以从公开源码构建并自行签名安装。" data-en="Moze Community 0.8.5 (805) uses the community-byo profile: no bundled model weights, inference engine or optional CLI. Official GitHub Releases currently list no prebuilt installer — build and sign it from public source.">Moze Community 0.8.5 (805) 采用 community-byo 配置：不捆绑模型权重、推理引擎或可选 CLI。官方 GitHub Releases 当前未提供预编译安装包，你可以从公开源码构建并自行签名安装。</p>
         <dl class="req-list">
-          <div><dt>Flutter</dt><dd><code>stable · ae9b586f</code></dd></div>
-          <div><dt>Android</dt><dd><code>Java 21 · Gradle 8.13</code></dd></div>
+          <div><dt>Flutter</dt><dd><code>3.50.1 · ae9b586f</code></dd></div>
+          <div><dt>Android</dt><dd><code>JDK 21 · SDK 36 · Gradle 8.13</code></dd></div>
           <div><dt>Node / pnpm</dt><dd><code>Node ≥24 · pnpm 10.33.0</code></dd></div>
           <div><dt>macOS</dt><dd data-zh="Xcode（发布打包需独立核验运行时与签名）" data-en="Xcode (release packaging needs verified runtime & signing)">Xcode（发布打包需独立核验运行时与签名）</dd></div>
         </dl>
@@ -320,7 +556,7 @@
   <section id="open" class="section shell">
     <div class="sec-head">
       <div>
-        <div class="eyebrow">04 / OPEN & TRANSPARENT</div>
+        <div class="eyebrow">05 / OPEN & TRANSPARENT</div>
         <h2 data-zh="源码、许可与安全说明，全部公开。" data-en="Source, licenses and security notes — all public.">源码、许可与安全说明，全部公开。</h2>
       </div>
     </div>
@@ -369,7 +605,7 @@
 </footer>
 
 <dialog id="lightbox" class="lightbox">
-  <div class="lightbox-card">
+  <div class="lightbox-card" id="lightbox-card">
     <div class="lightbox-top">
       <span id="lightbox-title">Moze</span>
       <div class="lb-actions">
