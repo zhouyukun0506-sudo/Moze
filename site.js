@@ -45,12 +45,12 @@
       kicker: { zh: 'SCENE 01 · INTELLIGENCE UI RADAR', en: 'SCENE 01 · INTELLIGENCE UI RADAR' },
       title: { zh: '五维参数不用逐行比，雷达图直接看轮廓', en: 'Five dimensions on one radar, not a wall of specs' },
       desc: {
-        zh: 'Intelligence UI 把参数对比渲染成原生雷达图。截图取自应用内置「智能卡片示例预览」，将降噪、音质、舒适、续航、通话五项指标叠在同一张图里，两款候选产品的强弱项一眼分清。',
-        en: 'Intelligence UI renders comparisons as native radar charts. Shown here is the built-in example preview overlaying noise cancelling, sound, comfort, battery and call quality for two candidates.'
+        zh: 'Intelligence UI 在真实对话中把参数对比直接渲染成原生雷达图。将降噪、音质、舒适、续航、通话五项指标叠在同一张图里，两款候选产品的强弱项一眼分清。',
+        en: 'Intelligence UI renders comparisons directly inside a live conversation as native radar charts, overlaying noise cancelling, sound, comfort, battery and call quality.'
       },
       points: {
-        zh: ['内置 19 个分组、158 个示例可直接预览试用', '图例区分轻量款 A 与旗舰款 B 两条数据轮廓', '预览界面明确标注「不会保存状态或发送消息」'],
-        en: ['158 built-in examples across 19 groups to try directly', 'Legend separates series A and series B', 'Preview explicitly states it saves no state and sends no messages']
+        zh: ['直接在聊天消息中渲染，不打断对话上下文', '图例区分轻量款 A 与旗舰款 B 两条数据轮廓', '内置 19 个分组、158 个示例可在画廊继续查看'],
+        en: ['Rendered inline inside a real chat thread', 'Legend separates Model A and Model B profiles', '158 built-in examples across 19 groups in the gallery']
       }
     },
     {
@@ -61,12 +61,12 @@
       kicker: { zh: 'SCENE 02 · INTELLIGENCE UI RECIPE', en: 'SCENE 02 · INTELLIGENCE UI RECIPE' },
       title: { zh: '改个数字，整张卡的结果跟着重算', en: 'Change one number, recalculate the whole card' },
       desc: {
-        zh: '人数滑块一变，食材克数按比例联动更新，采购清单直接在卡片里勾选。这类可交互控件是 Intelligence UI 的核心：回答不是读完就结束的文本，而是当场能用的工具。',
-        en: 'Move the servings slider and ingredient amounts scale proportionally while the checklist stays tappable. Interactive controls turn an answer into a tool you can use on the spot.'
+        zh: '对话中人数滑块一变，食材克数按比例联动更新，采购清单直接在卡片里勾选。这类可交互控件是 Intelligence UI 的核心：回答不是读完就结束的文本，而是当场能用的工具。',
+        en: 'Inside the thread, move the servings slider and ingredient amounts scale proportionally while the checklist stays tappable — turning an answer into a live tool.'
       },
       points: {
-        zh: ['滑块与公式结果实时联动，不必反复追问', '食材克数与清单勾选状态同卡呈现', '画面来自内置示例预览的合成配方数据'],
-        en: ['Slider and formula readouts stay in sync', 'Ingredient weights and checklist in one card', 'Rendered from synthetic data in the built-in preview']
+        zh: ['滑块与公式结果实时联动，不必反复追问', '食材克数与清单勾选状态在对话内同步呈现', '支持随时在消息下方继续追问调整'],
+        en: ['Slider and formula readouts stay in sync', 'Ingredient weights and checklist right inside chat', 'Continue refining in follow-up messages anytime']
       }
     },
     {
@@ -77,12 +77,12 @@
       kicker: { zh: 'SCENE 03 · INTELLIGENCE UI REVIEW', en: 'SCENE 03 · INTELLIGENCE UI REVIEW' },
       title: { zh: '改稿逐段看差异，采纳哪段你说了算', en: 'Review edits paragraph by paragraph, accept on your terms' },
       desc: {
-        zh: '文档修改以删除线与新增下划线对照显示，每段支持切换原文、改动、修改稿，并单独选择「采纳」或「保留原文」。全部截图均在隔离模拟器内置预览中拍摄。',
-        en: 'Edits appear with strikethrough and highlighted insertions. Switch between Original, Diff and Revised per paragraph and choose Accept or Keep original for each.'
+        zh: '文档修改在对话内以删除线与新增下划线对照显示，每段支持切换原文、改动、修改稿，并单独选择「采纳」或「保留原文」。全部截图均在隔离环境中以合成数据拍摄。',
+        en: 'Inside the conversation, edits appear with strikethrough and highlighted insertions. Switch Original, Changes and Revision per section and choose Accept or Keep original.'
       },
       points: {
-        zh: ['段落级「原文 / 改动 / 修改稿」三种视图切换', '顶部计数器实时显示已采纳段落数', '本地预览环境运行，不触碰真实文档'],
-        en: ['Original, Diff and Revised views per paragraph', 'Live counter of accepted paragraphs at the top', 'Captured in local preview without touching real documents']
+        zh: ['段落级「原文 / 改动 / 修改稿」三种视图切换', '顶部计数器实时显示已采纳段落数', '在隔离环境中以合成数据拍摄，不含真实文档'],
+        en: ['Original, Changes and Revision views per section', 'Live counter of accepted sections at the top', 'Captured in an isolated environment with synthetic data']
       }
     },
     {

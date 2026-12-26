@@ -655,22 +655,22 @@ html[data-theme="light"] .iui-group-chip.active .iui-gc-count{color:#fff}
   .iui-wall-entry{justify-content:space-between;width:100%;line-height:1.5}
 }
 
-/* Hero Intelligence UI card focus crop + compact fan stage */
+/* Hero Intelligence UI real-chat focus crop + compact fan stage */
 .hero{padding-top:56px}
 .hero .lede{margin-top:18px}
 .hero-cta{margin-top:26px}
-.fan-stage{height:520px}
-.fan-phone .device img{aspect-ratio:9/13;object-fit:cover;object-position:center 100%}
+.fan-stage{height:556px}
+.fan-phone .device img{aspect-ratio:9/16;object-fit:cover;object-position:top center}
 .fan-phone .device::after{display:none}
 @media(max-width:1180px){
-  .fan-stage{height:486px}
+  .fan-stage{height:518px}
 }
 @media(max-width:980px){
-  .fan-stage{height:440px}
+  .fan-stage{height:466px}
 }
 @media(max-width:680px){
   .hero{padding-top:40px}
-  .fan-stage{height:386px}
+  .fan-stage{height:408px}
 }
 
 /* Containment & CWV optimizations */
