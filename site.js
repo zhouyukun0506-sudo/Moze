@@ -1,15 +1,29 @@
 (() => {
   const html = document.documentElement;
+  const header = document.getElementById('site-header');
   const langBtn = document.getElementById('lang');
   const themeBtn = document.getElementById('theme');
+  const navToggle = document.getElementById('nav-toggle');
+  const mobileNav = document.getElementById('mobile-nav');
+  const backTopBtn = document.getElementById('back-top');
   const copyBtn = document.getElementById('copy');
   const statusEl = document.getElementById('copy-status');
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+  const sysDarkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : { matches: true, addEventListener() {} };
 
   const read = (k) => { try { return localStorage.getItem('moze-' + k); } catch { return null; } };
   const write = (k, v) => { try { localStorage.setItem('moze-' + k, v); } catch {} };
+  const removeKey = (k) => { try { localStorage.removeItem('moze-' + k); } catch {} };
+
+  const getSystemTheme = () => (sysDarkQuery.matches ? 'dark' : 'light');
+  const getStoredTheme = () => {
+    const t = read('theme');
+    return (t === 'light' || t === 'dark') ? t : null;
+  };
 
   let lang = read('lang') || (navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
-  let theme = html.dataset.theme || 'dark';
+  let themeOverride = getStoredTheme();
 
   const shots = [
     {
@@ -1531,6 +1545,7 @@
   const lightboxCard = document.getElementById('lightbox-card');
   const lightboxImg = document.getElementById('lightbox-img');
   const lightboxTitle = document.getElementById('lightbox-title');
+  const lbCounter = document.getElementById('lb-counter');
   let lightboxMode = 'tour';
 
   function renderPoints(el, list) {
@@ -1551,12 +1566,14 @@
       lightboxImg.src = c.src;
       lightboxImg.alt = c.title[lang];
       lightboxTitle.textContent = `${c.title[lang]} · ${groupLabel(c.group)}`;
+      if (lbCounter) lbCounter.textContent = `${iuiCardIndex + 1} / ${list.length}`;
     } else {
       const s = shots[activeShot];
       lightboxCard.classList.remove('wide');
       lightboxImg.src = s.src;
       lightboxImg.alt = s.alt;
       lightboxTitle.textContent = s.title[lang];
+      if (lbCounter) lbCounter.textContent = `${activeShot + 1} / ${shots.length}`;
     }
   }
 
@@ -1621,9 +1638,16 @@
   const iuiLabelText = document.getElementById('iui-sublist-label-text');
   const iuiClearFilter = document.getElementById('iui-clear-filter');
   const iuiChips = document.getElementById('iui-group-chips');
+  const iuiSearch = document.getElementById('iui-search');
+  const iuiSearchClear = document.getElementById('iui-search-clear');
+  const iuiEmpty = document.getElementById('iui-empty');
+  const iuiEmptyReset = document.getElementById('iui-empty-reset');
+  const iuiCopyPromptBtn = document.getElementById('iui-copy-prompt');
+  const iuiStage = document.querySelector('.iui-stage');
 
   let iuiTabIndex = Math.max(0, TABS.findIndex(t => t.key === 'life'));
   let iuiGroupFilter = null;
+  let iuiSearchQuery = '';
   let iuiCardIndex = 0;
   let sublistSignature = '';
 
@@ -1632,27 +1656,63 @@
     return g ? g[lang] : key;
   }
 
+  function matchesIuiQuery(c, q) {
+    const g = groupMap[c.group];
+    const hay = [
+      c.slug, c.kind,
+      c.title.zh, c.title.en,
+      c.desc.zh, c.desc.en,
+      c.prompt.zh, c.prompt.en,
+      ...(c.controls.zh || []), ...(c.controls.en || []),
+      g ? g.zh : '', g ? g.en : ''
+    ].join(' ').toLowerCase();
+    return hay.includes(q);
+  }
+
   function getVisibleIuiCards() {
+    const q = iuiSearchQuery.trim().toLowerCase();
+    if (q) return ALL_IUI_CARDS.filter(c => matchesIuiQuery(c, q));
     if (iuiGroupFilter) return ALL_IUI_CARDS.filter(c => c.group === iuiGroupFilter);
     const tk = TABS[iuiTabIndex].key;
     return ALL_IUI_CARDS.filter(c => c.tab === tk);
   }
 
   function renderIuiTabs() {
+    const hasSearch = Boolean(iuiSearchQuery.trim());
     iuiTabsEl.innerHTML = '';
     TABS.forEach((t, i) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'iui-tab' + (i === iuiTabIndex && !iuiGroupFilter ? ' active' : '');
+      const isActive = i === iuiTabIndex && !iuiGroupFilter && !hasSearch;
+      b.className = 'iui-tab' + (isActive ? ' active' : '');
       b.setAttribute('role', 'tab');
-      b.setAttribute('aria-selected', String(i === iuiTabIndex && !iuiGroupFilter));
+      b.setAttribute('aria-selected', String(isActive));
+      b.tabIndex = isActive ? 0 : (i === 0 && (iuiGroupFilter || hasSearch) ? 0 : -1);
       b.textContent = t[lang];
       b.addEventListener('click', () => {
         iuiTabIndex = i;
         iuiGroupFilter = null;
+        iuiSearchQuery = '';
+        if (iuiSearch) iuiSearch.value = '';
+        if (iuiSearchClear) iuiSearchClear.hidden = true;
         iuiCardIndex = 0;
         sublistSignature = '';
         renderIui(true);
+      });
+      b.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        const next = (i + (e.key === 'ArrowRight' ? 1 : -1) + TABS.length) % TABS.length;
+        iuiTabIndex = next;
+        iuiGroupFilter = null;
+        iuiSearchQuery = '';
+        if (iuiSearch) iuiSearch.value = '';
+        if (iuiSearchClear) iuiSearchClear.hidden = true;
+        iuiCardIndex = 0;
+        sublistSignature = '';
+        renderIui(true);
+        const btn = iuiTabsEl.children[next];
+        if (btn) btn.focus();
       });
       iuiTabsEl.appendChild(b);
     });
@@ -1665,7 +1725,12 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'iui-group-chip' + (iuiGroupFilter === g.key ? ' active' : '');
-      if (count === 0) b.disabled = true;
+      if (count === 0) {
+        b.disabled = true;
+        b.title = lang === 'zh'
+          ? '可在 App「设置 → 模型与 AI → ⋮ → 智能卡片 → 查看示例」中体验该组卡片'
+          : 'Try this group inside the app: Settings → Models & AI → ⋮ → Intelligence UI → Preview';
+      }
       b.setAttribute('aria-pressed', String(iuiGroupFilter === g.key));
       const main = document.createElement('span');
       main.className = 'iui-gc-main';
@@ -1678,13 +1743,18 @@
       main.append(zh, en);
       const badge = document.createElement('span');
       badge.className = 'iui-gc-count';
-      badge.textContent = count > 0 ? `${count} ${lang === 'zh' ? '实拍' : 'shots'}` : (lang === 'zh' ? '整理中' : 'Pending');
+      badge.textContent = count > 0
+        ? `${count} ${lang === 'zh' ? '实拍' : 'shots'}`
+        : (lang === 'zh' ? 'App 内置示例' : 'In-app preview');
       b.append(main, badge);
       b.addEventListener('click', () => {
         if (iuiGroupFilter === g.key) {
           iuiGroupFilter = null;
         } else if (count > 0) {
           iuiGroupFilter = g.key;
+          iuiSearchQuery = '';
+          if (iuiSearch) iuiSearch.value = '';
+          if (iuiSearchClear) iuiSearchClear.hidden = true;
           const first = ALL_IUI_CARDS.find(c => c.group === g.key);
           const ti = TABS.findIndex(t => t.key === first.tab);
           if (ti >= 0) iuiTabIndex = ti;
@@ -1702,7 +1772,8 @@
   }
 
   function ensureSublist(list, forceRebuild) {
-    const sig = `${lang}|${iuiGroupFilter || TABS[iuiTabIndex].key}|${list.map(c => c.slug).join(',')}`;
+    const qKey = iuiSearchQuery.trim().toLowerCase();
+    const sig = `${lang}|${qKey}|${iuiGroupFilter || TABS[iuiTabIndex].key}|${list.map(c => c.slug).join(',')}`;
     if (!forceRebuild && sig === sublistSignature) {
       Array.from(iuiSublist.children).forEach((el, i) => {
         el.classList.toggle('active', i === iuiCardIndex);
@@ -1721,6 +1792,7 @@
       im.src = c.src;
       im.alt = '';
       im.loading = 'lazy';
+      im.decoding = 'async';
       th.appendChild(im);
       const meta = document.createElement('span');
       meta.className = 'iui-sub-meta';
@@ -1763,13 +1835,20 @@
   }
 
   function renderIui(forceRebuild = false) {
+    const q = iuiSearchQuery.trim();
     const list = getVisibleIuiCards();
     if (iuiCardIndex >= list.length) iuiCardIndex = 0;
     renderIuiTabs();
     renderIuiChips();
 
-    iuiClearFilter.hidden = !iuiGroupFilter;
-    if (iuiGroupFilter) {
+    iuiClearFilter.hidden = !iuiGroupFilter && !q;
+    if (q) {
+      const zhTxt = `搜索「${q}」：${list.length} 张实拍`;
+      const enTxt = `Search "${q}": ${list.length} captures`;
+      iuiLabelText.dataset.zh = zhTxt;
+      iuiLabelText.dataset.en = enTxt;
+      iuiLabelText.textContent = lang === 'zh' ? zhTxt : enTxt;
+    } else if (iuiGroupFilter) {
       const g = groupMap[iuiGroupFilter];
       const zhTxt = `分组：${g.zh}（${list.length} 张实拍）`;
       const enTxt = `Group: ${g.en} (${list.length} captures)`;
@@ -1785,7 +1864,9 @@
       iuiLabelText.textContent = lang === 'zh' ? zhTxt : enTxt;
     }
     ensureSublist(list, forceRebuild);
-    updateIuiDetail(list);
+    if (iuiEmpty) iuiEmpty.hidden = list.length > 0;
+    iuiSublist.hidden = list.length === 0;
+    if (list.length > 0) updateIuiDetail(list);
     if (lightbox.open && lightboxMode === 'iui') fillLightbox();
   }
 
@@ -1810,12 +1891,65 @@
   document.getElementById('iui-next').addEventListener('click', () => stepIui(1));
   document.getElementById('iui-zoom').addEventListener('click', () => openLightbox('iui'));
   document.getElementById('iui-img-btn').addEventListener('click', () => openLightbox('iui'));
-  iuiClearFilter.addEventListener('click', () => {
+  const resetIuiFilters = () => {
     iuiGroupFilter = null;
+    iuiSearchQuery = '';
+    if (iuiSearch) iuiSearch.value = '';
+    if (iuiSearchClear) iuiSearchClear.hidden = true;
     iuiCardIndex = 0;
     sublistSignature = '';
     renderIui(true);
-  });
+  };
+  iuiClearFilter.addEventListener('click', resetIuiFilters);
+  if (iuiEmptyReset) iuiEmptyReset.addEventListener('click', resetIuiFilters);
+  if (iuiSearch) {
+    iuiSearch.addEventListener('input', () => {
+      iuiSearchQuery = iuiSearch.value;
+      if (iuiSearchClear) iuiSearchClear.hidden = !iuiSearchQuery.trim();
+      iuiCardIndex = 0;
+      sublistSignature = '';
+      renderIui(true);
+    });
+  }
+  if (iuiSearchClear) {
+    iuiSearchClear.addEventListener('click', () => {
+      iuiSearchQuery = '';
+      if (iuiSearch) { iuiSearch.value = ''; iuiSearch.focus(); }
+      iuiSearchClear.hidden = true;
+      iuiCardIndex = 0;
+      sublistSignature = '';
+      renderIui(true);
+    });
+  }
+  if (iuiCopyPromptBtn) {
+    iuiCopyPromptBtn.addEventListener('click', async () => {
+      const txt = iuiPromptText.textContent.trim();
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        iuiCopyPromptBtn.textContent = lang === 'zh' ? '已复制' : 'Copied';
+        setTimeout(() => { iuiCopyPromptBtn.textContent = iuiCopyPromptBtn.dataset[lang]; }, 1600);
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(iuiPromptText);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }
+    });
+  }
+  if (iuiStage) {
+    iuiStage.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepIui(-1); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); stepIui(1); }
+    });
+  }
+  const showcaseStage = document.querySelector('.showcase-stage');
+  if (showcaseStage) {
+    showcaseStage.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); setShot(activeShot - 1); }
+      if (e.key === 'ArrowRight') { e.preventDefault(); setShot(activeShot + 1); }
+    });
+  }
 
   document.querySelectorAll('[data-goto-iui]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1824,6 +1958,9 @@
       if (idxInAll >= 0) {
         const target = ALL_IUI_CARDS[idxInAll];
         iuiGroupFilter = null;
+        iuiSearchQuery = '';
+        if (iuiSearch) iuiSearch.value = '';
+        if (iuiSearchClear) iuiSearchClear.hidden = true;
         const ti = TABS.findIndex(t => t.key === target.tab);
         if (ti >= 0) iuiTabIndex = ti;
         const vis = getVisibleIuiCards();
@@ -1846,6 +1983,9 @@
 
   function locateWallCardInGallery(c) {
     iuiGroupFilter = c.group;
+    iuiSearchQuery = '';
+    if (iuiSearch) iuiSearch.value = '';
+    if (iuiSearchClear) iuiSearchClear.hidden = true;
     const ti = TABS.findIndex(t => t.key === c.tab);
     if (ti >= 0) iuiTabIndex = ti;
     const list = getVisibleIuiCards();
@@ -1927,6 +2067,7 @@
       img.src = c.src;
       img.alt = c.title[lang];
       img.loading = 'lazy';
+      img.decoding = 'async';
       media.appendChild(img);
       media.addEventListener('click', () => {
         locateWallCardInGallery(c);
@@ -1996,6 +2137,29 @@
   });
 
 
+  // Swipe helper for stages and lightbox
+  function bindSwipe(el, onStep) {
+    if (!el) return;
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
+    el.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      tracking = true;
+    }, { passive: true });
+    el.addEventListener('touchend', (e) => {
+      if (!tracking || e.changedTouches.length !== 1) return;
+      tracking = false;
+      const dx = e.changedTouches[0].clientX - startX;
+      const dy = e.changedTouches[0].clientY - startY;
+      if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        onStep(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+  }
+
   // Lightbox shared handlers
   function lbStep(delta) {
     if (lightboxMode === 'iui') stepIui(delta);
@@ -2004,19 +2168,194 @@
   document.getElementById('lightbox-close').addEventListener('click', () => lightbox.close());
   document.getElementById('lb-prev').addEventListener('click', () => lbStep(-1));
   document.getElementById('lb-next').addEventListener('click', () => lbStep(1));
-  lightbox.addEventListener('click', (e) => { if (e.target === lightbox) lightbox.close(); });
+  lightbox.addEventListener('close', () => { lightbox.returnValue = ''; });
+  // Fallback for browsers without <dialog closedby="any">
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    const outside = (e) => {
+      const r = lightbox.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    lightbox.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+    lightbox.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) lightbox.close(); });
+  }
   lightbox.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft') { e.preventDefault(); lbStep(-1); }
     if (e.key === 'ArrowRight') { e.preventDefault(); lbStep(1); }
   });
+  bindSwipe(lightboxCard, lbStep);
+  bindSwipe(document.getElementById('iui-img-btn'), stepIui);
+  bindSwipe(document.getElementById('zoom-btn'), (d) => setShot(activeShot + d));
+
+  // Capability Matrix search & area filter
+  const capGroups = Array.from(document.querySelectorAll('.cap-group'));
+  const capItemsAll = capGroups.map((g, idx) => ({
+    el: g,
+    idx,
+    heading: g.querySelector('h4'),
+    items: Array.from(g.querySelectorAll('li')).map((li) => {
+      const strong = li.querySelector('strong');
+      const desc = li.querySelector('span');
+      const text = [
+        strong ? strong.dataset.zh || strong.textContent : '',
+        strong ? strong.dataset.en || '' : '',
+        desc ? desc.dataset.zh || desc.textContent : '',
+        desc ? desc.dataset.en || '' : '',
+        g.querySelector('h4')?.dataset.zh || '',
+        g.querySelector('h4')?.dataset.en || '',
+      ].join(' ').toLowerCase();
+      return { li, text };
+    })
+  }));
+  const capTotal = capItemsAll.reduce((sum, g) => sum + g.items.length, 0);
+  const capPillsEl = document.getElementById('cap-pills');
+  const capSearch = document.getElementById('cap-search');
+  const capSearchClear = document.getElementById('cap-search-clear');
+  const capMatchCount = document.getElementById('cap-match-count');
+  const capEmpty = document.getElementById('cap-empty');
+  const capEmptyReset = document.getElementById('cap-empty-reset');
+  const capAreaNames = [
+    { zh: '回答与 UI', en: 'Answers & UI' },
+    { zh: '对话组织', en: 'Conversation' },
+    { zh: '主动与任务', en: 'Proactive' },
+    { zh: '办公与生活', en: 'Office & life' },
+    { zh: '手机 × Mac', en: 'Phone × Mac' },
+    { zh: '模型与本地', en: 'Models' },
+    { zh: '终端与自动化', en: 'Terminal' },
+    { zh: '学习与科学', en: 'Learning' },
+    { zh: '隐私与外观', en: 'Privacy & look' },
+  ];
+  let activeCapArea = -1;
+  let capQuery = '';
+
+  function renderCapPills() {
+    if (!capPillsEl) return;
+    capPillsEl.innerHTML = '';
+    const allBtn = document.createElement('button');
+    allBtn.type = 'button';
+    allBtn.className = 'cap-pill' + (activeCapArea === -1 ? ' active' : '');
+    allBtn.setAttribute('aria-pressed', String(activeCapArea === -1));
+    allBtn.textContent = lang === 'zh' ? `全部 (${capTotal})` : `All (${capTotal})`;
+    allBtn.addEventListener('click', () => { activeCapArea = -1; applyCapFilter(); });
+    capPillsEl.appendChild(allBtn);
+
+    capItemsAll.forEach((g, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cap-pill' + (activeCapArea === i ? ' active' : '');
+      b.setAttribute('aria-pressed', String(activeCapArea === i));
+      const label = capAreaNames[i] ? capAreaNames[i][lang] : (g.heading?.dataset[lang] || '');
+      b.textContent = `${label} (${g.items.length})`;
+      b.addEventListener('click', () => {
+        activeCapArea = activeCapArea === i ? -1 : i;
+        applyCapFilter();
+      });
+      capPillsEl.appendChild(b);
+    });
+  }
+
+  function applyCapFilter() {
+    const q = capQuery.trim().toLowerCase();
+    let matched = 0;
+    capItemsAll.forEach((g) => {
+      const areaOk = activeCapArea === -1 || activeCapArea === g.idx;
+      let groupHits = 0;
+      g.items.forEach(({ li, text }) => {
+        const hit = areaOk && (!q || text.includes(q));
+        li.hidden = !hit;
+        if (hit) groupHits++;
+      });
+      g.el.hidden = groupHits === 0;
+      matched += groupHits;
+    });
+    if (capMatchCount) capMatchCount.textContent = `${matched} / ${capTotal}`;
+    if (capEmpty) capEmpty.hidden = matched > 0;
+    if (capSearchClear) capSearchClear.hidden = !q;
+    renderCapPills();
+  }
+
+  if (capSearch) {
+    capSearch.addEventListener('input', () => {
+      capQuery = capSearch.value;
+      applyCapFilter();
+    });
+  }
+  const resetCapFilter = () => {
+    activeCapArea = -1;
+    capQuery = '';
+    if (capSearch) capSearch.value = '';
+    applyCapFilter();
+  };
+  if (capSearchClear) capSearchClear.addEventListener('click', () => { capQuery = ''; if (capSearch) { capSearch.value = ''; capSearch.focus(); } applyCapFilter(); });
+  if (capEmptyReset) capEmptyReset.addEventListener('click', resetCapFilter);
+
+  // Mobile navigation drawer
+  function setMobileNav(open) {
+    if (!navToggle || !mobileNav) return;
+    navToggle.setAttribute('aria-expanded', String(open));
+    navToggle.setAttribute('aria-label', open
+      ? (lang === 'zh' ? '关闭导航菜单' : 'Close navigation menu')
+      : (lang === 'zh' ? '打开导航菜单' : 'Open navigation menu'));
+    mobileNav.hidden = !open;
+  }
+  if (navToggle && mobileNav) {
+    navToggle.addEventListener('click', () => setMobileNav(mobileNav.hidden));
+    mobileNav.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setMobileNav(false)));
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !mobileNav.hidden) { setMobileNav(false); navToggle.focus(); } });
+    document.addEventListener('click', (e) => { if (!mobileNav.hidden && header && !header.contains(e.target)) setMobileNav(false); });
+    const desktopMQ = window.matchMedia('(min-width: 981px)');
+    desktopMQ.addEventListener?.('change', (e) => { if (e.matches) setMobileNav(false); });
+  }
+
+  // Header elevation, back-to-top, and scroll-spy via IntersectionObserver
+  const topSentinel = document.getElementById('top-sentinel');
+  if (topSentinel && header && 'IntersectionObserver' in window) {
+    new IntersectionObserver(([entry]) => {
+      header.classList.toggle('scrolled', !entry.isIntersecting);
+    }, { threshold: 0 }).observe(topSentinel);
+  }
+  const heroSection = document.querySelector('.hero');
+  if (heroSection && backTopBtn && 'IntersectionObserver' in window) {
+    new IntersectionObserver(([entry]) => {
+      backTopBtn.hidden = entry.isIntersecting;
+    }, { threshold: 0.08 }).observe(heroSection);
+    backTopBtn.addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
+  }
+  const navLinksAll = Array.from(document.querySelectorAll('.desktop-nav a[href^="#"], .mobile-nav a[href^="#"]'));
+  const sections = ['iui', 'tour', 'features', 'start', 'open'].map((id) => document.getElementById(id)).filter(Boolean);
+  if (sections.length && 'IntersectionObserver' in window) {
+    const visibleMap = new Map();
+    const spy = new IntersectionObserver((entries) => {
+      for (const e of entries) visibleMap.set(e.target.id, e.isIntersecting ? e.boundingClientRect.top : Number.POSITIVE_INFINITY);
+      let bestId = '';
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const [id, top] of visibleMap.entries()) {
+        if (top === Number.POSITIVE_INFINITY) continue;
+        const dist = Math.abs(top - 120);
+        if (dist < bestDist) { bestDist = dist; bestId = id; }
+      }
+      navLinksAll.forEach((a) => {
+        if (bestId && a.getAttribute('href') === `#${bestId}`) a.setAttribute('aria-current', 'location');
+        else a.removeAttribute('aria-current');
+      });
+    }, { rootMargin: '-18% 0px -55% 0px', threshold: [0, 0.25] });
+    sections.forEach((s) => spy.observe(s));
+  }
 
   function applyLang() {
     html.lang = lang === 'zh' ? 'zh-CN' : 'en';
     for (const item of document.querySelectorAll('[data-zh][data-en]')) {
       item.textContent = item.dataset[lang];
     }
+    for (const inp of document.querySelectorAll('[data-zh-placeholder][data-en-placeholder]')) {
+      inp.placeholder = lang === 'zh' ? inp.dataset.zhPlaceholder : inp.dataset.enPlaceholder;
+    }
     langBtn.textContent = lang === 'zh' ? 'EN' : '中文';
     langBtn.setAttribute('aria-label', lang === 'zh' ? 'Switch to English' : '切换至中文');
+    if (backTopBtn) backTopBtn.setAttribute('aria-label', lang === 'zh' ? '返回顶部' : 'Back to top');
+    if (navToggle && mobileNav) {
+      setMobileNav(!mobileNav.hidden);
+    }
     document.title = lang === 'zh' ? 'Moze — 你的个人全能助理。' : 'Moze — Your personal all-in-one AI.';
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.content = lang === 'zh'
@@ -2026,14 +2365,23 @@
     setShot(activeShot);
     renderIui(true);
     renderWall();
+    applyCapFilter();
     if (lightbox.open) fillLightbox();
   }
 
+  function getResolvedTheme() {
+    return themeOverride || getSystemTheme();
+  }
+
   function applyTheme() {
-    html.dataset.theme = theme;
-    themeBtn.setAttribute('aria-pressed', String(theme === 'dark'));
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = theme === 'dark' ? '#070c14' : '#f4f7fc';
+    const resolved = getResolvedTheme();
+    html.dataset.theme = resolved;
+    if (colorSchemeMeta) colorSchemeMeta.content = themeOverride || 'light dark';
+    themeBtn.setAttribute('aria-pressed', String(resolved === 'dark'));
+    themeBtn.setAttribute('aria-label', resolved === 'dark'
+      ? (lang === 'zh' ? '切换到浅色模式' : 'Switch to light theme')
+      : (lang === 'zh' ? '切换到深色模式' : 'Switch to dark theme'));
+    if (themeColorMeta) themeColorMeta.content = resolved === 'dark' ? '#070c14' : '#f4f7fc';
   }
 
   langBtn.addEventListener('click', () => {
@@ -2042,10 +2390,31 @@
     applyLang();
   });
 
+  // Two-state system-aware toggle: revert to system (remove override) when target matches OS
   themeBtn.addEventListener('click', () => {
-    theme = theme === 'dark' ? 'light' : 'dark';
-    write('theme', theme);
+    const target = getResolvedTheme() === 'dark' ? 'light' : 'dark';
+    if (target === getSystemTheme()) {
+      themeOverride = null;
+      removeKey('theme');
+    } else {
+      themeOverride = target;
+      write('theme', target);
+    }
     applyTheme();
+  });
+
+  sysDarkQuery.addEventListener?.('change', () => {
+    if (!themeOverride) applyTheme();
+  });
+
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'moze-theme') {
+      themeOverride = (e.newValue === 'light' || e.newValue === 'dark') ? e.newValue : null;
+      applyTheme();
+    } else if (e.key === 'moze-lang' && (e.newValue === 'zh' || e.newValue === 'en')) {
+      lang = e.newValue;
+      applyLang();
+    }
   });
 
   const commandLines = 'git clone https://github.com/zhouyukun0506-sudo/Moze.git\ncd Moze\npython3 -B tools/bootstrap-public-inputs.py\nmake check';
