@@ -15,7 +15,7 @@ import java.io.File
  * credential handler and `ogb-shim.js` write.
  *
  * Requests are made as the phone's own local owner request (no browser
- * headers, `OMB_LOOPBACK_TRUST=owner`), which is the trust level the web page
+ * headers, `OMB_LOOPBACK_TRUST=service` + `x-openmausbot-host-owner`), which is the trust level the web page
  * gets from its paired session. When that is refused, the paired-session
  * fallback in [BackendClient.authorized] is used, so a stricter server build
  * still lets the native page read and write what the web page can.
@@ -37,7 +37,14 @@ object SettingsApi {
             val proxied = RemoteComputerLink.proxyHttp(context, activeId, method, path, body, timeoutMs)
             Result(proxied.code in 200..299, proxied.code, proxied.body, if (proxied.code in 200..299) null else errorText(proxied.body))
         } else {
-            val owner = BackendClient.request(method, path, body, bearer = null, timeoutMs = timeoutMs)
+            val owner = BackendClient.request(
+                method,
+                path,
+                body,
+                bearer = null,
+                hostOwner = BackendClient.hostOwnerToken(context),
+                timeoutMs = timeoutMs,
+            )
             if (owner.code == 401 || owner.code == 403) {
                 val paired = BackendClient.authorized(context, method, path, body, timeoutMs)
                 Result(paired.code in 200..299, paired.code, paired.body, if (paired.code in 200..299) null else errorText(paired.body))

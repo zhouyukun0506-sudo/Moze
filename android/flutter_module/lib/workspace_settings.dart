@@ -8,6 +8,7 @@ import 'widgets/moze_settings_layout.dart';
 
 import 'app_icon.dart';
 import 'workspace_scope.dart';
+import 'app/moze_error_boundary.dart';
 import 'productivity_501.dart'
     show mozeBackupCounters, mozeVerifiedInventory, MozeTransferSteps;
 
@@ -208,7 +209,7 @@ class _WorkspaceAccountPageState extends State<WorkspaceAccountPage> {
             Card(
                 child: _row(_t(context, 'Organisation', '组织成员资格'),
                     onTap: () => Navigator.of(context).push<void>(
-                        MaterialPageRoute(
+                        MozePageRoute(
                             builder: (_) => const OrganisationPage())))),
           ],
         ],
@@ -780,7 +781,7 @@ class _WorkspaceTransferPageState extends State<WorkspaceTransferPage> {
             _row(_t(context, 'Move from another computer', '从另一台电脑迁移'),
                 onTap: _busy
                     ? null
-                    : () => Navigator.of(context).push<void>(MaterialPageRoute(
+                    : () => Navigator.of(context).push<void>(MozePageRoute(
                         builder: (_) => const WorkspaceMigrationPage()))),
           ])),
         ],

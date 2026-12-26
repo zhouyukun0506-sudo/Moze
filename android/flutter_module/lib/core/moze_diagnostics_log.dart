@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:io';
 
 /// A single redacted diagnostic event stored in the in-memory ring buffer.
 class MozeDiagnosticEntry {
@@ -39,11 +40,29 @@ class MozeDiagnosticEntry {
 /// caller-supplied context labels (redacted again on write), the runtime type
 /// and a sanitized source frame are retained.
 class MozeDiagnosticsLog {
-  MozeDiagnosticsLog({this.capacity = 800});
+  MozeDiagnosticsLog({this.capacity = 800, this.maxFileBytes = 512 * 1024});
 
   final int capacity;
+  final int maxFileBytes;
   final ListQueue<MozeDiagnosticEntry> _entries =
       ListQueue<MozeDiagnosticEntry>();
+  File? _diskFile;
+  Future<void> _writeChain = Future<void>.value();
+
+  /// Attaches a size-capped rolling file on disk so redacted crash/error
+  /// breadcrumbs survive process termination.
+  void attachFile(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return;
+    _diskFile = File(trimmed);
+  }
+
+  /// Attaches a rolling diagnostics log under [Directory.systemTemp].
+  void attachSystemTempFile(String filename) {
+    final trimmed = filename.trim();
+    if (trimmed.isEmpty) return;
+    attachFile('${Directory.systemTemp.path}/$trimmed');
+  }
 
   List<MozeDiagnosticEntry> get entries =>
       List<MozeDiagnosticEntry>.unmodifiable(_entries);
@@ -71,14 +90,35 @@ class MozeDiagnosticsLog {
     while (_entries.length >= capacity && _entries.isNotEmpty) {
       _entries.removeFirst();
     }
-    _entries.addLast(MozeDiagnosticEntry(
+    final entry = MozeDiagnosticEntry(
       timestamp: DateTime.now(),
       level: level,
       tag: safeTag,
       message: safeMessage,
       errorType: errorType,
       stackTop: stackTop,
-    ));
+    );
+    _entries.addLast(entry);
+    final file = _diskFile;
+    if (file != null) {
+      final line = '${entry.format()}\n';
+      _writeChain = _writeChain.then((_) async {
+        try {
+          if (!file.parent.existsSync()) {
+            file.parent.createSync(recursive: true);
+          }
+          if (file.existsSync() && file.lengthSync() > maxFileBytes) {
+            final bytes = file.readAsBytesSync();
+            final keepFrom = bytes.length ~/ 2;
+            file.writeAsBytesSync(bytes.sublist(keepFrom), flush: true);
+          }
+          file.writeAsStringSync(line, mode: FileMode.append, flush: level == 'ERROR');
+        } catch (err) {
+          // Never recurse into mozeLog if disk logging fails.
+          stderr.writeln('MozeDiagnosticsLog write failed: ${err.runtimeType}');
+        }
+      });
+    }
   }
 
   String? _firstFrame(StackTrace? stack) {

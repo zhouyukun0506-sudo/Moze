@@ -1,6 +1,6 @@
-Moze Community 本地开发主线 0.8.5（805）社区版 BYO 源码；远端公开源码和已发布安装包以远端历史与发布页为准。
+Moze Community 本地开发主线 1.0.0（1000）社区版 BYO 源码；远端公开源码和已发布安装包以远端历史与发布页为准。
 
-Moze Community 0.8.5（805）社区版 BYO 源码。运行 make check 可先做离线检查（含文档版本检查）。构建正式安装包需要单独核验运行时及签名；旧版升级验证通过环境变量 MOZE_ANDROID_SIGNER_SHA256 和 MOZE_MAC_TEAM 指定预期签名身份。
+Moze Community 1.0.0（1000）社区版 BYO 源码。运行 make check 可先做离线检查（含文档版本检查）。构建正式安装包需要单独核验运行时及签名；旧版升级验证通过环境变量 MOZE_ANDROID_SIGNER_SHA256 和 MOZE_MAC_TEAM 指定预期签名身份。
 
 当前 profile 固定为 community-byo：不内置推理引擎、模型权重或可选 CLI；用户可以自带兼容模型服务与凭据，缺少可选 CLI 仍可使用已有聊天、文件、任务与本地工作区。已验证范围限于源码/后端/Flutter 检查、隔离 Android 35 arm64 模拟器及 macOS 隔离编译；未签名本地候选不等于已发布安装包。
 

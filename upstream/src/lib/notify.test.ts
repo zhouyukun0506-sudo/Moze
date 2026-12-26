@@ -242,7 +242,7 @@ describe("exact run identifiers on desktop banners", () => {
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
   function installBridge() {
     const installed = installNotification("granted");
-    const show = vi.fn(async () => true);
+    const show = vi.fn<(_payload: Record<string, unknown>) => Promise<boolean>>(async () => true);
     vi.stubGlobal("window", { focus: vi.fn(), ogb: { desktopNotifications: { show } } });
     return { ...installed, show };
   }

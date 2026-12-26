@@ -181,7 +181,7 @@ Future<void> openMozeRunCalendar(BuildContext context, MozeDataRow snapshot,
     return;
   }
   final result = await Navigator.of(context).push<MozeDataRow>(
-      MaterialPageRoute(
+      MozePageRoute(
           builder: (_) =>
               MozeRunCalendar(snapshot: snapshot, workspace: ticket)));
   if (result != null &&

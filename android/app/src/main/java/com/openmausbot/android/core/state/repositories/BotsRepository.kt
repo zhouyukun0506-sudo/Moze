@@ -55,6 +55,15 @@ object BotsRepository {
             anyBusy = anyBusy || busy
             if (updatedAt > lastActivity) lastActivity = updatedAt
             val origin = task.optJSONObject("origin")
+            val incObj = task.optJSONObject("incognito")
+            val incognitoMap = incObj?.let { inc ->
+                buildMap<String, Any?> {
+                    if (inc.has("startedAt")) put("startedAt", inc.optLong("startedAt"))
+                    if (inc.has("ttlMs")) put("ttlMs", inc.optLong("ttlMs"))
+                    if (inc.has("expiresAt")) put("expiresAt", inc.optLong("expiresAt"))
+                    if (inc.has("localOnly")) put("localOnly", inc.optBoolean("localOnly"))
+                }
+            }
             threads.add(
                 ThreadSummary(
                     threadId = threadId,
@@ -70,6 +79,7 @@ object BotsRepository {
                     heldUnread = !task.isNull("heldUnread"),
                     originThreadId = origin?.optString("threadId")?.takeIf { it.isNotBlank() },
                     originMessageId = origin?.optString("messageId")?.takeIf { it.isNotBlank() },
+                    incognito = incognitoMap,
                 ),
             )
         }

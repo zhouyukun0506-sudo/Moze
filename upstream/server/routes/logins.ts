@@ -2,7 +2,7 @@
 import { LOGIN_FIELD_MAX, loginPlace, normalizeLoginHost, type BitwardenCredentials, type BitwardenSecretsCredentials, type BitwardenSecretsStatus, type BitwardenStatus, type LoginBots, type LoginSummary, type OnePasswordStatus } from "../../shared/logins.ts";
 import { parseAccessToken } from "../host/bitwarden-secrets-api.ts";
 import { bitwardenServerUrl } from "../host/bitwarden-vault.ts";
-import type { LoginPatch, NewLogin } from "../vault-store.ts";
+import { VaultLockedError, type LoginPatch, type NewLogin } from "../vault-store.ts";
 import { parseTotpKey, type TotpKey } from "../totp.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 
@@ -153,6 +153,7 @@ export function createLoginRoutes(deps: LoginRouteDeps): RouteHandler {
     const { req, res, path, method, json, readBody } = ctx;
     if (path !== "/api/logins" && !path.startsWith("/api/logins/")) return PASS;
     res.setHeader("cache-control", "no-store");
+    try {
     if (path === "/api/logins" && method === "GET") {
       return json(res, 200, { logins: [...deps.list(), ...deps.onePassword.list(), ...(deps.bitwarden?.list() ?? []), ...(deps.bitwardenSecrets?.list() ?? [])],
         onePassword: deps.onePassword.status(), ...(deps.bitwarden ? { bitwarden: deps.bitwarden.status() } : {}),
@@ -262,5 +263,11 @@ export function createLoginRoutes(deps: LoginRouteDeps): RouteHandler {
     });
     if (login === "taken") return json(res, 409, { error: LOGIN_ERRORS.taken });
     return login ? json(res, 200, { login }) : json(res, 404, { error: "no such login" });
+    } catch (error) {
+      if (error instanceof VaultLockedError) {
+        return json(res, 423, { error: error.message, code: "vault_locked", recoverable: true });
+      }
+      throw error;
+    }
   };
 }

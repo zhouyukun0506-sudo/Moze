@@ -263,12 +263,12 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   static let shared = MozeFrontendBridge()
-  private var localPort: UInt16 = 18889
+  private lazy var localPort: UInt16 = isCommunityByo ? 18_899 : 18_889
   private var baseURL: URL { URL(string: "http://127.0.0.1:\(localPort)")! }
   private var server: Process?
   private var companionProcess: Process?
-  private var companionPort: UInt16 = 18_890
-  private var controlPort: UInt16 = 18_891
+  private lazy var companionPort: UInt16 = isCommunityByo ? 19_020 : 19_010
+  private lazy var controlPort: UInt16 = isCommunityByo ? 19_021 : 19_011
   private var companionControlToken: String?
   private var pairingTokenByOfferID: [String: String] = [:]
   private var streamTask: URLSessionDataTask?
@@ -300,6 +300,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   // memory only; startup must never prompt for or write the user's Keychain.
   private var localSessionToken: String?
   private var localSessionID: String?
+  private var hostOwnerToken: String?
   private var serverStarting = false
   private var companionStarting = false
   private let desktopLock = NSLock()
@@ -508,7 +509,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       if prefs.object(forKey: "moze.welcome.pending") == nil,
          ProcessInfo.processInfo.environment["MOZE_QA_ISOLATED"] != "1",
          let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-        let existing = FileManager.default.fileExists(atPath: support.appendingPathComponent("MozeMac").path)
+        let dirName = isCommunityByo ? "MozeCommunityMac" : "MozeMac"
+        let existing = FileManager.default.fileExists(atPath: support.appendingPathComponent(dirName).path)
         prefs.set(!existing, forKey: "moze.welcome.pending")
       }
       controller.registrar(forPlugin: "MozeAppFramePlugin")
@@ -775,18 +777,35 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let child = Process()
       child.executableURL = URL(fileURLWithPath: executable)
       child.arguments = [entry]
+      var hostBytes = [UInt8](repeating: 0, count: 32)
+      guard SecRandomCopyBytes(kSecRandomDefault, hostBytes.count, &hostBytes) == errSecSuccess else {
+        NSLog("[MozeMac] failed to generate host owner token")
+        serverStarting = false
+        return
+      }
+      let ownerToken = Data(hostBytes).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
       let inheritedEnv = ProcessInfo.processInfo.environment
-      let serverExtras = [
+      let qa = MozeInstanceScope.isQaIsolated(environment: inheritedEnv)
+      var serverExtras = [
         "OMB_DATA_DIR": data.path,
         "OMB_PORT": String(localPort), "OMB_WEBHOOK_PORT": String(localPort + 1), "OMB_HOST": "127.0.0.1",
+        "OMB_HOST_OWNER_STDIN": "1",
         "OMB_DISABLE_TELEMETRY": "1", "OMB_MOZE_BOARD": "1", "OMB_APP_VERSION": runtimeVersion,
         "MOZE_RUNTIME_PROFILE": isCommunityByo ? "community-byo" : "daily"
       ]
+      if !qa {
+        serverExtras["OMB_VAULT_REQUIRE_MASTER_KEY"] = "1"
+        if let vaultKey = readOrCreateVaultKeyHex(dataDir: data, isCommunity: isCommunityByo) {
+          serverExtras["OMB_VAULT_KEY_HEX"] = vaultKey
+        }
+      }
       let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true)
       let hasBundledHelper = FileManager.default.isExecutableFile(atPath: helpers.appendingPathComponent("opencode").path)
       var extras = serverExtras
       if hasBundledHelper { extras["OPENCODE_DISABLE_AUTOUPDATE"] = "1" }
-      let qa = MozeInstanceScope.isQaIsolated(environment: inheritedEnv)
       // QA never inherits host PATH/HOME; it gets a QA-local PATH and empty
       // qa-bin, so stale or poisoned host tools cannot be discovered.
       guard let childEnv = MozeChildEnvironment.make(
@@ -798,21 +817,87 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         serverStarting = false
         return
       }
+      let inputPipe = Pipe()
       child.environment = childEnv
+      child.standardInput = inputPipe
       child.standardOutput = FileHandle.nullDevice
       child.standardError = FileHandle.nullDevice
       child.terminationHandler = { process in
         NSLog("[MozeMac] embedded service exited reason=%d status=%d", process.terminationReason.rawValue, process.terminationStatus)
         MozeInstanceRuntime.shared.children?.remove(pid: process.processIdentifier)
-        self.serverLock.lock(); self.server = nil; self.serverStarting = false; self.serverLock.unlock()
+        self.serverLock.lock()
+        if self.server?.processIdentifier == process.processIdentifier {
+          self.server = nil
+          self.serverStarting = false
+          self.hostOwnerToken = nil
+        }
+        self.serverLock.unlock()
       }
       serverStarting = true
-      try child.run(); server = child; serverStarting = false
+      try child.run()
+      try? inputPipe.fileHandleForWriting.write(contentsOf: Data((ownerToken + "\n").utf8))
+      try? inputPipe.fileHandleForWriting.close()
+      hostOwnerToken = ownerToken
+      server = child; serverStarting = false
       MozeInstanceRuntime.shared.children?.record(pid: child.processIdentifier, role: "server", expectedExecutable: executable)
     } catch {
       NSLog("[MozeMac] embedded service launch failed: %@", error.localizedDescription)
       serverStarting = false
     }
+  }
+
+  private func readOrCreateVaultKeyHex(dataDir: URL, isCommunity: Bool) -> String? {
+    let service = isCommunity ? "app.moze.community.vault.key" : "app.moze.vault.key"
+    let account = "master-key-hex"
+    let baseQuery: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+    ]
+    var readQuery = baseQuery
+    readQuery[kSecReturnData as String] = true
+    readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let readStatus = SecItemCopyMatching(readQuery as CFDictionary, &result)
+    if readStatus == errSecSuccess,
+       let data = result as? Data,
+       let existing = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       existing.count == 64,
+       existing.allSatisfy({ $0.isHexDigit }) {
+      return existing
+    }
+    guard readStatus == errSecItemNotFound else { return nil }
+    // Import any existing legacy logins-key file without deleting or modifying it.
+    var candidateHex: String?
+    let legacyURL = dataDir.appendingPathComponent("logins-key")
+    if let legacyRaw = try? String(contentsOf: legacyURL, encoding: .utf8) {
+      let trimmed = legacyRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if trimmed.count == 64, trimmed.allSatisfy({ $0.isHexDigit }) {
+        candidateHex = trimmed
+      }
+    }
+    if candidateHex == nil {
+      var bytes = [UInt8](repeating: 0, count: 32)
+      guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+      candidateHex = bytes.map { String(format: "%02x", $0) }.joined()
+    }
+    guard let hex = candidateHex, let data = hex.data(using: .utf8) else { return nil }
+    var addQuery = baseQuery
+    addQuery[kSecValueData as String] = data
+    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecSuccess { return hex }
+    if addStatus == errSecDuplicateItem {
+      var retryResult: CFTypeRef?
+      if SecItemCopyMatching(readQuery as CFDictionary, &retryResult) == errSecSuccess,
+         let retryData = retryResult as? Data,
+         let retryHex = String(data: retryData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         retryHex.count == 64, retryHex.allSatisfy({ $0.isHexDigit }) {
+        return retryHex
+      }
+    }
+    return nil
   }
 
   private func ready() throws {
@@ -839,7 +924,7 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     defer { companionLock.lock(); companionStarting = false; companionLock.unlock() }
 
     try ready()
-    companionPort = chooseLoopbackPort(startingAt: 19_010)
+    companionPort = chooseLoopbackPort(startingAt: isCommunityByo ? 19_020 : 19_010)
     controlPort = companionPort + 1
     let root = try supportDirectory()
     let data = root.appendingPathComponent("phone-companion", isDirectory: true)
@@ -1456,7 +1541,16 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     }
     var req = URLRequest(url: url, timeoutInterval: 45); req.httpMethod = method
     if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body); req.setValue("application/json", forHTTPHeaderField: "content-type") }
-    if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization") }
+    if let token {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+    } else {
+      serverLock.lock()
+      let owner = hostOwnerToken
+      serverLock.unlock()
+      if let owner {
+        req.setValue(owner, forHTTPHeaderField: "x-openmausbot-host-owner")
+      }
+    }
     let (responseData, http) = try syncDataTask(req, timeoutSeconds: 50)
     return (http.statusCode,
             (try? JSONSerialization.jsonObject(with: responseData)) as? [String: Any] ?? [:])
@@ -1942,7 +2036,13 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       return ((created["bot"] as? [String: Any]) ?? created)["id"]
     case "createChatThread":
       if let group = args["groupId"] as? String, !group.isEmpty { return try request("POST", "/api/groups/\(key(group))/tasks", body: [:]) }
-      return try request("POST", "/api/bots/\(key(args["botId"]))/tasks", body: [:])
+      var createBody: [String: Any] = [:]
+      if let incognito = args["incognito"] as? [String: Any] {
+        createBody["incognito"] = incognito
+      } else if let incognitoBool = args["incognito"] as? Bool, incognitoBool {
+        createBody["incognito"] = [:]
+      }
+      return try request("POST", "/api/bots/\(key(args["botId"]))/tasks", body: createBody)
     case "sendChatMessage":
       let thread = try key(args["threadId"]), group = args["groupId"] as? String ?? ""
       let bot = args["botId"] as? String ?? "", sendId = try key(args["sendId"])
@@ -2021,6 +2121,10 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
       let base = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
       return rawPath.isEmpty ? base : "\(base)/\(rawPath)"
     case "getAboutInfo": return try aboutInfo()
+    case "checkAppUpdates":
+      let fresh = args["fresh"] as? Bool ?? true
+      let suffix = fresh ? "?fresh=1" : ""
+      return try request("GET", "/api/updates/check\(suffix)")
     case "getDiagnosticsPreview": return try diagnosticsPreview()
     case "consumeLaunchTarget":
       return consumeMacLaunchTarget(args["eventId"] as? String)
@@ -2161,6 +2265,12 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
     case "getWidgetState": return try widgetState(keyName: args["key"] as? String ?? "")
     case "saveWidgetState":
       return try saveWidgetState(keyName: args["key"] as? String ?? "", state: args["state"] as? [String: Any] ?? [:])
+    case "runRuntimeCoordination":
+      var body = args
+      let allowed = Set(["coordinate", "coordinateStatus", "coordinateCancel"])
+      let rawAction = (args["action"] as? String) ?? ""
+      body["action"] = allowed.contains(rawAction) ? rawAction : "coordinate"
+      return (try? request("POST", "/api/moze/workbench", body: body)) ?? ["ok": false, "fallback": true]
     case "getWidgetPayload": return try widgetPayload(id: args["id"] as? String ?? "")
     case "getChatAppDocument": return try chatAppDocument(args)
     case "openIuiHtml": return try openIuiHtml(args)
@@ -2561,6 +2671,12 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
         "deduplicated": res.payload["deduplicated"] as? Bool ?? false,
         "deleted": false,
       ]
+    case "incognito":
+      let bot = try key(args["botId"])
+      let rawIncognito: Any = args["incognito"] ?? NSNull()
+      let res = try request("PATCH", "/api/bots/\(bot)/tasks/\(thread)", body: ["incognito": rawIncognito])
+      let task = res["task"] as? [String: Any]
+      return ["threadId": thread, "incognito": task?["incognito"] ?? NSNull(), "deleted": false]
     case "export": return try request("GET", "/api/threads/\(thread)/export?format=markdown")
     default: throw Self.error("这个会话操作暂不支持")
     }
@@ -4450,7 +4566,8 @@ final class MozeFrontendBridge: NSObject, FlutterStreamHandler, URLSessionDataDe
   }
 
   private var isCommunityByo: Bool {
-    (Bundle.main.object(forInfoDictionaryKey: "MozeRuntimeProfile") as? String) == "community-byo"
+    (Bundle.main.object(forInfoDictionaryKey: "MozeRuntimeProfile") as? String) == "community-byo" ||
+      Bundle.main.bundleIdentifier == "app.moze.community.macos"
   }
 
   private static let byoLocalMessage = "公开社区版不内置推理运行时或模型；请连接你自行运行的兼容服务。"
@@ -4965,11 +5082,12 @@ final class MozeDesktopServer {
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
+      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 4))
+      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
-      VTSessionSetProperty(created, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: 0.85))
-      let bytesPerSecLimit = max(bitrate / 4, 2_000_000)
+      // Avoid setting kVTCompressionPropertyKey_Quality alongside AverageBitRate /
+      // DataRateLimits, which triggers VideoToolbox QP pumping (blocky squares).
+      let bytesPerSecLimit = max(bitrate / 2, 4_000_000)
       let limits = [NSNumber(value: bytesPerSecLimit), NSNumber(value: 1)] as CFArray
       VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: limits)
       VTCompressionSessionPrepareToEncodeFrames(created)
@@ -5320,7 +5438,13 @@ final class MozeDesktopServer {
       headers[name] = value
     }
     let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-    let limit = parts[1] == "/upload" ? 384 * 1024 : parts[1] == "/delegate" ? 512 * 1024 : 64 * 1024
+    let targetPath = String(parts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+    if targetPath == "/upload" {
+      var uploadTimeout = timeval(tv_sec: 30, tv_usec: 0)
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &uploadTimeout, socklen_t(MemoryLayout<timeval>.size))
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &uploadTimeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+    let limit = targetPath == "/upload" ? 384 * 1024 : targetPath == "/delegate" ? 512 * 1024 : 64 * 1024
     guard contentLength >= 0 && contentLength <= limit else { return nil }
     while rest.count < contentLength {
       let count = recv(client, &buffer, buffer.count, 0)
@@ -5931,8 +6055,8 @@ final class MozeDesktopServer {
       if isKeyframe {
         subscriber.pendingH264.removeAll()
         subscriber.pendingH264Bytes = 0
-      } else if subscriber.pendingH264.count >= 48 ||
-                  subscriber.pendingH264Bytes + packet.count > 4 * 1024 * 1024 {
+      } else if subscriber.pendingH264.count >= 10 ||
+                  subscriber.pendingH264Bytes + packet.count > 1_536 * 1024 {
         subscriber.pendingH264.removeAll()
         subscriber.pendingH264Bytes = 0
         if !subscriber.needsKeyframe {
@@ -6358,11 +6482,11 @@ final class MozeDesktopServer {
     var height = max(2, Int((sourceH * scale).rounded()))
     if height > 4_320 {
       let down = 4_320.0 / Double(height)
-      width = max(2, Int((Double(width) * down).rounded()))
+      width = max(32, Int((Double(width) * down).rounded()))
       height = 4_320
     }
-    if width % 2 == 1 { width += 1 }
-    if height % 2 == 1 { height += 1 }
+    width = max(32, min(maxWidth, ((width + 8) / 16) * 16))
+    height = max(32, ((height + 8) / 16) * 16)
     return (width, height)
   }
 
@@ -6483,10 +6607,10 @@ final class MozeDesktopServer {
     let sourceHeight = max(2.0, Double(display.height) * backingScale)
     let boundedWidth = min(sourceWidth, Double(maxWidth))
     let scale = boundedWidth / sourceWidth
-    var width = max(2, Int((sourceWidth * scale).rounded()))
-    var height = max(2, Int((sourceHeight * scale).rounded()))
-    if width % 2 == 1 { width += 1 }
-    if height % 2 == 1 { height += 1 }
+    var width = max(32, Int((sourceWidth * scale).rounded()))
+    var height = max(32, Int((sourceHeight * scale).rounded()))
+    width = max(32, min((maxWidth / 16) * 16, ((width + 8) / 16) * 16))
+    height = max(32, ((height + 8) / 16) * 16)
     return (width, height)
   }
 
@@ -9709,11 +9833,18 @@ final class MozeV070Host: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDel
     return (mic: !micStr.isEmpty, speech: !spStr.isEmpty)
   }
 
-  /// 纯只读探测麦克风输入设备是否可用（不启动引擎、不弹权限框）。
+  /// 纯只读探测麦克风输入设备是否可用（不初始化 AVAudioEngine.inputNode，不触碰 CoreAudio AUHAL/TCC）。
   private func audioInputAvailable() -> Bool {
-    let engine = AVAudioEngine()
-    let format = engine.inputNode.outputFormat(forBus: 0)
-    return format.sampleRate > 0 && format.channelCount > 0
+    if #available(macOS 14.0, *) {
+      let session = AVCaptureDevice.DiscoverySession(
+        deviceTypes: [.microphone, .external],
+        mediaType: .audio,
+        position: .unspecified
+      )
+      return !session.devices.isEmpty
+    } else {
+      return !AVCaptureDevice.devices(for: .audio).isEmpty
+    }
   }
 
   func speechPermissionState(request: Bool) -> [String: Any] {
@@ -9809,6 +9940,10 @@ final class MozeV070Host: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDel
     let allowNetwork = args["allowNetwork"] as? Bool == true
     let textOnly = args["textOnly"] as? Bool == true
     let perm = speechPermissionState(request: false)
+    guard MozeLaunchParentPolicy.isLaunchdParent() || MozeInstanceScope.isQaIsolated() else {
+      return ["ok": false, "code": "launch_parent_untrusted",
+              "error": "应用当前未由系统 LaunchServices 启动，已阻止语音识别以防权限崩溃，请从启动台或访达重新打开 Moze"]
+    }
     guard perm["micUsageKeyPresent"] as? Bool == true, perm["speechUsageKeyPresent"] as? Bool == true else {
       return ["ok": false, "code": "missing_usage_description",
               "error": "应用包缺少麦克风或语音识别用途说明，已阻止触发系统隐私权限崩溃"]
@@ -9852,30 +9987,67 @@ final class MozeV070Host: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDel
       stopSpeechInternal(reason: "audio_unavailable", emit: true, stopTts: false)
       return ["ok": false, "code": "audio_unavailable", "error": "没有可用的麦克风输入"]
     }
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-      guard let self, self.speechListening, self.speechSessionId == safeSid, self.speechGeneration == token else { return }
-      request.append(buffer)
-      if let channels = buffer.floatChannelData {
-        let frames = Int(buffer.frameLength)
-        let channel = channels[0]
-        var sum: Float = 0
-        for i in 0..<frames { let v = channel[i]; sum += v * v }
-        let rms = frames > 0 ? sqrt(sum / Float(frames)) : 0
-        let level = max(0.0, min(1.0, Double(rms) * 12.0))
-        let now = Date().timeIntervalSince1970
-        if now - self.speechLastLevelAt >= 0.08 {
-          self.speechLastLevelAt = now
-          self.emit(["type": "speech", "sessionId": safeSid, "event": "level", "level": level])
+    let channelCount = Int(format.channelCount)
+    let monoFormat = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false
+    )
+    var channelPeaks = [Float](repeating: 0, count: channelCount)
+    var tapError: NSError?
+    let tapInstalled = MozeTryObjC({
+      input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        guard let self, self.speechListening, self.speechSessionId == safeSid, self.speechGeneration == token else { return }
+        // >2 声道专业声卡（如 UA Apollo）直接传入会导致 SFSpeechRecognizer 报错，按最响声道降混单声道
+        if channelCount > 2, let monoFormat, let source = buffer.floatChannelData,
+           let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
+           let target = mono.floatChannelData {
+          let frames = Int(buffer.frameLength)
+          var loudest = 0
+          for channel in 0..<channelCount {
+            var peak: Float = 0
+            for frame in 0..<frames { peak = max(peak, abs(source[channel][frame])) }
+            channelPeaks[channel] = max(channelPeaks[channel] * 0.999, peak)
+            if channelPeaks[channel] > channelPeaks[loudest] { loudest = channel }
+          }
+          mono.frameLength = buffer.frameLength
+          target[0].update(from: source[loudest], count: frames)
+          request.append(mono)
+        } else {
+          request.append(buffer)
+        }
+        if let channels = buffer.floatChannelData {
+          let frames = Int(buffer.frameLength)
+          let channel = channels[0]
+          var sum: Float = 0
+          for i in 0..<frames { let v = channel[i]; sum += v * v }
+          let rms = frames > 0 ? sqrt(sum / Float(frames)) : 0
+          let level = max(0.0, min(1.0, Double(rms) * 12.0))
+          let now = Date().timeIntervalSince1970
+          if now - self.speechLastLevelAt >= 0.08 {
+            self.speechLastLevelAt = now
+            self.emit(["type": "speech", "sessionId": safeSid, "event": "level", "level": level])
+          }
         }
       }
+    }, &tapError)
+    guard tapInstalled else {
+      stopSpeechInternal(reason: "audio_unavailable", emit: true, stopTts: false)
+      return ["ok": false, "code": "audio_unavailable", "error": tapError?.localizedDescription ?? "麦克风输入通道不可用"]
     }
     speechTapInstalled = true
-    do {
+    var startSwiftError: Error?
+    var startObjCError: NSError?
+    let started = MozeTryObjC({
       engine.prepare()
-      try engine.start()
-    } catch {
+      do {
+        try engine.start()
+      } catch {
+        startSwiftError = error
+      }
+    }, &startObjCError)
+    if !started || startSwiftError != nil {
       stopSpeechInternal(reason: "audio_error", emit: true, stopTts: false)
-      return ["ok": false, "code": "audio_error", "error": error.localizedDescription]
+      return ["ok": false, "code": "audio_error",
+              "error": startSwiftError?.localizedDescription ?? startObjCError?.localizedDescription ?? "音频引擎启动失败"]
     }
     speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
       DispatchQueue.main.async {

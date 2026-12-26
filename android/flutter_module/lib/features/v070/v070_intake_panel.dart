@@ -17,6 +17,7 @@ import 'v070_followups_page.dart';
 import 'v070_intake.dart';
 import 'v070_platform.dart';
 import 'v070_ui_common.dart';
+import '../../app/moze_error_boundary.dart';
 
 class MozeV070DisplayedAttachment {
   const MozeV070DisplayedAttachment({
@@ -801,7 +802,7 @@ class _IntakeCardState extends State<_IntakeCard> {
       }
       final first = saved.first;
       if (!mounted) return;
-      await Navigator.of(context).push<void>(MaterialPageRoute(
+      await Navigator.of(context).push<void>(MozePageRoute(
         builder: (_) => MozeV070DelegationPage(
           workspaceScope: _intake.workspace,
           initialDraft: first,

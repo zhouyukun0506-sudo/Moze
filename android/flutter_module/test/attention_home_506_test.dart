@@ -213,7 +213,7 @@ void main() {
   });
 
   testWidgets('needs me filter jumps to original message, preserves filter/search/scroll, and never clears records', (tester) async {
-    final now = DateTime(2026, 12, 18, 12, 0);
+    final now = DateTime.now();
     final nowMs = now.millisecondsSinceEpoch;
     final host = _AttentionHost();
     host.widgetState[mozeWhatsNewStorageKey] = {'v': 1, 'seenBuild': 506};

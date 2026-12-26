@@ -13,11 +13,11 @@ import 'moze_chat_inbox.dart' show MozeInboxText;
 import 'moze_product_components.dart';
 import '../core/moze_diagnostics_log.dart';
 
-/// Version configuration for the upgrade highlights. Keep the build pinned to
-/// the shipped 0.5.6 (506) client; selecting for an older configured build
+/// Version configuration for the upgrade highlights. Keep the build aligned with
+/// the shipped 1.0.0 (1000) client; selecting for an older configured build
 /// yields no changes.
-const int mozeWhatsNewBuild = 506;
-const String mozeWhatsNewVersion = '0.5.6';
+const int mozeWhatsNewBuild = 1000;
+const String mozeWhatsNewVersion = '1.0.0';
 const int mozeWhatsNewMaxChanges = 3;
 
 /// Local widget-state key. Only the seen build/version is stored here.
@@ -166,6 +166,60 @@ const List<MozeWhatsNewChange> mozeWhatsNew506Catalog = [
   ),
 ];
 
+/// 1.0.0 (1000) catalog. Only features actually shipped in this build are
+/// listed, ordered by relevance. Never add a feature here before it ships.
+const List<MozeWhatsNewChange> mozeWhatsNew1000Catalog = [
+  MozeWhatsNewChange(
+    id: 'incognito-privacy-1000',
+    build: 1000,
+    icon: Icons.visibility_off_outlined,
+    target: MozeWhatsNewTarget.attention,
+    platforms: _bothPlatforms,
+    editions: _bothEditions,
+    titleEn: 'Stronger incognito privacy and offline cleanup',
+    titleZh: '私密无痕会话与全链路防泄漏',
+    bodyEn:
+        'Incognito threads stay out of search, RAG, memory and sync, enforce local-only routing when requested, and purge expired or cached content automatically.',
+    bodyZh:
+        '私密会话默认排除出检索、RAG、记忆与同步，支持仅本地推理保护，到期或切换时自动清理索引与离线缓存。',
+    actionEn: 'Open needs me',
+    actionZh: '打开需要我处理',
+  ),
+  MozeWhatsNewChange(
+    id: 'remote-control-1000',
+    build: 1000,
+    icon: Icons.desktop_windows_outlined,
+    target: MozeWhatsNewTarget.files,
+    platforms: {MozeWhatsNewPlatform.android},
+    editions: _bothEditions,
+    requiresPairedDevice: true,
+    titleEn: 'Smoother remote desktop and resilient uploads',
+    titleZh: '远程控制双向缩放、后台保活与稳健直传',
+    bodyEn:
+        'Two-finger pinch-in and zoom-out work smoothly with a one-tap reset, macroblock-aligned H.264 reduces stutter, and file uploads stay alive across picker and background switches.',
+    bodyZh:
+        '双指放大与缩小更顺手并提供一键还原；H.264 16 像素对齐减少方格卡顿；选择文件或短时切后台不再打断远程连接与上传。',
+    actionEn: 'Open files',
+    actionZh: '打开文件',
+  ),
+  MozeWhatsNewChange(
+    id: 'coord-guardrails-1000',
+    build: 1000,
+    icon: Icons.shield_outlined,
+    target: MozeWhatsNewTarget.tasks,
+    platforms: _bothPlatforms,
+    editions: _bothEditions,
+    titleEn: 'Multi-bot isolation and live cost guardrails',
+    titleZh: '多 Bot 协作隔离与实时成本熔断',
+    bodyEn:
+        'Coordinated tasks run in isolated worktrees with real lifecycle tracking, while streaming cost circuit breakers and scoped credential handles protect execution.',
+    bodyZh:
+        '多 Bot 协作任务支持独立 worktree 隔离与真实状态跟踪，配合流式成本熔断器与最小权限凭据代理保障运行安全。',
+    actionEn: 'Open task center',
+    actionZh: '打开任务中心',
+  ),
+];
+
 /// Select up to three changes for the current platform, edition, build and
 /// pairing state. A local-engine item never appears in Community BYO.
 List<MozeWhatsNewChange> mozeSelectWhatsNewChanges({
@@ -173,9 +227,11 @@ List<MozeWhatsNewChange> mozeSelectWhatsNewChanges({
   required MozeWhatsNewPlatform platform,
   required MozeWhatsNewEdition edition,
   bool hasPairedDevice = false,
-  List<MozeWhatsNewChange> catalog = mozeWhatsNew506Catalog,
+  List<MozeWhatsNewChange> catalog = mozeWhatsNew1000Catalog,
 }) {
-  if (build < mozeWhatsNewBuild) return const [];
+  if (build < mozeWhatsNewBuild && identical(catalog, mozeWhatsNew1000Catalog)) {
+    return const [];
+  }
   final selected = <MozeWhatsNewChange>[];
   for (final change in catalog) {
     if (change.build > build) continue;
@@ -209,10 +265,18 @@ MozeWhatsNewContext mozeWhatsNewContextFromMaps(
   final edition = editionRaw == 'community'
       ? MozeWhatsNewEdition.community
       : MozeWhatsNewEdition.daily;
+  final rawBuild = preview?['buildNumber'] ?? about?['versionCode'];
+  final parsedBuild = rawBuild is num
+      ? rawBuild.toInt()
+      : int.tryParse('${rawBuild ?? ''}'.trim());
+  final resolvedBuild =
+      parsedBuild != null && parsedBuild >= mozeWhatsNewBuild
+          ? parsedBuild
+          : mozeWhatsNewBuild;
   return MozeWhatsNewContext(
     platform: platform,
     edition: edition,
-    build: mozeWhatsNewBuild,
+    build: resolvedBuild,
   );
 }
 

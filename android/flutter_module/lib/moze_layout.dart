@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'app/moze_error_boundary.dart';
 
 const mozeLayoutChannel = MethodChannel('com.openmausbot.android/frontend');
 
@@ -375,7 +376,7 @@ class _MozeLayoutEditorPageState extends State<MozeLayoutEditorPage> {
   }
 
   Future<void> _editNavigation() async {
-    await Navigator.of(context).push<bool>(MaterialPageRoute(
+    await Navigator.of(context).push<bool>(MozePageRoute(
         builder: (_) => const MozeLayoutEditorPage(pageId: 'navigation')));
     if (mounted) setState(() => _draft = _store.config.copy());
   }

@@ -170,10 +170,17 @@ void main() {
       for (var i = 0; i < 12; i++) { await t.pump(const Duration(milliseconds: 50)); }
       expect(t.takeException(), isNull);
       for (final tab in ['出行决策', '协作分工', '流程模板', '复习错题']) {
-        await t.tap(find.text(tab));
+        final tabFinder = find.text(tab);
+        await t.ensureVisible(tabFinder);
+        await t.pump();
+        final center = t.getCenter(tabFinder);
+        expect(center.dx, greaterThanOrEqualTo(0), reason: 'tab $tab must be on-screen at w=${variant.w}');
+        expect(center.dx, lessThanOrEqualTo(variant.w), reason: 'tab $tab must fit viewport at w=${variant.w}');
+        await t.tap(tabFinder);
         for (var i = 0; i < 10; i++) { await t.pump(const Duration(milliseconds: 40)); }
         expect(t.takeException(), isNull, reason: 'overflow-free at tab $tab w=${variant.w}');
       }
+      expect(find.byType(MozePersonalToolsPage), findsOneWidget);
     }
   });
 }

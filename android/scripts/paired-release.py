@@ -49,6 +49,7 @@ APPROVED_COMPANION_OVERLAYS = {
     "companion-overlay-803.json",
     "companion-overlay-804.json",
     "companion-overlay-805.json",
+    "companion-overlay-1000.json",
 }
 
 
@@ -225,7 +226,7 @@ def probe_mac(directory, spec, report):
             require(exe.is_file() and not exe.is_symlink() and exe.resolve().is_relative_to(app.resolve()),
                     "invalid candidate executable")
             return subprocess.check_output([exe, *args], text=True, env=env, cwd=tmp, timeout=20).strip()
-        expected = f"moze-build-v1 app.moze.macos {v} {spec['build']}"
+        expected = f"moze-build-v1 app.moze.community.macos {v} {spec['build']}"
         actual = launch("Moze", "--moze-build-probe-v1")
         require(actual == expected, "running candidate version mismatch")
         node = launch("moze-node", "-e", "console.log(process.version)")

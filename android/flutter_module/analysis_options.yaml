@@ -12,3 +12,5 @@ analyzer:
     - windows/**
     - macos/**
     - linux/**
+    # Schema template awaiting pigeon dev_dependency and generated host glue.
+    - pigeons/**

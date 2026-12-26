@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import ServiceManagement
 import UserNotifications
 
 // The release gate launches the signed candidate executable in an isolated
@@ -345,6 +346,12 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
     stay.target = self
     stay.state = MozeDefaults.shared.bool(forKey: "moze.desktop.keepInMenuBar") ? .on : .off
     menu.addItem(stay)
+    if #available(macOS 13.0, *) {
+      let launchItem = NSMenuItem(title: "登录时自动启动 Moze", action: #selector(handleToggleLaunchAtLogin), keyEquivalent: "")
+      launchItem.target = self
+      launchItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+      menu.addItem(launchItem)
+    }
     menu.addItem(.separator())
 
     let serverItem = NSMenuItem(
@@ -423,6 +430,19 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
     MozeDefaults.shared.set(!MozeDefaults.shared.bool(forKey: key), forKey: key)
   }
 
+  @objc private func handleToggleLaunchAtLogin() {
+    guard #available(macOS 13.0, *) else { return }
+    do {
+      if SMAppService.mainApp.status == .enabled {
+        try SMAppService.mainApp.unregister()
+      } else {
+        try SMAppService.mainApp.register()
+      }
+    } catch {
+      NSLog("[MozeMac] Launch at login toggle failed: \(error.localizedDescription)")
+    }
+  }
+
   @objc private func handleShowWindow() {
     appDelegate?.showMainWindow()
   }
@@ -434,7 +454,7 @@ private final class MozeStatusBarController: NSObject, NSMenuDelegate {
   @objc private func handleCopyAddress() {
     guard let address = cachedAddress else { return }
     NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString("http://\(address)", forType: .string)
+    NSPasteboard.general.setString("https://\(address)", forType: .string)
   }
 
   @objc private func handleExportDiagnostics() {

@@ -26,6 +26,7 @@ import 'widgets/moze_product_components.dart';
 import 'widgets/moze_connection_preflight.dart';
 import 'widgets/moze_device_contact.dart';
 import 'core/moze_diagnostics_log.dart';
+import 'app/moze_error_boundary.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
 
@@ -791,7 +792,7 @@ class _DeviceAddPageState extends State<DeviceAddPage>
         _notice(_t(context, 'Open this phone’s workspace to manage access.', '请切到本机工作区管理授权。'));
         return;
       }
-      await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => PhoneRelayPage(
+      await Navigator.of(context).push<void>(MozePageRoute(builder: (_) => PhoneRelayPage(
         computer: computer,
         onApprove: (macId, requestId, kind, _) async {
           if (macId != id || !ticket.isCurrent || !await ticket.verify()) {
@@ -1525,7 +1526,7 @@ class _DeviceAddPageState extends State<DeviceAddPage>
                   children: [
                     ListTile(
                       onTap: () => Navigator.of(context).push<void>(
-                        MaterialPageRoute(
+                        MozePageRoute(
                           builder: (_) =>
                               ComputerWorkspacePage(computer: computer, autoRetryOnTransient: true),
                         ),
@@ -1628,7 +1629,7 @@ class _DeviceAddPageState extends State<DeviceAddPage>
                         equalWidths: true,
                         content: OutlinedButton.icon(
                             onPressed: () => Navigator.of(context).push<void>(
-                              MaterialPageRoute(
+                              MozePageRoute(
                                 builder: (_) =>
                                     ComputerWorkspacePage(computer: computer, autoRetryOnTransient: true),
                               ),
@@ -1639,7 +1640,7 @@ class _DeviceAddPageState extends State<DeviceAddPage>
                           ),
                         action: FilledButton.tonalIcon(
                             onPressed: () => Navigator.of(context).push<void>(
-                              MaterialPageRoute(
+                              MozePageRoute(
                                 builder: (_) =>
                                     MozeProtectedRemote(child: RemoteDesktopPage(computer: computer)),
                               ),

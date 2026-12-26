@@ -434,7 +434,9 @@ class DeviceBridgeServer internal constructor(internal val context: Context) {
                 respond(connection.getOutputStream(), 404, JSONObject().put("error", "not found").toString())
                 return@use
             }
-            if (authorization != "Bearer $token") {
+            val expected = "Bearer $token".toByteArray(Charsets.UTF_8)
+            val presented = authorization.toByteArray(Charsets.UTF_8)
+            if (!java.security.MessageDigest.isEqual(presented, expected)) {
                 respond(connection.getOutputStream(), 401, JSONObject().put("error", "unauthorized").toString())
                 return@use
             }

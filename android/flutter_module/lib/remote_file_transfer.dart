@@ -362,13 +362,19 @@ class _UploadException implements Exception {
       case 'peer_rejected':
         return _t(context, 'The Mac rejected this file.', 'Mac 拒绝了这个文件。');
       case 'unknown':
-        return _t(context, 'Connection lost. Retry checks the Mac first.',
-            '连接中断，重试时会先核对 Mac。');
+        return detail.trim().isNotEmpty
+            ? _t(context, 'Connection lost ($detail). Retry checks the Mac first.',
+                '连接中断（$detail），重试时会先核对 Mac。')
+            : _t(context, 'Connection lost. Retry checks the Mac first.',
+                '连接中断，重试时会先核对 Mac。');
       case 'offline':
-        return _t(
-            context,
-            'Could not reach the Mac. Check the connection and retry.',
-            '连不上 Mac，请检查连接后重试。');
+        return detail.trim().isNotEmpty
+            ? _t(context, 'Could not reach the Mac ($detail). Retry when ready.',
+                '连不上 Mac（$detail），请检查连接后重试。')
+            : _t(
+                context,
+                'Could not reach the Mac. Check the connection and retry.',
+                '连不上 Mac，请检查连接后重试。');
       case 'open_failed':
         return _t(context, 'Cannot open the selected file.', '无法打开所选文件。');
       case 'size_changed':

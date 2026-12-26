@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_icon.dart';
+import 'app/moze_error_boundary.dart';
 import 'core/workspace_viewport.dart';
 import 'features/v060/v060.dart';
 import 'widgets/moze_product_components.dart';

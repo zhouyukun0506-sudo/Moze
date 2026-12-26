@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'moze_layout.dart';
 import 'moze_selectable_text.dart';
+import 'app/moze_error_boundary.dart';
 
 const _webhookChannel = MethodChannel('com.openmausbot.android/frontend');
 
@@ -356,7 +357,7 @@ class _WebhookTasksPageState extends State<WebhookTasksPage> {
           actions: [
             IconButton(
                 onPressed: () => Navigator.of(context).push<void>(
-                    MaterialPageRoute(
+                    MozePageRoute(
                         builder: (_) =>
                             const MozeLayoutEditorPage(pageId: 'tasks'))),
                 tooltip: _webhookText(context, 'Edit this page', '编辑此页'),

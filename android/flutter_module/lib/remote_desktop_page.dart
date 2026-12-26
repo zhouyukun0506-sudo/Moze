@@ -250,6 +250,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   String? _inlineUploadResumePendingId;
   bool _uploadCollapsed = false;
   bool _uploadIslandRegistered = false;
+  bool _pickingUploadFiles = false;
+  Timer? _backgroundStopTimer;
   MozeRemoteTransferSnapshot? _transferSnapshot;
   final FocusNode _statusExpandFocus =
       FocusNode(debugLabel: 'remote-status-expand');
@@ -919,7 +921,14 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       });
       return;
     }
-    final files = await pickDesktopFilesData(context);
+    final files = await () async {
+      _pickingUploadFiles = true;
+      try {
+        return await pickDesktopFilesData(context);
+      } finally {
+        _pickingUploadFiles = false;
+      }
+    }();
     if (files == null || !mounted) return;
     final islands = MozeV070IslandCoordinator.shared;
     if (!_uploadIslandRegistered) {
@@ -1148,14 +1157,54 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _foreground = state == AppLifecycleState.resumed;
-    if (_foreground) {
-      if (!_infoBusy) unawaited(_loadInfo());
-    } else {
+    if (state == AppLifecycleState.resumed) {
+      _backgroundStopTimer?.cancel();
+      _backgroundStopTimer = null;
+      final wasBackground = !_foreground;
+      _foreground = true;
+      if (wasBackground && _streaming) {
+        if (!_waitingForFrame && !_pickingUploadFiles && _transferSnapshot?.busy != true) {
+          // Clear stale in-flight input batches and rotate the input session id
+          // so pre-background responses stay fenced without tearing down the stream.
+          _discardInput();
+          final next = _newInputSession();
+          _inputSession = next;
+          _inputSessionRegistered = false;
+          _frameSession = next;
+          _sessionHasFrame = true;
+          _syncLinkStatus();
+        }
+        if (!_infoBusy) unawaited(_loadInfo(keepStream: true));
+      } else if (!_infoBusy) {
+        unawaited(_loadInfo());
+      }
+      return;
+    }
+    if (state == AppLifecycleState.inactive) {
+      // Transient system overlays (file picker, shade, permission dialogs)
+      // must release held drags without disconnecting the stream.
       _releaseActiveDrag(notifyUi: true);
       _sendHostRelease();
-      _stop();
+      return;
     }
+    // hidden / paused
+    _foreground = false;
+    _releaseActiveDrag(notifyUi: true);
+    _sendHostRelease();
+    if (_pickingUploadFiles || _transferSnapshot?.busy == true) {
+      _backgroundStopTimer?.cancel();
+      _backgroundStopTimer = null;
+      return;
+    }
+    _backgroundStopTimer?.cancel();
+    _backgroundStopTimer = Timer(const Duration(seconds: 25), () {
+      if (mounted &&
+          !_foreground &&
+          !_pickingUploadFiles &&
+          _transferSnapshot?.busy != true) {
+        _stop();
+      }
+    });
   }
 
   @override
@@ -1185,6 +1234,8 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
     _holdTimer?.cancel();
     _tapRingTimer?.cancel();
     _initialRetryTimer?.cancel();
+    _backgroundStopTimer?.cancel();
+    _backgroundStopTimer = null;
     _statusTick?.cancel();
     _statusTick = null;
     _inputNoticeCooldown?.cancel();
@@ -1484,7 +1535,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
   void _watchVideo() {
     _videoWatchdog?.cancel();
     _videoWatchdog =
-        Timer(const Duration(milliseconds: 2600), _fallbackFromVideo);
+        Timer(const Duration(milliseconds: 4500), _fallbackFromVideo);
   }
 
   Future<void> _startHardwareVideo() async {
@@ -1516,9 +1567,9 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       final age = receipt == null
           ? 0
           : (DateTime.now().millisecondsSinceEpoch - receipt)
-              .clamp(0, 1500)
+              .clamp(0, 3500)
               .toInt();
-      if (age >= 1500) return;
+      if (age >= 3500) return;
       final sequence = (event['seq'] as num?)?.toInt();
       if (sequence != null && presented != null && sequence <= presented!)
         return;
@@ -1528,7 +1579,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
           videoUptime.elapsed >= const Duration(seconds: 5)) _retries = 0;
       _watchVideo();
       _staleVideoTimer?.cancel();
-      _staleVideoTimer = Timer(Duration(milliseconds: 1500 - age), () {
+      _staleVideoTimer = Timer(Duration(milliseconds: 3500 - age), () {
         if (current() && _pictureReady) {
           _noteFrameHealth(dropped: 0, rendered: 0, stale: true);
           setState(_pauseForFrame);
@@ -2503,7 +2554,7 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       _twoFingerTracker = TwoFingerGestureTracker([
         _pointers.values.elementAt(0),
         _pointers.values.elementAt(1),
-      ]);
+      ], preferPinch: _zoom > 1.01);
       _multiTouchHold = true;
       _pinching = false;
       _twoFingerDownAt = DateTime.now();
@@ -2550,8 +2601,16 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
       if (step.mode == TwoFingerGestureMode.pinch) {
         _pinching = true;
         setState(() {
-          _zoom = (_zoom * step.scaleFactor).clamp(1.0, 5.0);
-          _pan += step.panDelta;
+          final oldZoom = _zoom;
+          final nextZoom = (_zoom * step.scaleFactor).clamp(1.0, 5.0);
+          if (nextZoom <= 1.02) {
+            _zoom = 1.0;
+            _pan = Offset.zero;
+          } else {
+            final ratio = oldZoom > 0 ? nextZoom / oldZoom : 1.0;
+            _zoom = nextZoom;
+            _pan = _pan * ratio + step.panDelta;
+          }
         });
         return;
       }
@@ -4207,6 +4266,35 @@ class _RemoteDesktopPageState extends State<RemoteDesktopPage>
                     border: Border.all(
                       color: const Color(0xFF69B5FF),
                       width: 2,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_zoom > 1.02)
+            Positioned(
+              top: 10,
+              right: 10,
+              child: Material(
+                color: const Color(0xCC111318),
+                borderRadius: BorderRadius.circular(18),
+                child: InkWell(
+                  key: const ValueKey('remote-zoom-reset'),
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: () => setState(() {
+                    _zoom = 1.0;
+                    _pan = Offset.zero;
+                  }),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    child: Text(
+                      '${_zoom.toStringAsFixed(1)}× · ${_t(context, 'Reset', '还原')}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),

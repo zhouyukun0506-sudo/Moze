@@ -31,6 +31,7 @@ enum _SendIssue {
   unsupported('This conversation does not support that action.', '此会话不支持该操作。'),
   goal('Turn off goal mode before sending a follow-up.', '请关闭目标模式后再追加消息。'),
   composing('Finish composing the current text first.', '请先完成当前拼写。'),
+  budget('Daily or per-task model budget exceeded. Review budget settings to continue.', '已达到当前模型预算上限，请调整预算后再试。'),
   refused('Message declined. Check the conversation and permissions.', '发送被拒绝，请检查会话和权限。'),
   timeout('No receipt yet. Check the conversation before retrying.', '接收超时，请核对会话后再重试。'),
   unknown('Send unconfirmed. Check the conversation before retrying.', '发送结果待确认，请核对会话后再重试。');
@@ -105,13 +106,18 @@ class _ChatDelivery {
   static Future<_ChatReceipt> _steerRoom(
       _ChatTarget target, String workspace, String queue) async {
     try {
-      final result = await _native.invokeMethod<Object?>(
-          'steerQueuedChatMessage', {
+      final args = <String, Object?>{
         'sendWorkspace': workspace,
         'threadId': target.thread,
         'groupId': target.group,
         'queueId': queue,
-      }).timeout(const Duration(seconds: 12));
+      };
+      if (workspace == 'local') {
+        validateSteerQueuedChatMessage(args);
+      }
+      final result = await _native
+          .invokeMethod<Object?>('steerQueuedChatMessage', args)
+          .timeout(const Duration(seconds: 12));
       if (result is! Map) return _ChatReceipt.steeringUnknown;
       if (result['ok'] == false) return _ChatReceipt.queued;
       if (result['threadId'] != target.thread ||
@@ -670,6 +676,63 @@ class _ChatDelivery {
     try {
       final active = await _chatWorkspace();
       if (active != workspace || !current()) throw _SendIssue.scope;
+      final policySettings =
+          MozeAssistant700Store.shared.assistantSettingsFor(workspace);
+      final budgetPolicy = MozeModelBudgetPolicy(
+        perTaskUsd:
+            (policySettings['perTaskBudgetUsd'] as num?)?.toDouble() ?? 2.0,
+        dailyUsd:
+            (policySettings['dailyBudgetUsd'] as num?)?.toDouble() ?? 10.0,
+        allowPaidOrExternalRetrySwitch:
+            policySettings['allowPaidRetrySwitch'] == true,
+      );
+      final todaySpend =
+          (policySettings['todayModelSpendUsd'] as num?)?.toDouble() ?? 0.0;
+      final taskSpendMap = policySettings['taskModelSpendUsd'];
+      final taskSpend = taskSpendMap is Map
+          ? ((taskSpendMap[target.thread] as num?)?.toDouble() ?? 0.0)
+          : 0.0;
+      final nextCallEstimatedUsd =
+          (policySettings['nextCallEstimatedUsd'] as num?)?.toDouble() ?? 0.05;
+      final gate = evaluateMozeBudgetGate(
+        task: MozeTaskCostSummary(
+          taskId: target.thread,
+          modelCalls: 0,
+          toolCalls: 0,
+          toolDurationMs: 0,
+          retries: 0,
+          cachedTokens: 0,
+          knownBillUsd: taskSpend,
+          estimatedCostUsd: 0.0,
+          unknownCostCount: 0,
+        ),
+        todayKnownPlusEstimatedUsd: todaySpend,
+        nextCallEstimatedUsd: nextCallEstimatedUsd,
+        policy: budgetPolicy,
+      );
+      if (!gate.canRun) {
+        if (reviewContext == null || !reviewContext.mounted) {
+          throw _SendIssue.budget;
+        }
+        final proceed = await showDialog<bool>(
+          context: reviewContext,
+          builder: (d) => AlertDialog(
+            title: Text(_text(d, 'Model budget reached', '已达模型预算上限')),
+            content: Text(gate.reason),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(d, false),
+                child: Text(_text(d, 'Pause & keep draft', '暂停并保留草稿')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(d, true),
+                child: Text(_text(d, 'Send anyway', '仍要发送')),
+              ),
+            ],
+          ),
+        );
+        if (proceed != true || !current()) throw _SendIssue.budget;
+      }
       await ledger.ensureLoaded();
       if (card) {
         final now = DateTime.now();
@@ -850,7 +913,7 @@ class _ChatDelivery {
         // absent: the server verified it has no receipt, so retrying the same
         // sendId cannot create a second message.
       }
-      final result = await _native.invokeMethod<Object?>('sendChatMessage', {
+      final sendArgs = <String, Object?>{
         'botId': target.bot,
         'groupId': target.group,
         'threadId': target.thread,
@@ -862,7 +925,13 @@ class _ChatDelivery {
         // The channel endpoint automatically queues when busy. It does not
         // understand followUp, so never send a fake steer to a room.
         if (followUp != null && target.group.isEmpty) 'followUp': followUp,
-      }).timeout(const Duration(seconds: 35));
+      };
+      if (workspace == 'local') {
+        validateSendChatMessage(sendArgs);
+      }
+      final result = await _native
+          .invokeMethod<Object?>('sendChatMessage', sendArgs)
+          .timeout(const Duration(seconds: 35));
       if (!current() || await _chatWorkspace() != workspace || !current()) {
         throw _SendIssue.scope;
       }
@@ -896,6 +965,16 @@ class _ChatDelivery {
           _entryFor(workspace, target, directId,
               status: MozeSendStatus.delivered, messageId: receipt.messageId),
           text: text);
+      final updatedSettings =
+          Map<String, Object?>.from(MozeAssistant700Store.shared.assistantSettingsFor(workspace));
+      final updatedTaskMap = Map<String, Object?>.from(
+        (updatedSettings['taskModelSpendUsd'] as Map?) ?? const <String, Object?>{},
+      );
+      updatedTaskMap[target.thread] = taskSpend + nextCallEstimatedUsd;
+      unawaited(MozeAssistant700Store.shared.updateAssistantSettings(workspace, {
+        'todayModelSpendUsd': todaySpend + nextCallEstimatedUsd,
+        'taskModelSpendUsd': updatedTaskMap,
+      }));
       if (card) {
         _recentCards[key] = DateTime.now();
         if (_recentCards.length > 8) _recentCards.remove(_recentCards.keys.first);

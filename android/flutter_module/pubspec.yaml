@@ -32,6 +32,7 @@ flutter:
     androidPackage: com.openmausbot.flutterui
     iosBundleIdentifier: com.openmausbot.flutterui
   uses-material-design: true
+  generate: true
   shaders:
     - shaders/liquid_glass.frag
   assets:

@@ -171,7 +171,7 @@ MozeModelRetryDecision mozeRetryModelDecision({
       reason: '沿用原模型 $originalModel 重试，不切换接收方',
     );
   }
-  if (!policy.allowPaidOrExternalRetrySwitch || fallbackIsPaidOrExternal) {
+  if (fallbackIsPaidOrExternal && !policy.allowPaidOrExternalRetrySwitch) {
     return MozeModelRetryDecision(
       useFallback: false,
       modelToUse: originalModel,

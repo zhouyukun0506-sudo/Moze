@@ -12,9 +12,12 @@ import 'package:flutter_math_fork/flutter_math.dart' as fm;
 import 'package:markdown/markdown.dart' as md;
 import 'package:material_ui/material_ui.dart';
 
+import '../app/moze_error_boundary.dart';
 import '../app_icon.dart';
 import '../core/moze_bridge.dart';
 import '../design_system/moze_style.dart';
+import 'moze_diff_mermaid_widgets.dart';
+import 'moze_image_lightbox.dart';
 import 'moze_primitives.dart';
 import 'moze_product_motion.dart';
 import '../core/moze_diagnostics_log.dart';
@@ -167,7 +170,48 @@ Widget _buildChatDocumentBody(
     ),
   ),
   imageBuilder: allowExternalResources
-      ? null
+      ? (uri, title, alt) {
+          final safeUrl = normalizeExternalUrl(uri.toString());
+          if (safeUrl == null) {
+            return Text(alt?.trim().isNotEmpty == true
+                ? alt!
+                : mozeT(context, 'Image blocked', '已拦截非安全图片链接'));
+          }
+          return MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              onTap: () {
+                final carry = context
+                    .findAncestorWidgetOfExactType<ChatMarkdown>()
+                    ?.onCarryAsk;
+                unawaited(Navigator.of(context).push<void>(
+                  MozePageRoute<void>(
+                    fullscreenDialog: true,
+                    builder: (_) => MozeImageCropLightbox(
+                      imageUrl: safeUrl,
+                      alt: alt,
+                      onAskRegion: carry == null
+                          ? null
+                          : (_, snippet) => carry(snippet),
+                    ),
+                  ),
+                ));
+              },
+              child: ClipRRect(
+                borderRadius: AppRadius.sm,
+                child: Image.network(
+                  safeUrl,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => Text(
+                    alt?.trim().isNotEmpty == true
+                        ? alt!
+                        : mozeT(context, 'Image unavailable', '图片无法加载'),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
       : (_, __, alt) => Text(alt?.trim().isNotEmpty == true
           ? alt!
           : mozeT(context, 'Image on phone', '图片在手机上')),
@@ -1011,6 +1055,13 @@ class _ChatCodeBlockBuilder extends MarkdownElementBuilder {
     final languageClass = codeElement?.attributes['class'] ?? '';
     final language =
         languageClass.startsWith('language-') ? languageClass.substring(9) : '';
+    final normalizedLang = language.trim().toLowerCase();
+    if (normalizedLang == 'diff' || normalizedLang == 'patch') {
+      return MozeDiffCodePanel(code: code, language: normalizedLang);
+    }
+    if (normalizedLang == 'mermaid') {
+      return MozeMermaidPanel(code: code);
+    }
     return _CodePanel(language: language, code: code);
   }
 }

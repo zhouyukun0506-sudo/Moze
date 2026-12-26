@@ -18,6 +18,7 @@ import 'package:openmausbot_flutter/main.dart';
 
 const _native = MethodChannel('com.openmausbot.android/frontend');
 const _chatEvents = MethodChannel('com.openmausbot.android/frontend/chat-events');
+const _v070Events = MethodChannel('com.openmausbot.android/frontend/v070-events');
 
 Map<String, Object?> _rt(
   String threadId,
@@ -117,13 +118,18 @@ Future<void> _mountChat(
 
   messenger.setMockMethodCallHandler(_native, handle);
   messenger.setMockMethodCallHandler(_chatEvents, (_) async => null);
+  messenger.setMockMethodCallHandler(_v070Events, (_) async => null);
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
-  addTearDown(() {
+  addTearDown(() async {
+    resetChatEventHubForTest();
+    await Future<void>.delayed(Duration.zero);
+    messenger.setMockMethodCallHandler(_native, null);
+    messenger.setMockMethodCallHandler(_chatEvents, null);
+    messenger.setMockMethodCallHandler(_v070Events, null);
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();
     MozePrivacyExclusions.shared.resetForTest();
-    resetChatEventHubForTest();
   });
 
   await tester.pumpWidget(MaterialApp(
@@ -304,14 +310,17 @@ void main() {
     }
     messenger.setMockMethodCallHandler(_native, handle);
     messenger.setMockMethodCallHandler(_chatEvents, (_) async => null);
+    messenger.setMockMethodCallHandler(_v070Events, (_) async => null);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(420, 1400);
-    addTearDown(() {
+    addTearDown(() async {
+      resetChatEventHubForTest();
+      await Future<void>.delayed(Duration.zero);
       messenger.setMockMethodCallHandler(_native, null);
       messenger.setMockMethodCallHandler(_chatEvents, null);
+      messenger.setMockMethodCallHandler(_v070Events, null);
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
-      resetChatEventHubForTest();
     });
     await tester.pumpWidget(MaterialApp(
       locale: const Locale('zh'),
@@ -472,15 +481,18 @@ void main() {
 
     messenger.setMockMethodCallHandler(_native, handle);
     messenger.setMockMethodCallHandler(_chatEvents, (_) async => null);
+    messenger.setMockMethodCallHandler(_v070Events, (_) async => null);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(420, 1200);
     const captureKey = ValueKey('p0-capture-root');
-    addTearDown(() {
+    addTearDown(() async {
+      resetChatEventHubForTest();
+      await Future<void>.delayed(Duration.zero);
       messenger.setMockMethodCallHandler(_native, null);
       messenger.setMockMethodCallHandler(_chatEvents, null);
+      messenger.setMockMethodCallHandler(_v070Events, null);
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
-      resetChatEventHubForTest();
     });
 
     Future<void> mountFresh(String tid) async {

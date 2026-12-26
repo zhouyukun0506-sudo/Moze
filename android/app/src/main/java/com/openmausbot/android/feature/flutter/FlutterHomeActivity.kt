@@ -153,8 +153,11 @@ open class FlutterHomeActivity : FlutterActivity() {
 
     override fun onPause() {
         resumedHere = false
-        PhoneWorkspaceRelay.invalidate()
-        phoneRelayFiles.close()
+        val uploadingOrPicking = desktopPicker != null || desktopUploading
+        if (!uploadingOrPicking) {
+            PhoneWorkspaceRelay.invalidate()
+            phoneRelayFiles.close()
+        }
         if (com.openmausbot.android.BrowserPanes.splitHost() === splitHost) {
             com.openmausbot.android.BrowserPanes.registerSplitHost(null)
         }
@@ -483,6 +486,14 @@ open class FlutterHomeActivity : FlutterActivity() {
                         for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(::add)
                     }
                     if (isEmpty()) data?.data?.let(::add)
+                }
+            }
+            for (uri in uris) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
                 }
             }
             lifecycleScope.launch {
@@ -2242,6 +2253,26 @@ open class FlutterHomeActivity : FlutterActivity() {
                     result.error("diagnostics_failed", "Diagnostics preview unavailable", null)
                 }
             }
+            "checkAppUpdates" -> lifecycleScope.launch {
+                val fresh = call.argument<Boolean>("fresh") ?: true
+                try {
+                    val reply = withContext(Dispatchers.IO) {
+                        val suffix = if (fresh) "?fresh=1" else ""
+                        val root = com.openmausbot.android.core.state.repositories.Loopback.get(this@FlutterHomeActivity, "/api/updates/check$suffix")
+                        mapOf<String, Any?>(
+                            "current" to root.optString("current"),
+                            "latest" to root.optString("latest").ifBlank { null },
+                            "available" to root.optBoolean("available", false),
+                            "channel" to root.optString("channel").ifBlank { null },
+                            "install" to root.optString("install").ifBlank { null },
+                            "releaseUrl" to root.optString("releaseUrl").ifBlank { null },
+                        )
+                    }
+                    result.success(reply)
+                } catch (t: Throwable) {
+                    result.error("update_check_failed", t.message ?: "无法检查更新", null)
+                }
+            }
             "getAboutInfo" -> lifecycleScope.launch {
                 try {
                     val payload = withContext(Dispatchers.IO) {
@@ -3240,8 +3271,17 @@ open class FlutterHomeActivity : FlutterActivity() {
                 try {
                     val botId = call.argument<String>("botId").orEmpty()
                     val groupId = call.argument<String>("groupId").orEmpty()
+                    val incognitoMap = call.argument<Map<*, *>>("incognito")
+                    val incognitoJson = incognitoMap?.let { map ->
+                        org.json.JSONObject().apply {
+                            map.forEach { (k, v) -> if (k is String && v != null) put(k, v) }
+                        }
+                    }
                     val api = ChatApi(this@FlutterHomeActivity)
-                    val created = withContext(Dispatchers.IO) { if (groupId.isNotBlank()) api.newGroupThread(groupId) else api.newThread(botId) }
+                    val created = withContext(Dispatchers.IO) {
+                        if (groupId.isNotBlank()) api.newGroupThread(groupId)
+                        else api.newThread(botId, incognitoJson)
+                    }
                     val id = created.optJSONObject("task")?.optString("threadId").orEmpty()
                     if (id.isBlank()) result.error("chat_create_failed", "A new conversation was not returned", null) else result.success(id)
                 } catch (t: Throwable) { result.error("chat_create_failed", t.message ?: "Conversation could not be created", null) }
@@ -3316,6 +3356,32 @@ open class FlutterHomeActivity : FlutterActivity() {
                                 else api.patchThread(botId, threadId, patch)
                                 null
                             }
+                            "incognito" -> {
+                                val raw = call.argument<Any?>("incognito")
+                                val valueJson: Any = when (raw) {
+                                    null -> org.json.JSONObject.NULL
+                                    is Boolean -> raw
+                                    is Map<*, *> -> org.json.JSONObject().apply {
+                                        raw.forEach { (k, v) -> if (k is String && v != null) put(k, v) }
+                                    }
+                                    else -> throw IllegalArgumentException("Invalid incognito setting")
+                                }
+                                val patch = org.json.JSONObject().put("incognito", valueJson)
+                                val res = api.patchThread(botId, threadId, patch)
+                                val taskObj = res.optJSONObject("task")
+                                val incObj = taskObj?.optJSONObject("incognito")
+                                mapOf(
+                                    "threadId" to threadId,
+                                    "incognito" to incObj?.let { inc ->
+                                        buildMap<String, Any?> {
+                                            if (inc.has("startedAt")) put("startedAt", inc.optLong("startedAt"))
+                                            if (inc.has("ttlMs")) put("ttlMs", inc.optLong("ttlMs"))
+                                            if (inc.has("expiresAt")) put("expiresAt", inc.optLong("expiresAt"))
+                                            if (inc.has("localOnly")) put("localOnly", inc.optBoolean("localOnly"))
+                                        }
+                                    },
+                                )
+                            }
                             "fork" -> {
                                 val messageId = call.argument<String>("messageId")?.takeIf { it.isNotBlank() }
                                 val branchLeafId = call.argument<String>("branchLeafId")?.takeIf { it.isNotBlank() }
@@ -3369,6 +3435,12 @@ open class FlutterHomeActivity : FlutterActivity() {
                         result.success(mapOf(
                             "threadId" to (value["threadId"] as? String),
                             "deduplicated" to (value["deduplicated"] == true),
+                            "deleted" to false,
+                        ))
+                    } else if (action == "incognito" && value is Map<*, *>) {
+                        result.success(mapOf(
+                            "threadId" to (value["threadId"] as? String),
+                            "incognito" to value["incognito"],
                             "deleted" to false,
                         ))
                     } else {
@@ -3479,6 +3551,32 @@ open class FlutterHomeActivity : FlutterActivity() {
                 @Suppress("UNCHECKED_CAST")
                 val state = call.argument<Map<String, Any?>>("state") ?: emptyMap<String, Any?>()
                 result.success(jsonValue(com.openmausbot.android.WidgetStore(this).saveState(key, org.json.JSONObject(state))))
+            }
+            "runRuntimeCoordination" -> lifecycleScope.launch {
+                try {
+                    @Suppress("UNCHECKED_CAST")
+                    val payload = call.arguments as? Map<String, Any?> ?: emptyMap()
+                    val reqAction = (payload["action"] as? String)?.takeIf {
+                        it == "coordinate" || it == "coordinateStatus" || it == "coordinateCancel"
+                    } ?: "coordinate"
+                    val body = org.json.JSONObject(payload).put("action", reqAction).toString()
+                    val http = withContext(Dispatchers.IO) {
+                        com.openmausbot.android.BackendClient.authorized(
+                            this@FlutterHomeActivity,
+                            "POST",
+                            "/api/moze/workbench",
+                            body = body,
+                            timeoutMs = 6_000,
+                        )
+                    }
+                    if (http.code in 200..299) {
+                        result.success(jsonValue(org.json.JSONObject(http.body)))
+                    } else {
+                        result.success(mapOf("ok" to false, "fallback" to true))
+                    }
+                } catch (_: Throwable) {
+                    result.success(mapOf("ok" to false, "fallback" to true))
+                }
             }
             "openExternalUrl" -> {
                 val raw = call.argument<String>("url").orEmpty().trim()
@@ -3789,6 +3887,9 @@ open class FlutterHomeActivity : FlutterActivity() {
                     if (thread.originThreadId != null && thread.originMessageId != null) {
                         put("origin", mapOf("threadId" to thread.originThreadId, "messageId" to thread.originMessageId))
                     }
+                    if (thread.incognito != null) {
+                        put("incognito", thread.incognito)
+                    }
                 }
             }.toList()
         val routineCounts = SurfacesState.routinesFlow.value.data?.routines.orEmpty()
@@ -4096,6 +4197,9 @@ open class FlutterHomeActivity : FlutterActivity() {
                     put("archived", it.archived)
                     if (it.originThreadId != null && it.originMessageId != null) {
                         put("origin", mapOf("threadId" to it.originThreadId, "messageId" to it.originMessageId))
+                    }
+                    if (it.incognito != null) {
+                        put("incognito", it.incognito)
                     }
                 }
             },

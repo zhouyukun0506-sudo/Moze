@@ -4,13 +4,13 @@ import { VAULT_SECRET_NAME_MAX, type LinkedSecret } from "../../shared/vault.ts"
 import type { RequestAuth } from "../request-auth.ts";
 import type { McpKeys } from "../vault/mcp-keys.ts";
 import { VAULT_VALUE_BODY_MAX_BYTES, VAULT_VALUE_MAX_BYTES } from "../vault/value-limits.ts";
-import { TEAM_READER, type VaultReader, type VaultStore } from "../vault-store.ts";
+import { TEAM_READER, VaultLockedError, type VaultReader, type VaultStore } from "../vault-store.ts";
 import { isJson, parseBots, type LoginRouteDeps } from "./logins.ts";
 import { PASS, type RouteHandler } from "./table.ts";
 
 export interface VaultRouteDeps {
   logins: Pick<LoginRouteDeps, "list" | "botExists" | "onePassword" | "bitwarden" | "bitwardenSecrets">;
-  secrets: Pick<VaultStore, "listSecrets" | "saveSecret" | "receiveSecret" | "updateSecret" | "removeSecret">;
+  secrets: Pick<VaultStore, "listSecrets" | "saveSecret" | "receiveSecret" | "updateSecret" | "removeSecret"> & Partial<Pick<VaultStore, "isLocked" | "getLockReason">>;
   /** A linked password manager's secrets, listed beside the saved ones and changed only in the manager. */
   linked?: () => LinkedSecret[];
   /** Which MCP servers lose their key when a secret is deleted. */
@@ -46,18 +46,20 @@ export function createVaultRoutes(deps: VaultRouteDeps): RouteHandler {
   return async ({ req, res, path, method, auth, json, readBody }) => {
     if (path !== "/api/vault" && !path.startsWith("/api/vault/")) return PASS;
     res.setHeader("cache-control", "no-store");
+    try {
     const reader = deps.reader?.(auth) ?? TEAM_READER;
     const readable = (id: string) => deps.secrets.listSecrets(reader).some((secret) => secret.id === id);
     if (path === "/api/vault") {
       if (method !== "GET") return json(res, 405, { error: "method not allowed" });
       const { bitwarden, bitwardenSecrets } = deps.logins;
+      const lockedState = deps.secrets.isLocked?.() ? { locked: true, lockReason: deps.secrets.getLockReason?.() ?? null } : {};
       if (!reader.team) {
         return json(res, 200, { logins: [], secrets: deps.secrets.listSecrets(reader), onePassword: { connected: false }, ...(bitwarden ? { bitwarden: { connected: false } } : {}),
-          ...(bitwardenSecrets ? { bitwardenSecrets: { connected: false } } : {}) });
+          ...(bitwardenSecrets ? { bitwardenSecrets: { connected: false } } : {}), ...lockedState });
       }
       return json(res, 200, { logins: [...deps.logins.list(), ...deps.logins.onePassword.list(), ...(bitwarden?.list() ?? []), ...(bitwardenSecrets?.list() ?? [])],
         secrets: [...deps.secrets.listSecrets(reader), ...(deps.linked?.() ?? [])], onePassword: deps.logins.onePassword.status(),
-        ...(bitwarden ? { bitwarden: bitwarden.status() } : {}), ...(bitwardenSecrets ? { bitwardenSecrets: bitwardenSecrets.status() } : {}) });
+        ...(bitwarden ? { bitwarden: bitwarden.status() } : {}), ...(bitwardenSecrets ? { bitwardenSecrets: bitwardenSecrets.status() } : {}), ...lockedState });
     }
     if (path !== SECRETS && !path.startsWith(`${SECRETS}/`)) return json(res, 404, { error: "not found" });
     if (!reader.team && method !== "DELETE") return json(res, 403, { error: "Only an admin can add or change a secret in the Vault." });
@@ -102,5 +104,11 @@ export function createVaultRoutes(deps: VaultRouteDeps): RouteHandler {
       ...(bots.value === undefined ? {} : { bots: bots.value }),
     });
     return secret ? json(res, 200, { secret }) : json(res, 404, { error: "no such secret" });
+    } catch (error) {
+      if (error instanceof VaultLockedError) {
+        return json(res, 423, { error: error.message, code: "vault_locked", recoverable: true });
+      }
+      throw error;
+    }
   };
 }

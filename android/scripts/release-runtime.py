@@ -18,8 +18,8 @@ MAC = Path('android/macos_host/macos/Runner/Resources')
 MANIFEST = 'asset-manifest.json'
 STAGED = Path('staged/assets/app/dist-server')
 JNI = Path('android/app/src/main/jniLibs/arm64-v8a')
-SUPPORTED_BUILDS = (500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805)
-RELAY_OVERLAY_BUILDS = (503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805)
+SUPPORTED_BUILDS = (500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805, 1000)
+RELAY_OVERLAY_BUILDS = (503, 504, 505, 506, 507, 508, 509, 600, 601, 602, 700, 800, 801, 802, 803, 804, 805, 1000)
 
 
 def summary(mapping):

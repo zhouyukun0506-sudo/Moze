@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'interactive_terminal.dart';
 import 'core/moze_model_settings.dart';
 import 'moze_selectable_text.dart';
+import 'app/moze_error_boundary.dart';
 
 typedef _Row = Map<String, Object?>;
 const _app = MethodChannel('com.openmausbot.android/frontend');
@@ -223,7 +224,7 @@ class _EngineSetupState extends State<EngineSetupPage> {
   Future<void> terminal([String? cmd]) async {
     await Navigator.push<void>(
         context,
-        MaterialPageRoute(
+        MozePageRoute(
             builder: (_) => InteractiveTerminal(suggestion: cmd)));
     if (mounted) await run(reload);
   }

@@ -379,7 +379,11 @@ internal class ChatApi(
     fun markGroupRead(groupId: String): JSONObject =
         post("/api/groups/${encode(groupId)}/read", JSONObject())
 
-    fun newThread(botId: String): JSONObject = post("/api/bots/${encode(botId)}/tasks", JSONObject())
+    fun newThread(botId: String, incognito: JSONObject? = null): JSONObject {
+        val body = JSONObject()
+        if (incognito != null) body.put("incognito", incognito)
+        return post("/api/bots/${encode(botId)}/tasks", body)
+    }
 
     fun newGroupThread(groupId: String): JSONObject = post("/api/groups/${encode(groupId)}/tasks", JSONObject())
 

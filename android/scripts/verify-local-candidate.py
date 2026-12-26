@@ -120,13 +120,13 @@ def verify(directory, root, version, build):
     badging = run(tools / "aapt", "dump", "badging", apk)
     # Before the paired version manifest Android used a platform-specific suffix.
     android_name = version + "+android.1" if tuple(map(int, version.split("."))) < (0, 3, 0) else version
-    require(badging.startswith(f"package: name='app.moze.android' versionCode='{build}' versionName='{android_name}'") and
+    require(badging.startswith(f"package: name='app.moze.community.android' versionCode='{build}' versionName='{android_name}'") and
             "native-code: 'arm64-v8a'" in badging.splitlines(), "Android version/build or ABI mismatch")
     with zipfile.ZipFile(apk) as az, zipfile.ZipFile(mac) as mz:
         a = archive_js(az, "assets/app/dist-server/")
         m = archive_js(mz, "Moze.app/Contents/Resources/server/", mac=True)
         info = plistlib.loads(mz.read("Moze.app/Contents/Info.plist"))
-        require(info["CFBundleIdentifier"] == "app.moze.macos" and info["CFBundleShortVersionString"] == version and
+        require(info["CFBundleIdentifier"] == "app.moze.community.macos" and info["CFBundleShortVersionString"] == version and
                 info["CFBundleVersion"] == str(build), "Mac version/build mismatch")
         community_archives(az.namelist(), mz.namelist())
     android_hash = compare_runtime(a, root / "android/app/src/main/assets/app/dist-server")

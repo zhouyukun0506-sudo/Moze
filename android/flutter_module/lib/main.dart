@@ -58,7 +58,9 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'moze_selectable_text.dart';
 import 'core/moze_bridge.dart';
 import 'core/moze_diagnostics_log.dart';
+import 'core/moze_offline_cache.dart';
 import 'app/moze_error_boundary.dart';
+import 'l10n/app_localizations.dart';
 import 'bridge/bridge_contract.dart';
 import 'features/chat/away_changes_controller.dart';
 import 'core/moze_model_settings.dart';
@@ -279,6 +281,9 @@ Widget _boardInteractivePreview(BoardData data) => FlutterIuiCard(
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (!kIsWeb) {
+    mozeLog.attachSystemTempFile('moze-flutter-diagnostics.log');
+  }
   _installFrameTimingProbe();
   _native.setMethodCallHandler((call) async {
     if (await handleMozePrivacyRevocationEvent(call)) return null;
@@ -507,6 +512,7 @@ class _OpenMausBotAppState extends State<OpenMausBotApp>
               : const Locale('en'),
       supportedLocales: const [Locale('en'), Locale('zh', 'CN')],
       localizationsDelegates: const [
+        AppLocalizations.delegate,
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
         cupertino.GlobalCupertinoLocalizations.delegate,

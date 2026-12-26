@@ -469,12 +469,22 @@ internal data class ChatThread(
     val contextWindow: Int? = null,
     val originThreadId: String? = null,
     val originMessageId: String? = null,
+    val incognito: Map<String, Any?>? = null,
 ) {
     companion object {
         fun from(json: JSONObject): ChatThread {
             val selection = json.optJSONObject("modelSelection")
             val context = json.optJSONObject("usage")?.optJSONObject("context")
             val origin = json.optJSONObject("origin")
+            val incObj = json.optJSONObject("incognito")
+            val incognitoMap = incObj?.let { inc ->
+                buildMap<String, Any?> {
+                    if (inc.has("startedAt")) put("startedAt", inc.optLong("startedAt"))
+                    if (inc.has("ttlMs")) put("ttlMs", inc.optLong("ttlMs"))
+                    if (inc.has("expiresAt")) put("expiresAt", inc.optLong("expiresAt"))
+                    if (inc.has("localOnly")) put("localOnly", inc.optBoolean("localOnly"))
+                }
+            }
             return ChatThread(
                 fusion = json.optJSONObject("fusion")?.let {
                     mapOf("enabled" to it.optBoolean("enabled"), "note" to it.optString("note"),
@@ -498,6 +508,7 @@ internal data class ChatThread(
                 effort = selection?.optString("effort")?.takeIf { it.isNotBlank() },
                 originThreadId = origin?.optString("threadId")?.takeIf { it.isNotBlank() },
                 originMessageId = origin?.optString("messageId")?.takeIf { it.isNotBlank() },
+                incognito = incognitoMap,
             )
         }
     }

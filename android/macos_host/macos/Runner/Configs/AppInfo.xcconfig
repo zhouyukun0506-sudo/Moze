@@ -9,7 +9,7 @@ PRODUCT_NAME = Moze
 MOZE_RUNTIME_PROFILE = community-byo
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = app.moze.macos
+PRODUCT_BUNDLE_IDENTIFIER = app.moze.community.macos
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 com.openmausbot. All rights reserved.

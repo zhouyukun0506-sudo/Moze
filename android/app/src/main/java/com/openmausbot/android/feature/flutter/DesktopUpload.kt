@@ -2,6 +2,8 @@ package com.openmausbot.android.feature.flutter
 
 import android.content.Context
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.util.Base64
 import com.openmausbot.android.RemoteComputerFailure
@@ -154,7 +156,23 @@ internal class DesktopUpload(
             check(active == null) { throw UploadFailure("busy", "已有文件正在传输。") }
             active = transfer
         }
-        val store = storeFactory(context.applicationContext)
+        val appContext = context.applicationContext
+        val wakeLock = runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "moze:desktop-upload")?.apply {
+                setReferenceCounted(false)
+                acquire(5 * 60 * 1000L)
+            }
+        }.getOrNull()
+        val wifiLock = runCatching {
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "moze:desktop-upload")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+        val store = storeFactory(appContext)
         try {
             val file = picks[key] ?: throw UploadFailure("expired", "请重新选择文件。")
             val declared = file.size
@@ -177,7 +195,24 @@ internal class DesktopUpload(
             }
             transfer.transferId = tx
             transfer.workspace = ws
-            fun post(body: JSONObject) = RemoteComputerLink.uploadRequest(transfer.appContext, mac, body)
+            fun post(body: JSONObject, allowRetry: Boolean = false): JSONObject {
+                var attemptNum = 0
+                while (true) {
+                    try {
+                        return RemoteComputerLink.uploadRequest(transfer.appContext, mac, body)
+                    } catch (error: RemoteComputerFailure) {
+                        val transient = error.state == "offline" && (!error.mayHaveReachedServer || allowRetry)
+                        if (!transient || attemptNum >= 2 || transfer.cancelled.get()) throw error
+                        attemptNum++
+                        try {
+                            Thread.sleep(600L * attemptNum)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw error
+                        }
+                    }
+                }
+            }
             fun classified(error: RemoteComputerFailure): UploadFailure {
                 val kind = when (error.state) {
                     "revoked", "expired" -> "expired"
@@ -296,7 +331,7 @@ internal class DesktopUpload(
             val begin = try {
                 post(JSONObject().put("action", "begin").put("name", file.name).apply {
                     if (tx != null) put("transferId", tx).put("workspace", ws)
-                })
+                }, allowRetry = true)
             } catch (error: RemoteComputerFailure) {
                 throw classified(error)
             }
@@ -409,6 +444,8 @@ internal class DesktopUpload(
                 }
             }
         } finally {
+            runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
             synchronized(activeLock) {
                 if (active === transfer) active = null
             }

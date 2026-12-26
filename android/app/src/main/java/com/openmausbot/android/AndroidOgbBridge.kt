@@ -541,7 +541,7 @@ class AndroidOgbBridge(
      * WebView `fetch()` cannot be used here: the server classes the page as a
      * signed-in browser session, and the cloud routes only accept the local
      * owner trust (`auth.kind === "loopback"`, which the app sets through
-     * OMB_LOOPBACK_TRUST=owner), so a page call is refused 403 cloud_forbidden.
+     * OMB_LOOPBACK_TRUST=service + x-openmausbot-host-owner), so a page call is refused 403 cloud_forbidden.
      * This request carries no browser headers and no session cookie, so it is
      * exactly that local owner request - the same trust the shell's own setup
      * calls rely on.
@@ -557,6 +557,7 @@ class AndroidOgbBridge(
                 method,
                 path,
                 if (method == "POST") "{}" else null,
+                hostOwner = BackendClient.hostOwnerToken(activity),
                 timeoutMs = timeoutMs,
             )
         } catch (t: Throwable) {

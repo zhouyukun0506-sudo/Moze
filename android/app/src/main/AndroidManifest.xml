@@ -218,20 +218,6 @@
             android:theme="@style/Theme.OpenMausBot"
             android:windowSoftInputMode="adjustResize" />
 
-        <!-- OmbUi component gallery (design-system proof surface).
-             Debug-only: the activity finishes immediately in a release build and
-             it is not in the launcher. Exported so the smoke script can drive it
-             with an explicit `am start` (adb shell cannot start non-exported
-             activities); there is no intent filter, so nothing resolves to it
-             implicitly. Reached from Settings > Advanced mode > Design system. -->
-        <activity
-            android:name=".OmbUiGalleryActivity"
-            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
-            android:exported="true"
-            android:label="@string/settings_row_design_system"
-            android:theme="@style/Theme.OpenMausBot"
-            android:windowSoftInputMode="adjustResize" />
-
         <!-- Native phone-first screens (Inbox, Rooms, Routines, Files, Usage).
              One activity hosts them because they share the Settings token layer
              and a one-level back stack; entry points live in SurfacesEntry. -->
@@ -324,10 +310,24 @@
                 android:value="User-visible on-device assistant runtime hosts the local backend and continues active tasks when Moze is backgrounded; an ongoing notification provides a stop control." />
         </service>
 
+        <service
+            android:name=".MozeQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_camera"
+            android:label="@string/shortcut_snap_short"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- Milestone 12 Part 4: pairing quick reply from the notification
              shade (Developer options -> Wireless debugging shows the code). -->
         <receiver
             android:name=".AdbPairReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".NotificationReplyReceiver"
             android:exported="false" />
 
         <receiver

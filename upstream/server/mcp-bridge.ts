@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
 import { CONTROL_ACT_WITHIN_MS, CONTROL_CALL_LATE, CONTROL_UNCONFIRMED, controlRefusal, createControlClient, type ControlState } from "./control-client.ts";
+import { resolveSeatbeltSpawn, type SeatbeltSpawnOptions } from "./bot-box/seatbelt-spawn.ts";
 import { augmentedPath, resolveCliSpawn } from "./env-path.ts";
 import { textOnlyErrorResultLine } from "./mcp-error-result.ts";
 import { createToolListNormalizer } from "./mcp-tool-schema.ts";
@@ -115,6 +116,8 @@ export interface BridgeOptions {
   liveness?: BridgeLiveness;
   /** The child is a console program (docker, podman, ssh): start it hidden, or Windows opens a terminal window for it. */
   consoleChild?: boolean;
+  /** Optional macOS Seatbelt confinement for local stdio MCP children. */
+  seatbelt?: SeatbeltSpawnOptions;
   /** `describe`: what a tools/call would open, passed to the gate so the person can be asked in plain words. */
   gate?: { url: string; token: string; describe?: (frame: unknown) => Record<string, string> };
   journal?: { url: string; token: string };
@@ -335,8 +338,19 @@ export function spawnBridgeChild(
   args: string[],
   env: NodeJS.ProcessEnv,
   windowsHide: boolean,
+  seatbelt?: SeatbeltSpawnOptions,
 ): ChildProcessWithoutNullStreams {
-  const proc = spawn(command, args, { shell: false, windowsHide, env, stdio: ["pipe", "pipe", "pipe"] });
+  const effectiveSeatbelt = seatbelt ?? (env.OMB_SEATBELT_WORKSPACE?.trim() && env.OMB_SEATBELT_DISABLE !== "1"
+    ? {
+        workspaceRoot: env.OMB_SEATBELT_WORKSPACE.trim(),
+        allowLoopbackOnly: env.OMB_SEATBELT_ALLOW_LOOPBACK_ONLY === "1",
+        require: env.OMB_SEATBELT_REQUIRE === "1",
+      }
+    : undefined);
+  const resolved = effectiveSeatbelt
+    ? resolveSeatbeltSpawn(command, args, effectiveSeatbelt)
+    : { command, args };
+  const proc = spawn(resolved.command, resolved.args, { shell: false, windowsHide, env, stdio: ["pipe", "pipe", "pipe"] });
   // docker may exit before it drains stdin; pipe() leaves this error unhandled.
   proc.stdin.on("error", () => {});
   proc.stderr.pipe(process.stderr, { end: false });
@@ -347,7 +361,7 @@ export function runMcpBridge(options: BridgeOptions): void {
   const env = options.env ?? { ...process.env, PATH: augmentedPath() };
   const { command, args } = resolveCliSpawn(options.command, options.args, env);
   const respawn = options.respawn;
-  const spawnChild = () => spawnBridgeChild(command, args, env, options.consoleChild === true);
+  const spawnChild = () => spawnBridgeChild(command, args, env, options.consoleChild === true, options.seatbelt);
   let child = spawnChild();
 
   const client = options.gate

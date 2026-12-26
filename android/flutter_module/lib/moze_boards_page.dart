@@ -16,6 +16,7 @@ import 'package:material_ui/material_ui.dart';
 import 'moze_layout.dart';
 import 'predictive_back.dart';
 import 'moze_selectable_text.dart';
+import 'app/moze_error_boundary.dart';
 
 typedef BoardData = Map<String, Object?>;
 
@@ -919,7 +920,7 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
       return;
     }
     if (action == 'layout') {
-      await Navigator.of(context).push<void>(MaterialPageRoute(
+      await Navigator.of(context).push<void>(MozePageRoute(
           builder: (_) => const MozeLayoutEditorPage(pageId: 'boards')));
       if (mounted) setState(() {});
     }
@@ -951,7 +952,7 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
         return;
       case 'full-screen':
         final deleted =
-            await Navigator.of(context).push<bool>(MaterialPageRoute(
+            await Navigator.of(context).push<bool>(MozePageRoute(
                 builder: (_) => MozeBoardsPage(
                       boardId: _id(current),
                       renderMarkdown: widget.renderMarkdown,
@@ -1103,7 +1104,7 @@ class _MozeBoardsPageState extends State<MozeBoardsPage> {
     final blocks = _rows(board['blocks']);
     final pageId = _boardLayoutId(board);
     _boardLayoutRows(board);
-    await Navigator.of(context).push<void>(MaterialPageRoute(
+    await Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeLayoutEditorPage(
         pageId: pageId,
         componentLabels: {

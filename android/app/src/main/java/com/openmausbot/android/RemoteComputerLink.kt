@@ -576,6 +576,7 @@ internal object RemoteComputerLink {
         rawAddress: String,
         rawCode: String,
         rawFingerprint: String? = null,
+        allowInsecureHttp: Boolean = false,
     ): Map<String, Any?> {
         val explicitFp = rawFingerprint?.trim()?.lowercase()?.takeIf { fpPattern.matches(it) }
         val hostGuess = runCatching {
@@ -583,18 +584,35 @@ internal object RemoteComputerLink {
             URI(if (s.contains("://")) s else "https://$s").host.orEmpty()
         }.getOrDefault("")
         val resolvedFp = explicitFp ?: MacLanDiscovery.findFingerprint(hostGuess)
-        val defaultScheme = if (resolvedFp != null) "https" else "http"
+        val defaultScheme = if (resolvedFp != null || !allowInsecureHttp) "https" else "http"
         val base = validateAddress(rawAddress, defaultScheme)
-        return connectCredential(context, base, normalizeCredential(rawCode), macName = "Mac", fingerprint = resolvedFp)
+        return connectCredential(
+            context,
+            base,
+            normalizeCredential(rawCode),
+            macName = "Mac",
+            fingerprint = resolvedFp,
+            allowInsecureHttp = allowInsecureHttp,
+        )
     }
 
-    fun connectInvite(context: Context, rawLink: String): Map<String, Any?> {
+    fun connectInvite(
+        context: Context,
+        rawLink: String,
+        allowInsecureHttp: Boolean = false,
+    ): Map<String, Any?> {
         val invite = try {
             parsePairingInvite(rawLink)
         } catch (error: IllegalArgumentException) {
             throw PairingFailureException("bad_qr", error.message ?: "配对二维码无效或已失效。")
         }
-        val scheme = invite.scheme ?: if (invite.fp != null) "https" else "http"
+        if (invite.scheme == "http" && !allowInsecureHttp) {
+            throw PairingFailureException(
+                "insecure_http_blocked",
+                "默认禁止无证书指纹的明文 HTTP 配对；请使用 HTTPS 二维码或显式确认允许明文连接。",
+            )
+        }
+        val scheme = invite.scheme ?: if (invite.fp != null || !allowInsecureHttp) "https" else "http"
         val rawCandidates = listOfNotNull(invite.address, invite.bonjour)
         var lastError: Throwable? = null
         for (rawHost in rawCandidates) {
@@ -609,6 +627,7 @@ internal object RemoteComputerLink {
                     macName = invite.macName,
                     rustDeskId = invite.rustDeskId,
                     fingerprint = invite.fp,
+                    allowInsecureHttp = allowInsecureHttp,
                 )
             } catch (failure: RemoteComputerFailure) {
                 if (failure.state != "offline") throw failure
@@ -676,6 +695,25 @@ internal object RemoteComputerLink {
             .trim().take(60).dropLastWhile { it.isHighSurrogate() }
             .takeUnless { it.isBlank() || it.equals("unknown", ignoreCase = true) } ?: fallback
 
+    fun createNoiseInitiator(
+        remoteStaticKey: ByteArray,
+        psk: ByteArray,
+        transport: Byte = NoiseNkPsk0Client.TRANSPORT_DIRECT,
+        appName: String = "moze-android",
+    ): Pair<String, NoiseNkPsk0Client.PhoneHello> {
+        val conn = NoiseNkPsk0Client.newConn()
+        val connB64u = NoiseNkPsk0Client.b64u(conn)
+        val payload1 = NoiseNkPsk0Client.encodePayload1(conn, appName)
+        val hello = NoiseNkPsk0Client.phoneHello(
+            remoteStatic = remoteStaticKey,
+            psk = psk,
+            transport = transport,
+            payload1 = payload1,
+            expectedConnB64u = connB64u,
+        )
+        return connB64u to hello
+    }
+
     private fun connectCredential(
         context: Context,
         rawAddress: String,
@@ -683,9 +721,16 @@ internal object RemoteComputerLink {
         macName: String,
         rustDeskId: String? = null,
         fingerprint: String? = null,
+        allowInsecureHttp: Boolean = false,
     ): Map<String, Any?> {
-        val defaultScheme = if (fingerprint != null) "https" else "http"
+        val defaultScheme = if (fingerprint != null || !allowInsecureHttp) "https" else "http"
         val base = validateAddress(rawAddress, defaultScheme)
+        if (base.startsWith("http://") && !allowInsecureHttp) {
+            throw PairingFailureException(
+                "insecure_http_blocked",
+                "默认禁止无证书指纹的明文 HTTP 配对；请使用 HTTPS 二维码或显式确认允许明文连接。",
+            )
+        }
         require(fingerprint == null || (base.startsWith("https://") && fpPattern.matches(fingerprint))) {
             "有证书指纹的 Mac 必须通过 HTTPS 配对，请刷新二维码。"
         }
@@ -2076,6 +2121,7 @@ internal object RemoteComputerLink {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                     val leaf = chain?.firstOrNull() ?: throw CertificateException("Mac 未提供安全证书")
+                    leaf.checkValidity()
                     val digest = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
                     if (!MessageDigest.isEqual(digest, expectedBytes)) {
                         throw CertificateException("Mac 证书指纹不匹配")
@@ -2374,7 +2420,7 @@ internal object RemoteComputerLink {
         }
     }
 
-    private fun validateAddress(value: String, defaultScheme: String = "http"): String {
+    private fun validateAddress(value: String, defaultScheme: String = "https"): String {
         val raw = value.trim()
         val normalized = if (!raw.contains("://")) "$defaultScheme://$raw" else raw
         val parsed = try { URI(normalized) } catch (_: Throwable) {

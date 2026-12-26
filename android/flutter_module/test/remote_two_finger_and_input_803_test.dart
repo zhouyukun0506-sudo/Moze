@@ -65,6 +65,43 @@ void main() {
         expect(s.mode, TwoFingerGestureMode.pinch);
       }
     });
+
+    test('wide-finger pinch-out (320 -> 160) with drift locks pinch and shrinks cleanly', () {
+      final t = TwoFingerGestureTracker(const [Offset(100, 400), Offset(420, 400)]);
+      double scaleProduct = 1.0;
+      for (var i = 1; i <= 8; i++) {
+        final shrink = i * 20.0;
+        final drift = i * 2.5;
+        final step = t.update([
+          Offset(100 + shrink / 2 + drift, 400),
+          Offset(420 - shrink / 2 + drift, 400),
+        ]);
+        scaleProduct *= step.scaleFactor;
+      }
+      expect(t.mode, TwoFingerGestureMode.pinch);
+      expect(scaleProduct, closeTo(160.0 / 320.0, 0.02));
+    });
+
+    test('zoomed-in (preferPinch) pinch-out promotes to pinch even after slight initial pan', () {
+      final t = TwoFingerGestureTracker(
+        const [Offset(120, 400), Offset(400, 400)],
+        preferPinch: true,
+      );
+      double scaleProduct = 1.0;
+      // Initial slight parallel pan before pinching inward
+      final s0 = t.update(const [Offset(120, 422), Offset(400, 422)]);
+      scaleProduct *= s0.scaleFactor;
+      for (var i = 1; i <= 8; i++) {
+        final shrink = i * 16.0;
+        final step = t.update([
+          Offset(120 + shrink / 2, 422),
+          Offset(400 - shrink / 2, 422),
+        ]);
+        scaleProduct *= step.scaleFactor;
+      }
+      expect(t.mode, TwoFingerGestureMode.pinch);
+      expect(scaleProduct, lessThan(0.75));
+    });
   });
 
   group('RemoteKeyboard resilience', () {

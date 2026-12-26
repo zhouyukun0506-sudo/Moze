@@ -2,7 +2,7 @@ import type { GroupTask as GroupTaskRecord } from "../shared/wire.ts";
 import { newId } from "./contracts.ts";
 import * as mdb from "./message-db.ts";
 import type { BotRecord, Message, TaskRecord } from "./store.ts";
-import { buildTask } from "./task-record.ts";
+import { buildTask, isIncognitoExpired, isIncognitoTask } from "./task-record.ts";
 import { titleFromMessage } from "./thread-title.ts";
 import type { ApprovalMode } from "../shared/approval-mode.ts";
 
@@ -54,8 +54,8 @@ function resolveForkTitle(explicitTitle: string | undefined, fallbackText: strin
 }
 
 function registerImportedFork<T extends { threadId: string }>(task: T, history: Message[], messageId: string,
-  register: (task: T) => void): void {
-  mdb.importThread(task.threadId, history, messageId);
+  register: (task: T) => void, options?: { skipFts?: boolean; incognito?: boolean }): void {
+  mdb.importThread(task.threadId, history, messageId, undefined, options);
   try {
     register(task);
   } catch (error) {
@@ -88,11 +88,13 @@ export function createGroupFork(source: GroupTaskRecord, path: Message[], source
 export function createBotFork(bot: BotRecord, source: TaskRecord, path: Message[], sourceMessageId: string | undefined,
   approval: { mode: ApprovalMode; alwaysAllow: string[] },
   register: (task: TaskRecord) => void, options?: { title?: string }): TaskRecord | null {
+  const sourceIncognito = isIncognitoTask(source);
+  if (sourceIncognito && isIncognitoExpired(source)) return null;
   const fork = forkHistory(path, sourceMessageId);
   if (!fork) return null;
   const { history, messageId } = fork;
   const task = buildTask(bot, resolveForkTitle(options?.title, history.at(-1)?.text ?? ""), source.projectId, undefined,
-    undefined, source.modelSelection, source.cwd);
+    undefined, source.modelSelection, source.cwd, sourceIncognito ? structuredClone(source.incognito) : undefined);
   // A fork starts with the source's effective permissions, including an Ask mask for an unconfirmed grant.
   task.approvalMode = approval.mode;
   task.autoApprove = approval.mode === "auto";
@@ -106,6 +108,6 @@ export function createBotFork(bot: BotRecord, source: TaskRecord, path: Message[
   }
   task.origin = { threadId: source.threadId, messageId };
   task.lastReadMessageId = messageId;
-  registerImportedFork(task, history, messageId, register);
+  registerImportedFork(task, history, messageId, register, sourceIncognito ? { skipFts: true, incognito: true } : undefined);
   return task;
 }

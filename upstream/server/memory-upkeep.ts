@@ -59,6 +59,8 @@ export interface UpkeepDeps {
   sourceLabel: (botId: string, threadId: string) => string;
   /** Asked again at capture, so a turn queued before a visibility change is dropped. */
   mayCapture?: (botId: string, threadId: string) => boolean;
+  /** Incognito threads never enter the capture buffer, queue, or background upkeep. */
+  isIncognito?: (threadId: string) => boolean;
   restoreTurn?: (botId: string, threadId: string, turnId: string) => CaptureTurn | null;
   /** The person's chats with a bot since a time, for a dream; without it a bot cannot dream. */
   conversations?: (botId: string, since: number) => DreamConversation[];
@@ -261,6 +263,7 @@ export const NO_TEXT_ENGINE = "This bot's engine cannot make the quick backgroun
 export interface MemoryUpkeep {
   noteTurn(botId: string, threadId: string, turn: CaptureTurn): void;
   flushThread(threadId: string): void;
+  dropThread(threadId: string): void;
   dropBot(botId: string): void;
   forgetBot(botId: string): void;
   capture(batch: CaptureBatch): Promise<CaptureReport>;
@@ -522,7 +525,8 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
       // chats flushed together are all queued before the first call takes its share
       await Promise.resolve();
       while (!cancelled(started) && queue.length) {
-        const call = takeCall();
+        const call = takeCall().filter((entry) => !deps.isIncognito?.(entry.batch.threadId));
+        if (!call.length) continue;
         try {
           const report = await batched(() => captureCall(call.map((entry) => entry.batch)), true);
           for (const entry of call) entry.done?.resolve(report);
@@ -542,8 +546,20 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
   }
 
   function enqueue(entry: Waiting): void {
+    if (deps.isIncognito?.(entry.batch.threadId)) {
+      entry.done?.resolve({ at: now().getTime(), added: 0, topics: 0, aboutMe: 0, note: "incognito thread skipped" });
+      return;
+    }
     queue.push(entry);
     kick();
+  }
+
+  function dropQueuedThread(threadId: string): void {
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i]!.batch.threadId !== threadId) continue;
+      const [entry] = queue.splice(i, 1);
+      entry!.done?.resolve({ at: now().getTime(), added: 0, topics: 0, aboutMe: 0, note: "incognito thread skipped" });
+    }
   }
 
   function dropQueued(botId: string): void {
@@ -558,7 +574,9 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     quietMs: deps.quietMs,
     maxTurns: CAPTURE_MAX_TURNS,
     gatherMs: CAPTURE_GATHER_MS,
+    isIncognito: deps.isIncognito,
     onFlush: (batch) => {
+      if (deps.isIncognito?.(batch.threadId)) return;
       // a test or a pleasantry has nothing to keep, so it costs no call
       if (worthCapturing(batch.turns)) enqueue({ batch });
     },
@@ -890,11 +908,16 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
 
   return {
     noteTurn(botId, threadId, turn) {
+      if (deps.isIncognito?.(threadId)) return;
       if (!upkeepEnabled(deps.bot(botId))) return;
       if (!turn.person.trim() && !turn.bot.trim()) return;
       buffer.add(botId, threadId, turn);
     },
     flushThread: (threadId) => buffer.flush(threadId),
+    dropThread(threadId) {
+      buffer.dropThread(threadId);
+      dropQueuedThread(threadId);
+    },
     dropBot(botId) {
       buffer.dropBot(botId);
       dropQueued(botId);

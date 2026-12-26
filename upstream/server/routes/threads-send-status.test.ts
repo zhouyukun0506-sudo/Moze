@@ -24,7 +24,7 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => new Promise((done) => server.close(done))));
 });
 
-async function serve(store: Store, status = (threadId: string, input: { sendId: string; text: string; replyToId?: string; mode: "chat" | "goal" }) => {
+async function serve(store: Store, status = (_threadId: string, input: { sendId: string; text: string; replyToId?: string; mode: "chat" | "goal" }) => {
   if (input.text === "conflict") return { state: "conflict" as const };
   if (input.text === "confirmed") return { state: "confirmed" as const, messageId: "m-1" };
   if (input.text === "queued") return { state: "confirmed" as const, messageId: "q-1", queued: true };

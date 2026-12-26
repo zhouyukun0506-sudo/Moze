@@ -43,6 +43,9 @@ class HarnessService : Service() {
     @Volatile private var serverPid = -1
     @Volatile private var process: Process? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private val activeTurnWakeLocks = LinkedHashSet<String>()
+    @Volatile private var crashWindowStartMs = 0L
+    @Volatile private var crashRestartCount = 0
     private var lastNotificationAt = 0L
     private var lastPhase: HarnessPhase? = null
 
@@ -68,7 +71,7 @@ class HarnessService : Service() {
         }
         // The MCP bridge descriptor must exist before the local server starts.
         DeviceBridgeServer.start(this)
-        acquireWakeLock()
+        acquireWakeLock(BOOT_WAKELOCK_MS)
         append("service created (pid ${android.os.Process.myPid()})")
     }
 
@@ -99,6 +102,27 @@ class HarnessService : Service() {
                     boot()
                 }
                 return START_STICKY
+            }
+            ACTION_ACQUIRE_TURN_LOCK -> {
+                val turnId = intent.getStringExtra(EXTRA_TURN_LOCK_ID)?.trim().orEmpty()
+                if (turnId.isNotEmpty()) {
+                    synchronized(activeTurnWakeLocks) {
+                        activeTurnWakeLocks.add(turnId)
+                    }
+                    acquireWakeLock(ACTIVE_TURN_WAKELOCK_MS)
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_RELEASE_TURN_LOCK -> {
+                val turnId = intent.getStringExtra(EXTRA_TURN_LOCK_ID)?.trim().orEmpty()
+                val empty = synchronized(activeTurnWakeLocks) {
+                    if (turnId.isNotEmpty()) activeTurnWakeLocks.remove(turnId)
+                    activeTurnWakeLocks.isEmpty()
+                }
+                if (empty && lastPhase != HarnessPhase.STARTING && lastPhase != HarnessPhase.STARTING_SERVER) {
+                    releaseWakeLock()
+                }
+                return START_NOT_STICKY
             }
             // Live Update notification buttons: pause/continue or abort the
             // current agent task. The accessibility guard reads the same state.
@@ -261,7 +285,7 @@ class HarnessService : Service() {
      * the accessibility guard would refuse every phone tool.
      */
     private fun clearStalePauseOnFreshBoot() {
-        if (BackendClient.health() != null) return // a live server owns the state
+        if (BackendClient.health(context = this) != null) return // a live server owns the state
         val paused = AgentTaskTracker.current().state == AgentTaskTracker.State.PAUSED ||
             AgentTaskStore.read(this).state == AgentTaskTracker.State.PAUSED
         if (!paused) return
@@ -281,7 +305,7 @@ class HarnessService : Service() {
      * by definition and is deleted (with its lock file) automatically.
      */
     private fun retireStaleServerLease(env: AppEnv) {
-        if (BackendClient.health() != null) return // a live server owns the port
+        if (BackendClient.health(context = this) != null) return // a live server owns the port
         val lease = File(env.dataDir, "openmausbot-server.lease")
         if (!lease.isFile) return
         append("stale server lease with no live server on 127.0.0.1:${BackendClient.PORT}; retiring it")
@@ -298,6 +322,13 @@ class HarnessService : Service() {
         if (!env.serverEntry.isFile) throw IllegalStateException("Missing ${env.serverEntry.absolutePath}")
         env.serverLog.parentFile?.mkdirs()
 
+        val hostTokenBytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val hostOwnerToken = android.util.Base64.encodeToString(
+            hostTokenBytes,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
+        )
+        writeHostOwnerToken(env.filesDir, hostOwnerToken)
+
         val builder = ProcessBuilder(env.nodeBinary.absolutePath, env.serverEntry.absolutePath)
             .directory(env.filesDir)
             .redirectErrorStream(true)
@@ -307,9 +338,20 @@ class HarnessService : Service() {
         // but be explicit) could add flags the server does not expect.
         child.remove("NODE_OPTIONS")
         child.putAll(env.environment())
+        child["OMB_HOST_OWNER_STDIN"] = "1"
         child["MOZE_RUNTIME_PROFILE"] = if (BuildConfig.BYO_LOCAL_LLM_ONLY) "community-byo" else "daily"
+        child["OMB_VAULT_REQUIRE_MASTER_KEY"] = "1"
+        readOrCreateVaultKeyHex(env)?.let { child["OMB_VAULT_KEY_HEX"] = it }
 
         val started = builder.start()
+        try {
+            started.outputStream.use { out ->
+                out.write("$hostOwnerToken\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        } catch (t: Throwable) {
+            append("WARNING: failed to send host owner token on stdin: ${t.message}")
+        }
         process = started
         serverPid = pidOf(started)
         append("server spawned: pid $serverPid")
@@ -317,6 +359,106 @@ class HarnessService : Service() {
         append("  entry=${env.serverEntry.absolutePath}")
         append("  data=${env.dataDir.absolutePath}")
         return started
+    }
+
+    private fun readOrCreateVaultKeyHex(env: AppEnv): String? {
+        return try {
+            val alias = "moze_vault_master_wrap_v1"
+            val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (!keyStore.containsAlias(alias)) {
+                val generator = javax.crypto.KeyGenerator.getInstance(
+                    android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
+                    "AndroidKeyStore",
+                )
+                generator.init(
+                    android.security.keystore.KeyGenParameterSpec.Builder(
+                        alias,
+                        android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or
+                            android.security.keystore.KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build(),
+                )
+                generator.generateKey()
+            }
+            val wrapKey = keyStore.getKey(alias, null) as? javax.crypto.SecretKey ?: return null
+            val wrappedFile = File(env.filesDir, "vault-master-key.enc")
+            val hexRegex = Regex("^[0-9a-f]{64}$")
+            if (wrappedFile.isFile) {
+                val blob = wrappedFile.readBytes()
+                if (blob.size > 12) {
+                    val iv = blob.copyOfRange(0, 12)
+                    val cipherText = blob.copyOfRange(12, blob.size)
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, wrapKey, javax.crypto.spec.GCMParameterSpec(128, iv))
+                    val decoded = String(cipher.doFinal(cipherText), Charsets.UTF_8).trim().lowercase()
+                    if (hexRegex.matches(decoded)) return decoded
+                }
+            }
+            // Import legacy logins-key if present without ever deleting or modifying it.
+            val legacyFile = File(env.dataDir, "logins-key")
+            val candidateHex = legacyFile.takeIf { it.isFile }?.runCatching {
+                readText(Charsets.UTF_8).trim().lowercase()
+            }?.getOrNull()?.takeIf { hexRegex.matches(it) } ?: run {
+                val raw = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                raw.joinToString("") { "%02x".format(it) }
+            }
+            val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, wrapKey)
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(candidateHex.toByteArray(Charsets.UTF_8))
+            val tmp = File(env.filesDir, "vault-master-key.enc.tmp")
+            tmp.writeBytes(iv + encrypted)
+            runCatching { android.system.Os.chmod(tmp.absolutePath, 384) } // 0600
+            if (!tmp.renameTo(wrappedFile)) {
+                wrappedFile.writeBytes(iv + encrypted)
+                runCatching { android.system.Os.chmod(wrappedFile.absolutePath, 384) } // 0600
+                tmp.delete()
+            }
+            candidateHex
+        } catch (t: Throwable) {
+            append("vault keystore key unavailable; vault will stay locked: ${t.message}")
+            null
+        }
+    }
+
+    private fun writeHostOwnerToken(filesDir: File, token: String) {
+        val target = File(filesDir, "host-owner.token")
+        var temp: File? = null
+        try {
+            filesDir.mkdirs()
+            val staged = File.createTempFile("host-owner.", ".tmp", filesDir)
+            temp = staged
+            try {
+                android.system.Os.chmod(staged.absolutePath, 0x180)
+            } catch (_: Throwable) {
+                staged.setReadable(false, false)
+                staged.setReadable(true, true)
+                staged.setWritable(false, false)
+                staged.setWritable(true, true)
+            }
+            staged.writeText(token, Charsets.UTF_8)
+            try {
+                Files.move(
+                    staged.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(staged.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            temp = null
+        } catch (t: Throwable) {
+            append("WARNING: failed to persist host owner token: ${t.message}")
+        } finally {
+            try {
+                temp?.delete()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun watchExit(started: Process, env: AppEnv) {
@@ -330,6 +472,41 @@ class HarnessService : Service() {
             val tail = env.tail(env.serverLog, 16)
             append("server exited (code $code)")
             tail.forEach { append("server| $it") }
+            val now = System.currentTimeMillis()
+            if (now - crashWindowStartMs > CRASH_WINDOW_MS) {
+                crashWindowStartMs = now
+                crashRestartCount = 0
+            }
+            if (crashRestartCount < MAX_CRASH_RESTARTS) {
+                val attempt = ++crashRestartCount
+                val delayMs = 2_000L shl (attempt - 1)
+                append("auto-restarting server (attempt $attempt/$MAX_CRASH_RESTARTS in ${delayMs}ms)")
+                publish(HarnessPhase.STARTING_SERVER, "Server exited; restarting ($attempt/$MAX_CRASH_RESTARTS)…", -1)
+                try {
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (!stopping && process === started) {
+                    booting = true
+                    worker.execute {
+                        try {
+                            if (!stopping) {
+                                retireStaleServerLease(env)
+                                val restarted = startServer(env)
+                                watchExit(restarted, env)
+                                awaitListening(env)
+                            }
+                        } catch (t: Throwable) {
+                            if (!stopping) fail(env, t)
+                        } finally {
+                            booting = false
+                        }
+                    }
+                }
+                return@Thread
+            }
+            releaseWakeLock()
             publish(HarnessPhase.ERROR, "The server stopped (code $code). Open the log for details.", -1)
         }, "omb-harness-watch").start()
     }
@@ -364,12 +541,13 @@ class HarnessService : Service() {
                 publish(HarnessPhase.ERROR, "The server ended before it could start.", -1)
                 return
             }
-            val health = BackendClient.health()
+            val health = BackendClient.health(context = this)
             if (health?.optString("app") == "openmausbot") {
                 val reported = health.optInt("pid", -1)
                 if (reported > 0) serverPid = reported
                 val seconds = (System.currentTimeMillis() - startedAt) / 1000
                 append("server ready at ${env.serverUrl} (pid $serverPid) after ${seconds}s")
+                releaseWakeLock()
                 publish(HarnessPhase.READY, "Ready · 127.0.0.1:${BackendClient.PORT}", -1)
                 return
             }
@@ -580,18 +758,22 @@ class HarnessService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(timeoutMs: Long = ACTIVE_TURN_WAKELOCK_MS) {
         try {
             val power = getSystemService(POWER_SERVICE) as PowerManager
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenMausBot:harness").apply {
+            val lock = wakeLock ?: power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OpenMausBot:harness").apply {
                 setReferenceCounted(false)
-                acquire()
+                wakeLock = this
             }
+            lock.acquire(timeoutMs)
         } catch (_: Throwable) {
         }
     }
 
     private fun releaseWakeLock() {
+        synchronized(activeTurnWakeLocks) {
+            activeTurnWakeLocks.clear()
+        }
         try {
             wakeLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {
@@ -603,6 +785,9 @@ class HarnessService : Service() {
         const val ACTION_START = "com.openmausbot.android.action.START"
         const val ACTION_STOP = "com.openmausbot.android.action.STOP"
         const val ACTION_RESTART = "com.openmausbot.android.action.RESTART"
+        const val ACTION_ACQUIRE_TURN_LOCK = "com.openmausbot.android.action.ACQUIRE_TURN_LOCK"
+        const val ACTION_RELEASE_TURN_LOCK = "com.openmausbot.android.action.RELEASE_TURN_LOCK"
+        const val EXTRA_TURN_LOCK_ID = "turnId"
 
         private const val NOTIFICATION_ID = 4101
         private const val MAX_LOG_LINES = 400
@@ -611,6 +796,30 @@ class HarnessService : Service() {
 
         /** After this long on "Starting server…", the overlay offers Restart while still waiting. */
         private const val SLOW_NOTICE_SECONDS = 180L
+        private const val BOOT_WAKELOCK_MS = 180_000L
+        private const val ACTIVE_TURN_WAKELOCK_MS = 15L * 60_000L
+        private const val CRASH_WINDOW_MS = 5L * 60_000L
+        private const val MAX_CRASH_RESTARTS = 3
+
+        fun acquireTurnWakeLock(context: android.content.Context, turnId: String) {
+            if (turnId.isBlank()) return
+            runCatching {
+                val intent = Intent(context, HarnessService::class.java)
+                    .setAction(ACTION_ACQUIRE_TURN_LOCK)
+                    .putExtra(EXTRA_TURN_LOCK_ID, turnId)
+                context.startService(intent)
+            }
+        }
+
+        fun releaseTurnWakeLock(context: android.content.Context, turnId: String) {
+            if (turnId.isBlank()) return
+            runCatching {
+                val intent = Intent(context, HarnessService::class.java)
+                    .setAction(ACTION_RELEASE_TURN_LOCK)
+                    .putExtra(EXTRA_TURN_LOCK_ID, turnId)
+                context.startService(intent)
+            }
+        }
 
         fun start(context: android.content.Context) {
             try {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { allowsTool, parseToolScope, type ToolScope } from "../shared/tool-scope.ts";
 
 import { bridgedCallTarget } from "./drivers/agents-bridge.ts";
+import { resolveSeatbeltSpawn } from "./bot-box/seatbelt-spawn.ts";
 import { resolveCliSpawn } from "./env-path.ts";
 import { APP_ONLY_REFUSAL, AppObserver, GATE_APPS_ENV, modelVisible, parseAppMount, withUiExtension } from "./mcp-app-observer.ts";
 import { directoryCallTarget, isDirectoryTool } from "./mcp-directory.ts";
@@ -38,7 +39,21 @@ function gateEnvironment(): NodeJS.ProcessEnv {
   }
 }
 /** The gate's own settings never reach the upstream server's environment. */
-const GATE_ENV_KEYS = ["OMB_GATE_NAME", "OMB_GATE_SPILL_DIR", "OMB_GATE_BUDGET", "OMB_GATE_UPSTREAM", "OMB_GATE_SPILL_HINT", "OMB_GATE_TOOL_SCOPE", "OMB_GATE_DIRECTORY", GATE_APPS_ENV];
+const GATE_ENV_KEYS = [
+  "OMB_GATE_NAME",
+  "OMB_GATE_SPILL_DIR",
+  "OMB_GATE_BUDGET",
+  "OMB_GATE_UPSTREAM",
+  "OMB_GATE_SPILL_HINT",
+  "OMB_GATE_TOOL_SCOPE",
+  "OMB_GATE_DIRECTORY",
+  GATE_APPS_ENV,
+  "OMB_SEATBELT_WORKSPACE",
+  "OMB_SEATBELT_ALLOW_LOOPBACK_ONLY",
+  "OMB_SEATBELT_REQUIRE",
+  "OMB_SEATBELT_DISABLE",
+  "OMB_SEATBELT_DENIED_PATHS",
+];
 const gateEnv = gateEnvironment();
 const NAME = gateEnv.OMB_GATE_NAME || "mcp";
 const SPILL_DIR = gateEnv.OMB_GATE_SPILL_DIR || "";
@@ -227,13 +242,41 @@ const spec = upstreamSpec();
 if (SPILL_DIR) sweepSpill(SPILL_DIR);
 
 const childEnv: NodeJS.ProcessEnv = { ...process.env, ...spec.env };
-for (const key of Object.keys(childEnv)) if (key.startsWith("OMB_GATE_")) delete childEnv[key];
+for (const key of Object.keys(childEnv)) if (key.startsWith("OMB_GATE_") || key.startsWith("OMB_SEATBELT_")) delete childEnv[key];
 // The gate fits and records the list; a relay behind it doing so too would record the fitted list as the full one.
 delete childEnv[TOOL_LIST_SHARE_ENV];
 delete childEnv[TOOL_LIST_RECORD_ENV];
 
 // CreateProcess cannot exec an npm .cmd shim or a node-shebang script, and a shell would re-interpret JSON argv.
-const resolved = resolveCliSpawn(spec.command, spec.args ?? []);
+const rawResolved = resolveCliSpawn(spec.command, spec.args ?? []);
+let resolved = rawResolved;
+const seatbeltWorkspace = gateEnv.OMB_SEATBELT_WORKSPACE?.trim();
+if (seatbeltWorkspace && gateEnv.OMB_SEATBELT_DISABLE !== "1") {
+  let deniedSecretPaths: string[] | undefined;
+  const rawDenied = gateEnv.OMB_SEATBELT_DENIED_PATHS?.trim();
+  if (rawDenied) {
+    try {
+      const parsed = JSON.parse(rawDenied);
+      if (!Array.isArray(parsed) || !parsed.every((p) => typeof p === "string")) {
+        fail("OMB_SEATBELT_DENIED_PATHS must be a JSON string array");
+      }
+      deniedSecretPaths = parsed;
+    } catch {
+      fail("invalid OMB_SEATBELT_DENIED_PATHS JSON");
+    }
+  }
+  try {
+    const wrapped = resolveSeatbeltSpawn(rawResolved.command, rawResolved.args, {
+      workspaceRoot: seatbeltWorkspace,
+      allowLoopbackOnly: gateEnv.OMB_SEATBELT_ALLOW_LOOPBACK_ONLY === "1",
+      require: gateEnv.OMB_SEATBELT_REQUIRE === "1",
+      ...(deniedSecretPaths ? { deniedSecretPaths } : {}),
+    });
+    resolved = { command: wrapped.command, args: wrapped.args };
+  } catch (error) {
+    fail(`seatbelt sandbox refused launch: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 const child = spawn(resolved.command, resolved.args, {
   stdio: ["pipe", "pipe", "pipe"],
   env: childEnv,

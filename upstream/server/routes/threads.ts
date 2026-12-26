@@ -1,4 +1,5 @@
 import { userError } from "../user-errors.ts";
+import { z } from "zod";
 import { basename, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 
@@ -31,7 +32,8 @@ import {
   parseContinueId, recoveryCapabilities, resolveAnswerStatus,
   type AnswerTarget, type ContinueReceiptLedger, type LiveAnswerView,
 } from "../answer-recovery.ts";
-import type { BotRecord, GroupRecord, Message, Store } from "../store.ts";
+import { toWireTask, type BotRecord, type GroupRecord, type Message, type Store } from "../store.ts";
+import { isIncognitoExpired, isIncognitoTask, type IncognitoInput } from "../task-record.ts";
 import { answerAsleep, backgroundWhileAsleep } from "../cloud-power.ts";
 import { heldTail } from "../host/snapshot-tail.ts";
 import { phoneIndexPrefix } from "../phone-index.ts";
@@ -60,10 +62,92 @@ export interface AnswerRecoveryDeps {
   }): Promise<{ turnId: string | null; requestMessageId?: string | null }>;
 }
 
+export const incognitoOptionsSchema = z.object({
+  ttlMs: z.number().int().positive().optional(),
+  localOnly: z.boolean().optional(),
+}).strict();
+
+export interface IncognitoThreadPurgeDeps {
+  store: Pick<Store, "taskByThread"> & {
+    bots?: Store["bots"];
+    messageDb?: { purgeThread(botId: string, threadId: string): number };
+    deleteTask?: Store["deleteTask"];
+  };
+  messageDb?: { purgeThread(botId: string, threadId: string): number };
+  onIncognitoEnabled?(botId: string, threadId: string): void;
+  onIncognitoPurge?(botId: string, threadId: string): void;
+}
+
+export function purgeThreadMessages(deps: IncognitoThreadPurgeDeps, botId: string, threadId: string): number {
+  deps.onIncognitoPurge?.(botId, threadId);
+  const messageDb = deps.messageDb ?? deps.store.messageDb;
+  return messageDb ? messageDb.purgeThread(botId, threadId) : 0;
+}
+
+/** Deletes an incognito thread once `expiresAt <= now`, purging its message rows and search index first. */
+export function expireIncognitoThread(deps: IncognitoThreadPurgeDeps, botId: string, threadId: string, now: number = Date.now()): boolean {
+  const task = deps.store.taskByThread(botId, threadId);
+  if (!isIncognitoExpired(task, now)) return false;
+  purgeThreadMessages(deps, botId, threadId);
+  deps.store.deleteTask?.(botId, threadId);
+  return true;
+}
+
+/** Sweeps every bot's incognito tasks and immediately purges/deletes any that have expired. */
+export function sweepExpiredIncognitoThreads(deps: IncognitoThreadPurgeDeps, now: number = Date.now()): string[] {
+  const expired: Array<{ botId: string; threadId: string }> = [];
+  for (const bot of deps.store.bots ?? []) {
+    for (const task of bot.tasks ?? []) {
+      if (isIncognitoExpired(task, now)) {
+        expired.push({ botId: bot.id, threadId: task.threadId });
+      }
+    }
+  }
+  const removed: string[] = [];
+  for (const entry of expired) {
+    if (expireIncognitoThread(deps, entry.botId, entry.threadId, now)) {
+      removed.push(entry.threadId);
+    }
+  }
+  return removed;
+}
+
+/** At process startup, purges every expired incognito thread AND every session-scoped incognito thread without an explicit expiresAt. */
+export function sweepIncognitoOnStartup(deps: IncognitoThreadPurgeDeps, now: number = Date.now()): string[] {
+  const victims: Array<{ botId: string; threadId: string }> = [];
+  for (const bot of deps.store.bots ?? []) {
+    for (const task of bot.tasks ?? []) {
+      if (isIncognitoTask(task) && (isIncognitoExpired(task, now) || task.incognito?.expiresAt === undefined)) {
+        victims.push({ botId: bot.id, threadId: task.threadId });
+      }
+    }
+  }
+  const removed: string[] = [];
+  for (const entry of victims) {
+    purgeThreadMessages(deps, entry.botId, entry.threadId);
+    deps.store.deleteTask?.(entry.botId, entry.threadId);
+    removed.push(entry.threadId);
+  }
+  return removed;
+}
+
+export function parseIncognitoBody(raw: unknown): { ok: true; value: IncognitoInput | undefined } | { ok: false; error: string } {
+  if (raw === undefined || raw === false || raw === null) return { ok: true, value: undefined };
+  if (raw === true) return { ok: true, value: {} };
+  const parsed = incognitoOptionsSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, error: "incognito must have an optional positive integer ttlMs and optional boolean localOnly" };
+  }
+  return { ok: true, value: parsed.data };
+}
+
 export interface ThreadRouteDeps {
   store: Pick<Store,
     | "activeLeaf" | "activePath" | "bot" | "botByThread" | "bots" | "groupByThread" | "groupTaskByThread" | "groups" | "messagesFor"
-    | "onChange" | "sections" | "taskByThread" | "tasks">;
+    | "onChange" | "sections" | "taskByThread" | "tasks"> & Partial<Pick<Store, "createTask" | "patchTask" | "deleteTask" | "messageDb" | "project">>;
+  messageDb?: { purgeThread(botId: string, threadId: string): number };
+  onIncognitoEnabled?(botId: string, threadId: string): void;
+  onIncognitoPurge?(botId: string, threadId: string): void;
   coordinator: Pick<Coordinator, "job" | "node" | "stopHandoff">;
   stopRefusal?(auth: RequestAuth, threadId: string): string | null;
   groupThreadIsWorking(groupId: string, threadId: string): boolean;
@@ -79,6 +163,7 @@ export interface ThreadRouteDeps {
   desktopMutationToken(): string | undefined;
   companionMutationToken(): string | undefined;
   cliOwnerToken(): string | undefined;
+  hostOwnerToken?(): string | undefined;
   defaultPage: number;
   pageSize(raw: string | null): number | null | undefined;
   messagePage(threadId: string, limit: number | undefined): MessagePage;
@@ -182,6 +267,7 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
     if (method === "GET" && path === "/api/bots") {
       if (backgroundWhileAsleep(path, req.headers)) return answerAsleep(res, json);
       try { groupUsageReader.refresh(); } catch { }
+      sweepExpiredIncognitoThreads(deps);
       const limit = pageSize(url.searchParams.get("messages"));
       if (limit === null) return json(res, 400, { error: "messages must be a non-negative whole number" });
       const tail = pageSize(url.searchParams.get("tail"));
@@ -221,6 +307,7 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
 
     m = path.match(/^\/api\/bots\/([\w-]+)$/);
     if (m && method === "GET") {
+      sweepExpiredIncognitoThreads(deps);
       const bot = store.bot(m[1]);
       if (!bot || !visible.bot(bot.id)) return json(res, 404, { error: NO_SUCH_BOT });
       const limit = pageSize(url.searchParams.get("messages"));
@@ -228,9 +315,76 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
       return json(res, 200, { bot: shownBot(bot, visible, limit) });
     }
 
+    m = path.match(/^\/api\/bots\/([\w-]+)\/threads$/);
+    if (m && method === "POST") {
+      const bot = store.bot(m[1]);
+      if (!bot || !visible.bot(bot.id)) return json(res, 404, { error: NO_SUCH_BOT });
+      if (!store.createTask) return PASS;
+      const body = await readBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "body must be a JSON object" });
+      if (body.projectId !== undefined && (typeof body.projectId !== "string" || (store.project && !store.project(bot.id, body.projectId)))) {
+        return json(res, 400, { error: "projectId must belong to this bot" });
+      }
+      const parsedIncognito = parseIncognitoBody(body.incognito);
+      if (!parsedIncognito.ok) return json(res, 400, { error: parsedIncognito.error });
+      const task = store.createTask(bot.id, typeof body.title === "string" ? body.title : undefined, body.select !== false,
+        typeof body.projectId === "string" ? body.projectId : undefined, undefined, undefined, undefined, undefined, undefined, parsedIncognito.value);
+      if (!task) return json(res, 500, { error: "couldn't create that thread" });
+      if (isIncognitoTask(task)) deps.onIncognitoEnabled?.(bot.id, task.threadId);
+      return json(res, 201, { bot: wireBot(store.bot(bot.id)!), task: toWireTask(task, bot.modelSelection) });
+    }
+
+    // Only handle /api/threads/:id here; /api/bots/:bot/tasks/:thread is owned exclusively by routes/tasks.ts.
+    m = path.match(/^\/api\/threads\/([\w-]+)$/);
+    const routeThreadId = m ? m[1]! : "";
+    const routeBot = m ? store.botByThread(routeThreadId) : undefined;
+    if (m && routeBot && (method === "PATCH" || method === "DELETE")) {
+      const task = store.taskByThread(routeBot.id, routeThreadId);
+      if (method === "DELETE") {
+        if (!isIncognitoTask(task)) return PASS;
+        purgeThreadMessages(deps, routeBot.id, routeThreadId);
+        store.deleteTask?.(routeBot.id, routeThreadId);
+        return json(res, 200, { ok: true });
+      }
+      const body = await readBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "body must be a JSON object" });
+      const allowed = new Set(["title", "incognito"]);
+      if (Object.keys(body).some((key) => !allowed.has(key))) {
+        return json(res, 400, { error: "unsupported thread setting" });
+      }
+      const patch: Parameters<NonNullable<typeof store.patchTask>>[2] = {};
+      if (body.title !== undefined) {
+        if (typeof body.title !== "string") return json(res, 400, { error: "title must be a string" });
+        patch.title = body.title;
+      }
+      let enablingIncognito = false;
+      if (body.incognito !== undefined) {
+        const parsed = parseIncognitoBody(body.incognito);
+        if (!parsed.ok) return json(res, 400, { error: parsed.error });
+        if (parsed.value === undefined) {
+          patch.incognito = undefined;
+        } else {
+          patch.incognito = parsed.value;
+          enablingIncognito = true;
+        }
+      }
+      const updated = store.patchTask ? store.patchTask(routeBot.id, routeThreadId, patch) : null;
+      if (!updated) return json(res, 404, { error: "no such thread" });
+      if (enablingIncognito && isIncognitoTask(updated)) {
+        deps.onIncognitoEnabled?.(routeBot.id, routeThreadId);
+      }
+      if (isIncognitoExpired(updated)) {
+        purgeThreadMessages(deps, routeBot.id, routeThreadId);
+        store.deleteTask?.(routeBot.id, routeThreadId);
+      }
+      return json(res, 200, { task: toWireTask(updated, routeBot.modelSelection), bot: wireBot(store.bot(routeBot.id) ?? routeBot) });
+    }
+
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages$/);
     if (m && method === "GET") {
       const threadId = m[1];
+      const owner = store.botByThread(threadId);
+      if (owner && expireIncognitoThread(deps, owner.id, threadId)) return json(res, 404, { error: "no such conversation" });
       if (!store.botByThread(threadId) && !store.groupByThread(threadId)) {
         return json(res, 404, { error: "no such conversation" });
       }
@@ -818,12 +972,19 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
     }
 
     if (method === "GET" && path === "/api/search") {
+      sweepExpiredIncognitoThreads(deps);
       const q = url.searchParams.get("q") ?? "";
       const rawLimit = url.searchParams.get("limit");
       const limit = rawLimit ? Math.min(Math.max(Number(rawLimit) || 0, 1), 100) : 40;
       const threadId = url.searchParams.get("threadId")?.trim() || undefined;
       if (threadId && ((!store.botByThread(threadId) && !store.groupByThread(threadId)) || !visible.thread(threadId))) {
         return json(res, 404, { error: "no such conversation" });
+      }
+      if (threadId) {
+        const bot = store.botByThread(threadId);
+        if (bot && isIncognitoTask(store.taskByThread(bot.id, threadId))) {
+          return json(res, 200, { hits: [] } satisfies SearchResponse);
+        }
       }
       const activePaths = new Map<string, Set<string>>();
       const onActivePath = (threadId: string, messageId: string) => {
@@ -841,13 +1002,20 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
       const current = resolveRequestAuth(req, {
         sessions, cookieName: SESSION_COOKIE, streamPath: "/api/events", url,
         loopbackMutationToken: desktopMutationToken, companionMutationToken,
-        features: { sharedComputers: lendingEnabled() }, loopbackTrust: LOOPBACK.trust, cliOwnerToken, trustLocalBrowser: LOOPBACK.localBrowsers,
+        features: { sharedComputers: lendingEnabled() }, loopbackTrust: LOOPBACK.trust, cliOwnerToken, hostOwnerToken: deps.hostOwnerToken?.(), trustLocalBrowser: LOOPBACK.localBrowsers,
       });
       if (!current.auth) return json(res, current.status, { error: current.error });
       const currentVisible = visibleTo(viewerFor(current.auth));
       if (threadId && !currentVisible.thread(threadId)) return json(res, 404, { error: "no such conversation" });
+      const now = Date.now();
       const hits = found
         .filter((hit) => currentVisible.thread(hit.threadId))
+        .filter((hit) => {
+          const bot = store.botByThread(hit.threadId);
+          if (!bot) return true;
+          const task = store.taskByThread(bot.id, hit.threadId);
+          return !isIncognitoTask(task) && !isIncognitoExpired(task, now);
+        })
         .slice(0, limit)
         .map((hit) => {
           const bot = store.botByThread(hit.threadId);
@@ -871,6 +1039,8 @@ export function createThreadRoutes(deps: ThreadRouteDeps): RouteHandler {
     m = path.match(/^\/api\/threads\/([\w-]+)\/export$/);
     if (m && method === "GET") {
       const threadId = m[1];
+      const owner = store.botByThread(threadId);
+      if (owner && expireIncognitoThread(deps, owner.id, threadId)) return json(res, 404, { error: "no such conversation" });
       const bot = store.botByThread(threadId);
       const group = bot ? undefined : store.groupByThread(threadId);
       if (!bot && !group) return json(res, 404, { error: "no such conversation" });

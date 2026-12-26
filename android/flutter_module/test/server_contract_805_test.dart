@@ -278,6 +278,517 @@ void main() {
     });
   });
 
+  group('bridge_contract validators unit coverage', () {
+    Matcher throwsBridgeError(String code, [String? field]) {
+      var matcher = isA<BridgeContractError>().having((e) => e.code, 'code', code);
+      if (field != null) {
+        matcher = matcher.having((e) => e.field, 'field', field);
+      }
+      return throwsA(matcher);
+    }
+
+    Map<String, Object?> validSend() => <String, Object?>{
+          'sendWorkspace': 'local',
+          'botId': 'bot-1',
+          'threadId': 'thread-1',
+          'sendId': '0123456789abcdef',
+          'text': 'hello',
+        };
+
+    test('BridgeContractError serializes code, message, and optional field', () {
+      const withField = BridgeContractError('bad_field', 'bad value', field: 'x');
+      expect(withField.toMap(), <String, Object?>{
+        'ok': false,
+        'code': 'bad_field',
+        'error': 'bad value',
+        'field': 'x',
+      });
+      expect(withField.toString(), 'BridgeContractError(bad_field, x: bad value)');
+      const noField = BridgeContractError('bad_target', 'missing target');
+      expect(noField.toMap().containsKey('field'), isFalse);
+      expect(noField.toString(), 'BridgeContractError(bad_target: missing target)');
+    });
+
+    test('validateChatThreadAction accepts valid actions and targets', () {
+      for (final action in <String>[
+        'rename', 'pin', 'archive', 'unarchive', 'delete', 'export'
+      ]) {
+        expect(
+            () => validateChatThreadAction(<String, Object?>{
+                  'action': action,
+                  'threadId': ' t1 ',
+                  'botId': 'bot-1',
+                  if (action == 'rename') 'title': 'New title',
+                  if (action == 'pin') 'pinned': true,
+                }),
+            returnsNormally,
+            reason: action);
+      }
+      expect(
+          () => validateChatThreadAction(<String, Object?>{
+                'action': 'fork',
+                'groupId': 'g1',
+                'threadId': 't1',
+                'messageId': 'm1',
+                'branchLeafId': 'm0',
+                'clientRequestId': 'req-1',
+              }),
+          returnsNormally);
+      expect(
+          () => validateChatThreadAction(<String, Object?>{
+                'action': 'fork',
+                'botId': 'bot-1',
+                'threadId': 't1',
+                'latest': true,
+              }),
+          returnsNormally);
+      expect(
+          () => validateChatThreadAction(<String, Object?>{
+                'action': 'fork',
+                'botId': 'bot-1',
+                'threadId': 't1',
+                'messageId': null,
+                'latest': true,
+                'title': null,
+                'pinned': null,
+              }),
+          returnsNormally);
+    });
+
+    test('validateChatThreadAction rejects malformed fields and targets', () {
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+            'botId': 'b1',
+            'extra': 1,
+          }), throwsBridgeError('unexpected_field', 'extra'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'bogus',
+            'threadId': 't1',
+            'botId': 'b1',
+          }), throwsBridgeError('invalid_action', 'action'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+            'botId': 'b1',
+            'latest': 'yes',
+          }), throwsBridgeError('invalid_field_type', 'latest'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'pin',
+            'threadId': 't1',
+            'botId': 'b1',
+            'pinned': 1,
+          }), throwsBridgeError('invalid_field_type', 'pinned'));
+      for (final key in <String>['messageId', 'branchLeafId', 'title', 'clientRequestId']) {
+        expect(() => validateChatThreadAction(<String, Object?>{
+              'action': 'rename',
+              'threadId': 't1',
+              'botId': 'b1',
+              key: 42,
+            }), throwsBridgeError('invalid_field_type', key), reason: key);
+      }
+      for (final key in <String>['messageId', 'branchLeafId', 'clientRequestId']) {
+        expect(() => validateChatThreadAction(<String, Object?>{
+              'action': 'rename',
+              'threadId': 't1',
+              'botId': 'b1',
+              key: '   ',
+            }), throwsBridgeError('invalid_field', key), reason: key);
+      }
+      for (final threadId in <Object?>[null, '', '   ', 123]) {
+        expect(() => validateChatThreadAction(<String, Object?>{
+              'action': 'delete',
+              'threadId': threadId,
+              'botId': 'b1',
+            }), throwsBridgeError('invalid_thread_id', 'threadId'));
+      }
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+            'botId': '   ',
+            'groupId': '',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+            'botId': 99,
+          }), throwsBridgeError('invalid_field_type', 'botId'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'delete',
+            'threadId': 't1',
+            'groupId': 99,
+          }), throwsBridgeError('invalid_field_type', 'groupId'));
+    });
+
+    test('validateChatThreadAction fork-specific guards catch ISS-02 shapes', () {
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+          }), returnsNormally);
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+            'latest': false,
+          }), throwsBridgeError('invalid_fork_target', 'messageId'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+            'latest': false,
+            'messageId': '',
+          }), throwsBridgeError('invalid_fork_target', 'messageId'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+            'latest': false,
+            'messageId': '   ',
+          }), throwsBridgeError('invalid_field', 'messageId'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+            'messageId': 't1',
+          }), throwsBridgeError('invalid_fork_target', 'messageId'));
+      expect(() => validateChatThreadAction(<String, Object?>{
+            'action': 'fork',
+            'botId': 'b1',
+            'threadId': 't1',
+            'messageId': 'm1',
+            'branchLeafId': 't1',
+          }), throwsBridgeError('invalid_fork_target', 'branchLeafId'));
+    });
+
+    test('buildForkThreadAction builds trimmed payloads and enforces validation', () {
+      final explicit = buildForkThreadAction(
+        botId: 'b1',
+        threadId: 't1',
+        messageId: '  m1  ',
+        branchLeafId: ' m0 ',
+        title: 'Branch',
+        clientRequestId: 'req-9',
+      );
+      expect(explicit['action'], 'fork');
+      expect(explicit['botId'], 'b1');
+      expect(explicit['groupId'], '');
+      expect(explicit['messageId'], 'm1');
+      expect(explicit['branchLeafId'], 'm0');
+      expect(explicit['title'], 'Branch');
+      expect(explicit['clientRequestId'], 'req-9');
+      expect(explicit.containsKey('latest'), isFalse);
+      expect(() => validateChatThreadAction(explicit), returnsNormally);
+
+      final fallback = buildForkThreadAction(botId: 'b1', threadId: 't1', messageId: '  ');
+      expect(fallback['latest'], isTrue);
+      expect(fallback.containsKey('messageId'), isFalse);
+
+      final latestFlag = buildForkThreadAction(
+          groupId: 'g1', threadId: 't2', latest: true, title: '  ', clientRequestId: '');
+      expect(latestFlag['latest'], isTrue);
+      expect(latestFlag.containsKey('title'), isFalse);
+      expect(latestFlag.containsKey('clientRequestId'), isFalse);
+
+      final defaultLatest = buildForkThreadAction(botId: 'b1', threadId: 't1');
+      expect(defaultLatest['latest'], isTrue);
+      expect(defaultLatest.containsKey('messageId'), isFalse);
+      expect(() => buildForkThreadAction(botId: 'b1', threadId: 't1', messageId: 't1'),
+          throwsBridgeError('invalid_fork_target', 'messageId'));
+    });
+
+    test('validateSendChatMessage happy paths including bot queue/steer and goal', () {
+      expect(() => validateSendChatMessage(validSend()), returnsNormally);
+      expect(
+          () => validateSendChatMessage(<String, Object?>{
+                ...validSend(),
+                'goal': true,
+                'replyToId': 'msg-1',
+              }),
+          returnsNormally);
+      expect(
+          () => validateSendChatMessage(<String, Object?>{
+                ...validSend(),
+                'botId': null,
+                'groupId': 'g1',
+              }),
+          returnsNormally);
+      expect(
+          () => validateSendChatMessage(<String, Object?>{
+                ...validSend(),
+                'followUp': 'queue',
+              }),
+          returnsNormally);
+      expect(
+          () => validateSendChatMessage(<String, Object?>{
+                ...validSend(),
+                'followUp': 'steer',
+              }),
+          returnsNormally);
+      expect(
+          () => validateSendChatMessage(<String, Object?>{
+                ...validSend(),
+                'followUp': null,
+              }),
+          returnsNormally);
+    });
+
+    test('validateSendChatMessage rejects invalid workspace, xor target, sendId, text', () {
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'sendWorkspace': 'cloud',
+          }), throwsBridgeError('invalid_workspace', 'sendWorkspace'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'sendWorkspace': null,
+          }), throwsBridgeError('invalid_workspace', 'sendWorkspace'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'groupId': 'g1',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'botId': '',
+            'groupId': '  ',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'botId': 7,
+          }), throwsBridgeError('invalid_field_type', 'botId'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'threadId': ' ',
+          }), throwsBridgeError('invalid_thread_id', 'threadId'));
+      for (final sendId in <Object?>['short', 'a' * 81, null, 12345]) {
+        expect(() => validateSendChatMessage(<String, Object?>{
+              ...validSend(),
+              'sendId': sendId,
+            }), throwsBridgeError('invalid_send_id', 'sendId'), reason: '$sendId');
+      }
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'sendId': 'a' * 16,
+          }), returnsNormally);
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'sendId': 'b' * 80,
+          }), returnsNormally);
+      for (final text in <Object?>['', '   ', null, 42]) {
+        expect(() => validateSendChatMessage(<String, Object?>{
+              ...validSend(),
+              'text': text,
+            }), throwsBridgeError('invalid_text', 'text'));
+      }
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'goal': 'yes',
+          }), throwsBridgeError('invalid_field_type', 'goal'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'replyToId': 12,
+          }), throwsBridgeError('invalid_field_type', 'replyToId'));
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'unknown': true,
+          }), throwsBridgeError('unexpected_field', 'unknown'));
+    });
+
+    test('validateSendChatMessage followUp restrictions', () {
+      for (final followUp in <Object?>['steer', 'queue', 123, 'other', '']) {
+        expect(() => validateSendChatMessage(<String, Object?>{
+              ...validSend(),
+              'botId': null,
+              'groupId': 'g1',
+              'followUp': followUp,
+            }), throwsBridgeError('invalid_follow_up', 'followUp'), reason: 'group $followUp');
+      }
+      for (final followUp in <Object?>[123, 'other', '']) {
+        expect(() => validateSendChatMessage(<String, Object?>{
+              ...validSend(),
+              'followUp': followUp,
+            }), throwsBridgeError('invalid_follow_up', 'followUp'), reason: '$followUp');
+      }
+      expect(() => validateSendChatMessage(<String, Object?>{
+            ...validSend(),
+            'goal': true,
+            'followUp': 'queue',
+          }), throwsBridgeError('invalid_follow_up', 'followUp'));
+    });
+
+    test('validateStopChat and validateSteerQueuedChatMessage guards', () {
+      expect(() => validateStopChat(<String, Object?>{
+            'botId': 'b1',
+            'threadId': 't1',
+          }), returnsNormally);
+      expect(() => validateStopChat(<String, Object?>{
+            'groupId': 'g1',
+            'threadId': 't1',
+          }), returnsNormally);
+      expect(() => validateStopChat(<String, Object?>{
+            'threadId': 't1',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateStopChat(<String, Object?>{
+            'botId': 'b1',
+            'threadId': ' ',
+          }), throwsBridgeError('invalid_thread_id', 'threadId'));
+      expect(() => validateStopChat(<String, Object?>{
+            'botId': 'b1',
+            'threadId': 't1',
+            'extra': true,
+          }), throwsBridgeError('unexpected_field', 'extra'));
+
+      final validSteer = <String, Object?>{
+        'sendWorkspace': 'local',
+        'groupId': 'g1',
+        'threadId': 't1',
+        'queueId': 'q1',
+      };
+      expect(() => validateSteerQueuedChatMessage(validSteer), returnsNormally);
+      expect(() => validateSteerQueuedChatMessage(<String, Object?>{
+            ...validSteer,
+            'sendWorkspace': 'cloud',
+          }), throwsBridgeError('invalid_target'));
+      expect(() => validateSteerQueuedChatMessage(<String, Object?>{
+            ...validSteer,
+            'botId': 'b1',
+          }), throwsBridgeError('invalid_target'));
+      for (final key in <String>['groupId', 'threadId', 'queueId']) {
+        expect(() => validateSteerQueuedChatMessage(<String, Object?>{
+              ...validSteer,
+              key: '',
+            }), throwsBridgeError('invalid_field', key), reason: key);
+        expect(() => validateSteerQueuedChatMessage(<String, Object?>{
+              ...validSteer,
+              key: 5,
+            }), throwsBridgeError('invalid_field', key), reason: key);
+      }
+      expect(() => validateSteerQueuedChatMessage(<String, Object?>{
+            ...validSteer,
+            'text': 'not allowed',
+          }), throwsBridgeError('unexpected_field', 'text'));
+    });
+
+    test('bridgeHttpPlan maps all supported methods and encodes path segments', () {
+      final deleteBot = bridgeHttpPlan('chatThreadAction', <String, Object?>{
+        'action': 'delete',
+        'botId': 'bot a',
+        'threadId': 't/1',
+      });
+      expect(deleteBot['method'], 'DELETE');
+      expect(deleteBot['path'], '/api/bots/bot%20a/tasks/t%2F1');
+      expect(deleteBot.containsKey('body'), isFalse);
+
+      final deleteGroup = bridgeHttpPlan('chatThreadAction', <String, Object?>{
+        'action': 'delete',
+        'groupId': 'g 1',
+        'threadId': 't1',
+      });
+      expect(deleteGroup['path'], '/api/groups/g%201/tasks/t1');
+
+      final forkLatest = bridgeHttpPlan('chatThreadAction', <String, Object?>{
+        'action': 'fork',
+        'groupId': 'g1',
+        'threadId': 't1',
+        'title': 'Fork title',
+      });
+      expect(forkLatest['method'], 'POST');
+      expect(forkLatest['path'], '/api/groups/g1/tasks/t1/forks');
+      expect(forkLatest['body'], <String, Object?>{
+        'latest': true,
+        'title': 'Fork title',
+      });
+
+      final forkMsg = bridgeHttpPlan('chatThreadAction', <String, Object?>{
+        'action': 'fork',
+        'botId': 'b1',
+        'threadId': 't1',
+        'messageId': 'm1',
+        'branchLeafId': 'm0',
+        'clientRequestId': 'c1',
+      });
+      expect(forkMsg['body'], <String, Object?>{
+        'messageId': 'm1',
+        'branchLeafId': 'm0',
+        'clientRequestId': 'c1',
+      });
+
+      expect(() => bridgeHttpPlan('chatThreadAction', <String, Object?>{
+            'action': 'rename',
+            'botId': 'b1',
+            'threadId': 't1',
+            'title': 'x',
+          }), throwsBridgeError('unsupported_http_plan'));
+
+      final sendGoal = bridgeHttpPlan('sendChatMessage', <String, Object?>{
+        ...validSend(),
+        'goal': true,
+        'replyToId': 'm9',
+      });
+      expect(sendGoal['method'], 'POST');
+      expect(sendGoal['path'], '/api/bots/bot-1/messages');
+      expect(sendGoal['body'], <String, Object?>{
+        'threadId': 'thread-1',
+        'text': 'hello',
+        'sendId': '0123456789abcdef',
+        'mode': 'goal',
+        'replyToId': 'm9',
+      });
+
+      final sendGroupSteer = bridgeHttpPlan('sendChatMessage', <String, Object?>{
+        ...validSend(),
+        'followUp': 'steer',
+      });
+      expect(sendGroupSteer['path'], '/api/bots/bot-1/messages');
+      final steerBody = sendGroupSteer['body'] as Map<String, Object?>;
+      expect(steerBody['mode'], 'chat');
+      expect(steerBody['followUp'], 'steer');
+
+      final sendGroup = bridgeHttpPlan('sendChatMessage', <String, Object?>{
+        ...validSend(),
+        'botId': null,
+        'groupId': 'g1',
+      });
+      expect(sendGroup['path'], '/api/groups/g1/messages');
+      expect((sendGroup['body'] as Map<String, Object?>).containsKey('followUp'), isFalse);
+
+      final stopBot = bridgeHttpPlan('stopChat', <String, Object?>{
+        'botId': 'b1',
+        'threadId': 't1',
+      });
+      expect(stopBot, <String, Object?>{
+        'method': 'POST',
+        'path': '/api/bots/b1/interrupt',
+        'body': <String, Object?>{'threadId': 't1'},
+      });
+      final stopGroup = bridgeHttpPlan('stopChat', <String, Object?>{
+        'groupId': 'g 2',
+        'threadId': 't2',
+      });
+      expect(stopGroup['path'], '/api/groups/g%202/interrupt');
+
+      final steerPlan = bridgeHttpPlan('steerQueuedChatMessage', <String, Object?>{
+        'sendWorkspace': 'local',
+        'groupId': 'g 1',
+        'threadId': 't1',
+        'queueId': 'q/2',
+      });
+      expect(steerPlan, <String, Object?>{
+        'method': 'POST',
+        'path': '/api/groups/g%201/queue/q%2F2/steer',
+        'body': <String, Object?>{'threadId': 't1'},
+      });
+
+      expect(() => bridgeHttpPlan('unknownMethod', <String, Object?>{}),
+          throwsBridgeError('unsupported_method'));
+      expect(() => bridgeHttpPlan('sendChatMessage', validSend()..['text'] = ''),
+          throwsBridgeError('invalid_text', 'text'));
+    });
+  });
+
   group('real local server contract (127.0.0.1 ephemeral port)', () {
     test('fork succeeds on settled branch and 801 ISS-02 replay is caught by server + validator', () async {
       final bot = await createBot('Contract Fork Bot');

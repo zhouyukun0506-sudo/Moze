@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- OmbUi component gallery (debug-only proof surface; excluded from Release builds). -->
+        <activity
+            android:name=".OmbUiGalleryActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|fontScale"
+            android:exported="true"
+            android:label="@string/settings_row_design_system"
+            android:theme="@style/Theme.OpenMausBot"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>

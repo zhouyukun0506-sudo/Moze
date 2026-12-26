@@ -7,7 +7,7 @@ import { z } from "zod";
 import { loginPlace } from "../shared/logins.ts";
 import { addHeldSecretScrubber, redactSecretsInText } from "../shared/redact.ts";
 import { decryptBrowserState, encryptBrowserState } from "./browser-sites.ts";
-import { HeldSecrets, LOGINS_FILE, LOGINS_KEY_FILE, MEMBER_SECRETS_FILE, TEAM_READER, VaultStore, secretForms } from "./vault-store.ts";
+import { HeldSecrets, LOGINS_FILE, LOGINS_KEY_FILE, MEMBER_SECRETS_FILE, TEAM_READER, VaultLockedError, VaultStore, secretForms } from "./vault-store.ts";
 import { parseTotpKey } from "./totp.ts";
 import { VAULT_VALUE_MAX_BYTES } from "./vault/value-limits.ts";
 
@@ -473,5 +473,81 @@ describe("a pasted GitHub token", () => {
     expect(again.githubToken("owner")?.token).toBe(token);
     again.setGithubToken("owner", null);
     expect(new VaultStore({ dataDir: dir }).githubToken("owner")).toBeNull();
+  });
+});
+
+describe("P0-01 vault lock on missing/mismatched master key", () => {
+  it("locks main and member vaults instead of overwriting or creating a fallback logins-key", () => {
+    const key = "11".repeat(32);
+    const member = `p_${"b".repeat(22)}`;
+    const primary = new VaultStore({ dataDir: dir, masterKeyHex: key });
+    const saved = primary.create({ ...at("example.com"), username: "owner", password: "secret-a-value", source: "settings", bots: "all" });
+    primary.saveSecret({ name: "MEMBER_KEY", value: "member-secret-value", source: "settings", bots: "all", person: member });
+
+    const mainFile = join(dir, LOGINS_FILE);
+    const memberFile = join(dir, MEMBER_SECRETS_FILE);
+    const origMainBytes = readFileSync(mainFile);
+    const origMemberBytes = readFileSync(memberFile);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const noKey = new VaultStore({ dataDir: dir });
+      expect(noKey.list()).toEqual([]);
+      expect(noKey.isLocked()).toBe(true);
+      expect(() => noKey.create({ ...at("other.com"), username: "bob", password: "secret-b-value", source: "settings", bots: "all" })).toThrow(VaultLockedError);
+      expect(() => noKey.saveSecret({ name: "NEW_KEY", value: "member-new", source: "settings", bots: "all", person: member })).toThrow(VaultLockedError);
+      expect(readdirSync(dir)).not.toContain(LOGINS_KEY_FILE);
+      expect(readFileSync(mainFile).equals(origMainBytes)).toBe(true);
+      expect(readFileSync(memberFile).equals(origMemberBytes)).toBe(true);
+
+      // Recovery with original master key restores A and member secret intact.
+      expect(noKey.unlock(key)).toBe(true);
+      expect(noKey.isLocked()).toBe(false);
+      expect(noKey.get(saved.id)?.password).toBe("secret-a-value");
+      expect(noKey.listSecrets({ person: member, team: false }).map((s) => s.name)).toEqual(["MEMBER_KEY"]);
+      expect(readdirSync(dir)).not.toContain(LOGINS_KEY_FILE);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("blocks plaintext logins-key creation on empty directory when OMB_VAULT_REQUIRE_MASTER_KEY=1", () => {
+    const emptyDir = mkdtempSync(join(tmpdir(), "omb-empty-require-"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const prevRequire = process.env.OMB_VAULT_REQUIRE_MASTER_KEY;
+    const prevKey = process.env.OMB_VAULT_KEY_HEX;
+    try {
+      process.env.OMB_VAULT_REQUIRE_MASTER_KEY = "1";
+      delete process.env.OMB_VAULT_KEY_HEX;
+      const missingKey = new VaultStore({ dataDir: emptyDir });
+      expect(missingKey.isLocked()).toBe(true);
+      expect(() => missingKey.saveSecret({ name: "synthetic", value: "no-real-value", source: "settings", bots: "all" })).toThrow(VaultLockedError);
+      expect(() => missingKey.create({ ...at("example.com"), username: "u", password: "no-real-value", source: "settings", bots: "all" })).toThrow(VaultLockedError);
+      expect(readdirSync(emptyDir)).toEqual([]);
+
+      process.env.OMB_VAULT_KEY_HEX = "not-hex";
+      const malformed = new VaultStore({ dataDir: emptyDir });
+      expect(process.env.OMB_VAULT_KEY_HEX).toBeUndefined();
+      expect(malformed.isLocked()).toBe(true);
+      expect(() => malformed.saveSecret({ name: "synthetic", value: "no-real-value", source: "settings", bots: "all" })).toThrow(VaultLockedError);
+      expect(readdirSync(emptyDir)).toEqual([]);
+
+      const validKey = "aa".repeat(32);
+      expect(malformed.unlock(validKey)).toBe(true);
+      expect(malformed.isLocked()).toBe(false);
+      malformed.saveSecret({ name: "synthetic", value: "no-real-value", source: "settings", bots: "all" });
+      expect(readdirSync(emptyDir)).toEqual([LOGINS_FILE]);
+      expect(readdirSync(emptyDir)).not.toContain(LOGINS_KEY_FILE);
+
+      const reopened = new VaultStore({ dataDir: emptyDir, masterKeyHex: validKey });
+      expect(reopened.listSecrets(TEAM_READER).map((s) => s.name)).toEqual(["synthetic"]);
+    } finally {
+      if (prevRequire === undefined) delete process.env.OMB_VAULT_REQUIRE_MASTER_KEY;
+      else process.env.OMB_VAULT_REQUIRE_MASTER_KEY = prevRequire;
+      if (prevKey === undefined) delete process.env.OMB_VAULT_KEY_HEX;
+      else process.env.OMB_VAULT_KEY_HEX = prevKey;
+      warn.mockRestore();
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
   });
 });

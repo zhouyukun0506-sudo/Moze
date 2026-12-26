@@ -244,6 +244,7 @@ describe("ContinueReceiptLedger (item 23)", () => {
     expect(ledger.reliable).toBe(true);
     const first = await ledger.run({ continueId: id("a"), threadId: "th", sourceTurnId: "t1", requestMessageId: "u1", start });
     expect(first.status).toBe("started");
+    if (first.status !== "started") throw new Error("expected started");
     expect(first.receipt.turnId).toBe("turn-1");
     const replay = await ledger.run({ continueId: id("a"), threadId: "th", sourceTurnId: "t1", requestMessageId: "u1", start });
     expect(replay.status).toBe("replayed");

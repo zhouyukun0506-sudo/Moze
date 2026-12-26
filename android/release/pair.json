@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "version": "0.8.5",
-  "build": 805,
+  "version": "1.0.0",
+  "build": 1000,
   "previousLocalPair": {
-    "version": "0.8.4",
-    "build": 804
+    "version": "0.8.5",
+    "build": 805
   },
   "previousAndroidHotfix": {
     "version": "0.4.1",
@@ -12,5 +12,5 @@
     "apkSha256": "5f4561962d86a0f511708da851e1df7a447267a851642074cfae43ae84f1f547"
   },
   "runtimeLock": "community-runtime-lock.json",
-  "companionOverlay": "companion-overlay-805.json"
+  "companionOverlay": "companion-overlay-1000.json"
 }

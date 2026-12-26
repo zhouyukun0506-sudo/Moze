@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openmausbot_flutter/core/build_identity.dart';
+import 'package:openmausbot_flutter/bridge/bridge_contract.dart';
 import 'package:openmausbot_flutter/core/storage_upgrade_080.dart';
 import 'package:openmausbot_flutter/features/actions/connection_health_080.dart';
 import 'package:openmausbot_flutter/features/actions/model_budget_080.dart';
@@ -11,6 +12,106 @@ import 'package:openmausbot_flutter/main.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('first call with perTaskUsd 0.01, estimate 0.05 and todaySpend 0.0 is blocked', () {
+    const policy = MozeModelBudgetPolicy(perTaskUsd: 0.01, dailyUsd: 10.0);
+    final gate = evaluateMozeBudgetGate(
+      task: const MozeTaskCostSummary(
+        taskId: 'thread-first',
+        modelCalls: 0,
+        toolCalls: 0,
+        toolDurationMs: 0,
+        retries: 0,
+        cachedTokens: 0,
+        knownBillUsd: 0.0,
+        estimatedCostUsd: 0.0,
+        unknownCostCount: 0,
+      ),
+      todayKnownPlusEstimatedUsd: 0.0,
+      nextCallEstimatedUsd: 0.05,
+      policy: policy,
+    );
+    expect(gate.canRun, isFalse);
+    expect(gate.reason, isNotEmpty);
+  });
+
+  test('consecutive calls accumulate task spend and block the second call when exceeding perTaskUsd', () {
+    const policy = MozeModelBudgetPolicy(perTaskUsd: 0.08, dailyUsd: 10.0);
+    final first = evaluateMozeBudgetGate(
+      task: const MozeTaskCostSummary(
+        taskId: 'thread-cum',
+        modelCalls: 0,
+        toolCalls: 0,
+        toolDurationMs: 0,
+        retries: 0,
+        cachedTokens: 0,
+        knownBillUsd: 0.0,
+        estimatedCostUsd: 0.0,
+        unknownCostCount: 0,
+      ),
+      todayKnownPlusEstimatedUsd: 0.0,
+      nextCallEstimatedUsd: 0.05,
+      policy: policy,
+    );
+    expect(first.canRun, isTrue);
+
+    final second = evaluateMozeBudgetGate(
+      task: const MozeTaskCostSummary(
+        taskId: 'thread-cum',
+        modelCalls: 1,
+        toolCalls: 0,
+        toolDurationMs: 0,
+        retries: 0,
+        cachedTokens: 0,
+        knownBillUsd: 0.05,
+        estimatedCostUsd: 0.0,
+        unknownCostCount: 0,
+      ),
+      todayKnownPlusEstimatedUsd: 0.05,
+      nextCallEstimatedUsd: 0.05,
+      policy: policy,
+    );
+    expect(second.canRun, isFalse);
+  });
+
+  test('bridge contract accepts valid incognito action and rejects group chat or invalid TTL', () {
+    expect(
+      () => validateChatThreadAction({
+        'action': 'incognito',
+        'botId': 'bot-1',
+        'threadId': 'thr-1',
+        'incognito': {'ttlMs': 60000, 'localOnly': true},
+      }),
+      returnsNormally,
+    );
+    expect(
+      () => validateChatThreadAction({
+        'action': 'incognito',
+        'botId': 'bot-1',
+        'threadId': 'thr-1',
+        'incognito': null,
+      }),
+      returnsNormally,
+    );
+    expect(
+      () => validateChatThreadAction({
+        'action': 'incognito',
+        'groupId': 'grp-1',
+        'threadId': 'thr-1',
+        'incognito': true,
+      }),
+      throwsA(isA<BridgeContractError>()),
+    );
+    expect(
+      () => validateChatThreadAction({
+        'action': 'incognito',
+        'botId': 'bot-1',
+        'threadId': 'thr-1',
+        'incognito': {'ttlMs': -1},
+      }),
+      throwsA(isA<BridgeContractError>()),
+    );
+  });
 
   test('task cost summary separates known bill, estimate and unknown; budget gate pauses with existing result; retry never switches paid model silently', () {
     final summary = summarizeMozeTaskCosts([
@@ -38,7 +139,7 @@ void main() {
     expect(gate.canRun, isFalse);
     expect(gate.action, 'deliver_existing_and_pause');
 
-    // Retry when candidate fallback is a paid external model -> save draft & pause, keep original model.
+    // Retry when candidate fallback is a paid external model and switch is NOT allowed -> save draft & pause.
     final retry = mozeRetryModelDecision(
       originalModel: 'local-default', candidateFallbackModel: 'paid-external-pro',
       fallbackIsPaidOrExternal: true, policy: policy,
@@ -46,6 +147,16 @@ void main() {
     expect(retry.useFallback, isFalse);
     expect(retry.modelToUse, 'local-default');
     expect(retry.status, 'save_draft_and_pause');
+
+    // When user explicitly permits paid/external retry switch -> allow fallback model.
+    const permissive = MozeModelBudgetPolicy(perTaskUsd: 1.0, dailyUsd: 2.0, allowPaidOrExternalRetrySwitch: true);
+    final allowedRetry = mozeRetryModelDecision(
+      originalModel: 'local-default', candidateFallbackModel: 'paid-external-pro',
+      fallbackIsPaidOrExternal: true, policy: permissive,
+    );
+    expect(allowedRetry.useFallback, isTrue);
+    expect(allowedRetry.modelToUse, 'paid-external-pro');
+    expect(allowedRetry.status, 'retry');
 
     // Same-model retry is allowed without switching receiver.
     final sameRetry = mozeRetryModelDecision(
@@ -72,6 +183,11 @@ void main() {
     expect(denied.authState, 'denied');
     expect(denied.fixEntry, isNotEmpty);
     expect(denied.lastSuccessAtMs, isNull);
+
+    final gmail = await runMozeReadOnlyConnectionCheck('gmail', probe: fakeProbe, nowMs: 10002);
+    expect(gmail.authState, 'authorized');
+    expect(gmail.accountScope, contains('work@gmail.com'));
+    expect(gmail.lastSuccessAtMs, 10002);
   });
 
   test('storage cleaning preview protects backups/materials and upgrade check enforces channel/signature/backup/identity', () {
@@ -182,6 +298,24 @@ class _RecordingProbe implements MozeConnectionReadProbe {
               'password': 'should-never-appear',
             },
           ],
+        },
+      };
+    }
+    if (service == 'gmail') {
+      return {
+        'ok': true,
+        'data': {
+          'configured': true,
+          'services': {
+            'gmail': {
+              'connected': true,
+              'pending': false,
+              'status': 'ACTIVE',
+              'accounts': [
+                {'id': 'acc-1', 'status': 'ACTIVE', 'alias': 'work@gmail.com'},
+              ],
+            },
+          },
         },
       };
     }

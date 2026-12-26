@@ -12,6 +12,7 @@ import 'personal_tools_080.dart';
 import 'privacy_exclusions_080.dart';
 import 'v070_assistant_center.dart';
 import 'v070_ui_common.dart';
+import '../../core/moze_bridge.dart';
 import '../../core/moze_diagnostics_log.dart';
 
 class MozePersonalToolsPage extends StatefulWidget {
@@ -351,12 +352,20 @@ class _MozePersonalToolsPageState extends State<MozePersonalToolsPage> {
               child: const Text('下一步'),
             ),
             FilledButton.tonal(
-              onPressed: () => _reviewStudy(item, true),
-              child: const Text('答对了'),
+              onPressed: () => _reviewStudyGrade(item, MozeFsrsGrade.good),
+              child: const Text('记住'),
             ),
             OutlinedButton(
-              onPressed: () => _reviewStudy(item, false),
-              child: const Text('还错了'),
+              onPressed: () => _reviewStudyGrade(item, MozeFsrsGrade.again),
+              child: const Text('重来'),
+            ),
+            OutlinedButton(
+              onPressed: () => _reviewStudyGrade(item, MozeFsrsGrade.hard),
+              child: const Text('困难'),
+            ),
+            OutlinedButton(
+              onPressed: () => _reviewStudyGrade(item, MozeFsrsGrade.easy),
+              child: const Text('轻松'),
             ),
           ]),
           const Divider(height: 16),
@@ -396,9 +405,9 @@ class _MozePersonalToolsPageState extends State<MozePersonalToolsPage> {
     }
   }
 
-  Future<void> _reviewStudy(MozeStudyReviewItem item, bool correct) {
-    final updated = mozeRecordReviewResult(item,
-        correct: correct, nowMs: DateTime.now().millisecondsSinceEpoch);
+  Future<void> _reviewStudyGrade(MozeStudyReviewItem item, MozeFsrsGrade grade) {
+    final updated = mozeScheduleFsrsReview(item,
+        grade: grade, nowMs: DateTime.now().millisecondsSinceEpoch);
     return _updateStudyItem(updated);
   }
 
@@ -627,41 +636,115 @@ class _MozePersonalToolsPageState extends State<MozePersonalToolsPage> {
         .toList();
     final buffer = StringBuffer();
 
-    for (var stage = 1; stage <= 3; stage++) {
-      if (_leases.isRunStopped(runId) || !_leases.canDispatch(runId)) {
-        await _finishStoppedRun(runId);
-        return;
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 150));
+    // Check stop/lease validity before optional native runtime dispatch.
+    if (_leases.isRunStopped(runId) || !_leases.canDispatch(runId)) {
+      await _finishStoppedRun(runId);
+      return;
+    }
+    var serverCoordinated = false;
+    var serverStatus = '';
+    var effectiveRunId = runId;
+    var remoteError = '';
+    List<Object?> remoteSubtasks = const [];
+    try {
+      final remoteRes = await mozeFrontendChannel
+          .invokeMapMethod<String, Object?>('runRuntimeCoordination', {
+            'action': 'coordinate',
+            'runId': runId,
+            'objectId': objectId,
+            'writerRoleId': _writerRoleId,
+            'request': _coordRequest.text.trim(),
+          })
+          .timeout(const Duration(seconds: 6));
+      if (!mounted) return;
       if (_leases.isRunStopped(runId)) {
         await _finishStoppedRun(runId);
         return;
       }
-      if (!mounted) return;
-      setState(() => _coordRunStatus = '已完成阶段 $stage/3（仅由 $_writerRoleId 写入）');
+      if (remoteRes != null &&
+          remoteRes['ok'] == true &&
+          remoteRes['runId'] is String &&
+          '${remoteRes['runId']}'.isNotEmpty) {
+        serverCoordinated = true;
+        effectiveRunId = '${remoteRes['runId']}';
+        serverStatus = '${remoteRes['status'] ?? 'accepted'}';
+        if (remoteRes['subtasks'] is List) {
+          remoteSubtasks = List<Object?>.from(remoteRes['subtasks'] as List);
+        }
+        if (remoteRes['summary'] is String) {
+          buffer
+            ..clear()
+            ..writeln('${remoteRes['summary']}');
+        }
+        // Poll coordinateStatus until the real backend lifecycle settles.
+        for (var i = 0;
+            i < 10 &&
+                (serverStatus == 'accepted' || serverStatus == 'running') &&
+                !_leases.isRunStopped(runId);
+            i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          if (!mounted) return;
+          final polled = await mozeFrontendChannel
+              .invokeMapMethod<String, Object?>('runRuntimeCoordination', {
+                'action': 'coordinateStatus',
+                'runId': effectiveRunId,
+              })
+              .timeout(const Duration(seconds: 4));
+          if (polled != null && polled['status'] is String) {
+            serverStatus = '${polled['status']}';
+            if (polled['subtasks'] is List) {
+              remoteSubtasks = List<Object?>.from(polled['subtasks'] as List);
+            }
+            if (polled['summary'] is String) {
+              buffer
+                ..clear()
+                ..writeln('${polled['summary']}');
+            }
+          } else {
+            break;
+          }
+        }
+      } else if (remoteRes != null && remoteRes['error'] is String) {
+        remoteError = '${remoteRes['error']}';
+      } else {
+        remoteError = '协作服务未返回有效运行 ID';
+      }
+    } on MissingPluginException {
+      remoteError = '当前环境未挂载宿主协作通道';
+    } on PlatformException catch (e) {
+      remoteError = e.message ?? e.code;
+    } on TimeoutException {
+      remoteError = '协作服务响应超时';
     }
 
-    final distinctSources =
-        matched.map((m) => '${m['source']}').toSet().toList();
-    buffer.writeln('## 目标：${_coordRequest.text.trim()}');
-    buffer.writeln('目标对象：$objectId · 唯一执行者：$_writerRoleId（其他助理仅只读建议）');
-    buffer.writeln(
-        '已汇总 ${matched.length} 条授权资料，来自 ${distinctSources.length} 个不同来源。');
-    for (final m in matched.take(6)) {
+    if (buffer.isEmpty) {
+      final distinctSources =
+          matched.map((m) => '${m['source']}').toSet().toList();
+      buffer.writeln('## 目标：${_coordRequest.text.trim()}');
+      buffer.writeln('目标对象：$objectId · 唯一执行者：$_writerRoleId（其他助理仅只读建议）');
       buffer.writeln(
-          '- ${m['title']}（${m['source']}）：${'${m['content']}'.replaceAll('\n', ' ').substring(0, ('${m['content']}').length.clamp(0, 80))}');
+          '已汇总 ${matched.length} 条授权资料，来自 ${distinctSources.length} 个不同来源。');
+      for (final m in matched.take(6)) {
+        buffer.writeln(
+            '- ${m['title']}（${m['source']}）：${'${m['content']}'.replaceAll('\n', ' ').substring(0, ('${m['content']}').length.clamp(0, 80))}');
+      }
+      buffer.writeln(
+          '分歧与版本提示：${distinctSources.length > 1 ? '存在多个不同来源，结论差异已并列保留，未自动合并覆盖。' : '来源单一，无跨来源分歧对比。'}');
+      buffer.writeln('未完成项（需用户确认，未自动执行）：外发消息、修改远端文件、付费模型续写。');
     }
-    buffer.writeln(
-        '分歧与版本提示：${distinctSources.length > 1 ? '存在多个不同来源，结论差异已并列保留，未自动合并覆盖。' : '来源单一，无跨来源分歧对比。'}');
-    buffer.writeln('未完成项（需用户确认，未自动执行）：外发消息、修改远端文件、付费模型续写。');
 
     _leases.releaseObject(objectId);
     await _writeState(_leaseKey, _leases.toJson());
+    final resolvedStatus = serverCoordinated
+        ? (serverStatus.isEmpty ? 'accepted' : serverStatus)
+        : 'fallback_local_draft';
     final runRecord = {
-      'id': runId,
+      'id': effectiveRunId,
       'objectId': objectId,
       'writer': _writerRoleId,
-      'status': 'completed_local_draft',
+      'status': resolvedStatus,
+      if (remoteSubtasks.isNotEmpty) 'subtasks': remoteSubtasks,
+      if (!serverCoordinated && remoteError.isNotEmpty) 'error': remoteError,
       'atMs': DateTime.now().millisecondsSinceEpoch,
       'result': buffer.toString(),
     };
@@ -676,13 +759,29 @@ class _MozePersonalToolsPageState extends State<MozePersonalToolsPage> {
     setState(() {
       _coordBusy = false;
       _activeRunId = null;
-      _coordRunStatus = '已完成本地汇总并释放执行锁（未自动外发、未调用模型）';
+      _coordRunStatus = serverCoordinated
+          ? '后端协作状态：$resolvedStatus（运行 ID：$effectiveRunId，${remoteSubtasks.length} 个子任务状态，未自动外发、未调用外部付费模型）'
+          : '协作服务未启动（${remoteError.isEmpty ? '不可用' : remoteError}），仅保留本地草稿（未调用模型）';
       _coordResultText = buffer.toString();
     });
   }
 
   Future<void> _finishStoppedRun(String runId) async {
     _leases.stopRun(runId);
+    try {
+      await mozeFrontendChannel
+          .invokeMapMethod<String, Object?>('runRuntimeCoordination', {
+            'action': 'coordinateCancel',
+            'runId': runId,
+          })
+          .timeout(const Duration(seconds: 4));
+    } on MissingPluginException {
+      // Pure widget tests run without host channel.
+    } on PlatformException {
+      // Best-effort remote cancellation; local lease is still released below.
+    } on TimeoutException {
+      // Bounded cancellation.
+    }
     await _writeState(_leaseKey, _leases.toJson());
     final prev = await _readState(_runKey);
     final list = [

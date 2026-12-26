@@ -21,6 +21,7 @@ import 'v070_ui_common.dart';
 import '../v083/action_draft_model_803.dart';
 import '../v083/action_draft_session_803.dart';
 import '../v083/action_draft_store_803.dart';
+import '../../app/moze_error_boundary.dart';
 
 /// In-place list used by Inbox and the attention center. It shows only real
 /// local/shared source items for one workspace, opens the originating screen,
@@ -429,7 +430,9 @@ class _MozeV070NowIslandState extends State<MozeV070NowIsland> {
   String? _error;
   TimeFitPauseRecord? _lastPaused;
   ActionDraft? _actionResumeDraft;
-  String get _islandId => 'now:${widget.workspaceScope}';
+  String _islandIdFor(String scope) =>
+      'now:$scope:${widget.embedded ? 'home' : 'chat'}';
+  String get _islandId => _islandIdFor(widget.workspaceScope);
   bool get _expanded => _islands.isActive(_islandId);
 
   @override
@@ -627,7 +630,7 @@ class _MozeV070NowIslandState extends State<MozeV070NowIsland> {
         ? '继续：${d.title} · 第 ${d.currentStepIndex + 1}/${d.stepCount} 步'
         : '${d.title} · ${actionDraftResumeBlockLabel(block)}';
     Future<void> openSession() async {
-      await Navigator.of(context).push(MaterialPageRoute<void>(
+      await Navigator.of(context).push(MozePageRoute<void>(
         builder: (_) => ActionDraftSessionPage(
           draftId: d.draftId,
           store: ActionDraftStore.shared,
@@ -719,8 +722,10 @@ class _MozeV070NowIslandState extends State<MozeV070NowIsland> {
   @override
   void didUpdateWidget(covariant MozeV070NowIsland oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.workspaceScope != widget.workspaceScope) {
-      _islands.unregister('now:${oldWidget.workspaceScope}');
+    if (oldWidget.workspaceScope != widget.workspaceScope ||
+        oldWidget.embedded != widget.embedded) {
+      _islands.unregister(
+          'now:${oldWidget.workspaceScope}:${oldWidget.embedded ? 'home' : 'chat'}');
       _islands.register(_islandId);
       _error = null;
       _showFocusDetails = false;
@@ -879,7 +884,7 @@ class _MozeV070NowIslandState extends State<MozeV070NowIsland> {
     _islands.close(_islandId);
     if (c.sourceKind == 'todo') {
       await Navigator.of(context).push<String>(
-        MaterialPageRoute<String>(
+        MozePageRoute<String>(
           builder: (_) => TimeFitWorkSessionPage(
             candidate: c,
             workspaceScope: widget.workspaceScope,
@@ -887,7 +892,7 @@ class _MozeV070NowIslandState extends State<MozeV070NowIsland> {
             onCompleteCandidate: (cand) =>
                 _store.completeTodo(widget.workspaceScope, cand.id),
             onOpenSource: (pageContext) {
-              unawaited(Navigator.of(pageContext).push(MaterialPageRoute<void>(
+              unawaited(Navigator.of(pageContext).push(MozePageRoute<void>(
                 builder: (_) => MozeV070SchedulePage(
                   workspaceScope: widget.workspaceScope,
                   focusTodoId: c.id,

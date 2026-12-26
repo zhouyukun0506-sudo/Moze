@@ -13,8 +13,51 @@ import { MozeNotices } from "./moze-notices.ts";
 import { ownerOrAdmin } from "./request-auth.ts";
 import { redactSecretsInText, scrubHeldSecrets } from "./redact.ts";
 import { PASS, type RouteHandler } from "./routes/table.ts";
+import { sharedProjectFolder } from "./bot-cwd.ts";
 import type { Store, Message, TaskRecord } from "./store.ts";
 import type { CouncilTextRunner, SuperBrainConfig } from "./super-brain/council.ts";
+
+export interface CoordinateWorktreeInfo {
+  repoRoot: string;
+  worktreePath: string;
+  branch: string;
+  baseCommit: string;
+}
+
+export interface CoordinateSubtaskResult {
+  ok: boolean;
+  botId: string;
+  botName: string;
+  threadId: string;
+  turnId?: string;
+  requestMessageId?: string;
+  replyMessageId?: string;
+  output: string;
+  error?: string;
+  worktree?: CoordinateWorktreeInfo;
+}
+
+export interface CoordinateBotExecutor {
+  runSubtask(input: {
+    runId: string;
+    role: "writer" | "reviewer";
+    botId: string;
+    prompt: string;
+    repoCwd?: string;
+    readOnly: boolean;
+    signal: AbortSignal;
+  }): Promise<CoordinateSubtaskResult>;
+  stopThread?(botId: string, threadId: string, reason: string): Promise<void>;
+  inspectWorktree?(repoRoot: string, worktreePath: string, baseCommit: string): Promise<unknown>;
+  mergeWorktree?(opts: {
+    repoRoot: string;
+    worktreePath: string;
+    branch: string;
+    commitMessage?: string;
+    strategy?: "no-ff" | "squash";
+  }): Promise<unknown>;
+  discardWorktree?(opts: { repoRoot: string; worktreePath: string; branch: string }): Promise<void>;
+}
 
 const id = z.string().regex(/^[\w-]{1,160}$/);
 const scope = { botId: id, projectId: id.optional() };
@@ -90,6 +133,38 @@ const action = z.discriminatedUnion("action", [
   z.object({ action: z.literal("move"), ...scope, threadId: id, from: id.optional() }).strict(),
   historyRequest,
   z.object({ action: z.literal("newChat"), botId: id, projectId: id }).strict(),
+  z.object({
+    action: z.literal("coordinate"),
+    request: z.string().trim().min(1).max(4000),
+    objectId: z.string().trim().min(1).max(200),
+    writerRoleId: z.string().trim().min(1).max(120),
+    writerBotId: id.optional(),
+    reviewerBotId: id.optional(),
+    repoCwd: z.string().trim().min(1).max(1024).optional(),
+    runId: z.string().trim().min(1).max(128).optional(),
+  }).strict(),
+  z.object({
+    action: z.literal("coordinateStatus"),
+    runId: z.string().trim().min(1).max(128),
+  }).strict(),
+  z.object({
+    action: z.literal("coordinateCancel"),
+    runId: z.string().trim().min(1).max(128),
+  }).strict(),
+  z.object({
+    action: z.literal("worktreeInspect"),
+    runId: z.string().trim().min(1).max(128),
+  }).strict(),
+  z.object({
+    action: z.literal("worktreeMerge"),
+    runId: z.string().trim().min(1).max(128),
+    strategy: z.enum(["no-ff", "squash"]).optional(),
+    commitMessage: z.string().trim().min(1).max(240).optional(),
+  }).strict(),
+  z.object({
+    action: z.literal("worktreeDiscard"),
+    runId: z.string().trim().min(1).max(128),
+  }).strict(),
 ]);
 function clean(value: string) {
   return redactSecretsInText(scrubHeldSecrets(value));
@@ -156,16 +231,51 @@ export class MozeWorkbench {
   private readonly projectionKey: Buffer;
   private readonly outboxFile: string;
   private readonly artifactProbe?: ArtifactProbe;
+  private readonly coordinateExecutor?: CoordinateBotExecutor;
   private readonly retryLedger: RunRetryLedger;
+  private readonly coordinationRuns = new Map<string, {
+    ok: true;
+    runId: string;
+    objectId: string;
+    writerRoleId: string;
+    request: string;
+    executionMode: "real_bots" | "local_draft";
+    status: "accepted" | "running" | "completed" | "completed_local_draft" | "failed" | "cancelled";
+    subtasks: Array<{
+      id: string;
+      roleId: string;
+      mode: string;
+      status: string;
+      updatedAt: number;
+      botId?: string;
+      botName?: string;
+      threadId?: string;
+      turnId?: string;
+      requestMessageId?: string;
+      replyMessageId?: string;
+      output?: string;
+      error?: string;
+      worktree?: CoordinateWorktreeInfo;
+    }>;
+    worktree?: CoordinateWorktreeInfo;
+    summary: string;
+    error?: string;
+    createdAt: number;
+    updatedAt: number;
+    completedAt?: number;
+  }>();
+  private readonly coordinationLocks = new Map<string, string>();
+  private readonly coordinationControllers = new Map<string, AbortController>();
   private flushing: Promise<void> | null = null;
   constructor(directory: string, liveTurn: (threadId: string) => string | undefined = () => undefined, boards?: MozeBoards,
-    options: { artifactProbe?: ArtifactProbe } = {}) {
+    options: { artifactProbe?: ArtifactProbe; coordinateExecutor?: CoordinateBotExecutor } = {}) {
     this.projectionKey = createHmac("sha256", projectionSalt).update(directory).digest();
     this.drafts = new DraftHandoff(directory, boards);
     this.liveTurn = liveTurn;
     this.file = join(directory, "moze-workbench.json");
     this.outboxFile = join(directory, "moze-workbench.notify-outbox.json");
     this.artifactProbe = options.artifactProbe;
+    this.coordinateExecutor = options.coordinateExecutor;
     this.retryLedger = new RunRetryLedger(directory);
     this.paired = new PairedNotices(this.file + ".paired-notices");
     try {
@@ -471,6 +581,342 @@ export class MozeWorkbench {
         bots: bots.map((bot) => ({ id: bot.id, name: bot.name, projects: bot.projects ?? [] })),
       };
     }
+    if (a.action === "coordinateStatus") {
+      const existing = this.coordinationRuns.get(a.runId);
+      if (!existing) conflict("No such coordination run", 404);
+      return existing;
+    }
+    if (a.action === "worktreeInspect") {
+      const existing = this.coordinationRuns.get(a.runId);
+      if (!existing) conflict("No such coordination run", 404);
+      const wt = existing.worktree;
+      if (!wt) conflict("This coordination run has no isolated git worktree", 404);
+      if (!this.coordinateExecutor?.inspectWorktree) conflict("Worktree inspection is unavailable", 501);
+      return this.coordinateExecutor.inspectWorktree(wt.repoRoot, wt.worktreePath, wt.baseCommit);
+    }
+    if (a.action === "worktreeMerge") {
+      const existing = this.coordinationRuns.get(a.runId);
+      if (!existing) conflict("No such coordination run", 404);
+      const wt = existing.worktree;
+      if (!wt) conflict("This coordination run has no isolated git worktree", 404);
+      if (!this.coordinateExecutor?.mergeWorktree) conflict("Worktree merge is unavailable", 501);
+      return this.coordinateExecutor.mergeWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        ...(a.strategy ? { strategy: a.strategy } : {}),
+        ...(a.commitMessage ? { commitMessage: a.commitMessage } : {}),
+      });
+    }
+    if (a.action === "worktreeDiscard") {
+      const existing = this.coordinationRuns.get(a.runId);
+      if (!existing) conflict("No such coordination run", 404);
+      const wt = existing.worktree;
+      if (!wt) conflict("This coordination run has no isolated git worktree", 404);
+      if (!this.coordinateExecutor?.discardWorktree) conflict("Worktree discard is unavailable", 501);
+      return this.coordinateExecutor.discardWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+      }).then(() => ({ ok: true, discarded: true, runId: a.runId, branch: wt.branch }));
+    }
+    if (a.action === "coordinateCancel") {
+      const existing = this.coordinationRuns.get(a.runId);
+      if (!existing) conflict("No such coordination run", 404);
+      if (existing.status === "accepted" || existing.status === "running") {
+        const controller = this.coordinationControllers.get(a.runId);
+        controller?.abort();
+        this.coordinationControllers.delete(a.runId);
+        const now = Date.now();
+        existing.status = "cancelled";
+        existing.updatedAt = now;
+        existing.completedAt = now;
+        for (const sub of existing.subtasks) {
+          if (sub.status === "pending" || sub.status === "running") {
+            sub.status = "cancelled";
+            sub.updatedAt = now;
+            if (sub.botId && sub.threadId && this.coordinateExecutor?.stopThread) {
+              void this.coordinateExecutor.stopThread(sub.botId, sub.threadId, "coordination cancelled").catch(() => {});
+            }
+          }
+        }
+        existing.summary = [
+          `## 协作运行已取消：${existing.runId}`,
+          `目标对象：${existing.objectId} · 执行者：${existing.writerRoleId}`,
+          `状态：cancelled（已释放对象写锁）`,
+        ].join("\n");
+        if (this.coordinationLocks.get(existing.objectId) === existing.runId) {
+          this.coordinationLocks.delete(existing.objectId);
+        }
+      }
+      return existing;
+    }
+    if (a.action === "coordinate") {
+      const startedAt = Date.now();
+      const runId = a.runId?.trim() || `coord_${randomUUID().slice(0, 12)}`;
+      const normalizedRequest = clean(a.request);
+      const existing = this.coordinationRuns.get(runId);
+      if (existing) {
+        if (
+          existing.objectId !== a.objectId ||
+          existing.writerRoleId !== a.writerRoleId ||
+          existing.request !== normalizedRequest
+        ) {
+          conflict(`协作任务 ID ${runId} 已绑定到其他参数（对象 ${existing.objectId}），禁止复用。`, 409);
+        }
+        return existing;
+      }
+      const heldBy = this.coordinationLocks.get(a.objectId);
+      if (heldBy && heldBy !== runId) {
+        conflict(`对象 ${a.objectId} 正由协作任务 ${heldBy} 占用，请稍后重试或先停止旧任务。`, 409);
+      }
+      this.coordinationLocks.set(a.objectId, runId);
+      const availableBots = store.bots.filter((b) => !b.hidden);
+      const writerBot = (a.writerBotId ? availableBots.find((b) => b.id === a.writerBotId) : undefined)
+        ?? availableBots.find((b) => b.id === a.writerRoleId || b.name === a.writerRoleId)
+        ?? availableBots[0];
+      const reviewerBot = (a.reviewerBotId ? availableBots.find((b) => b.id === a.reviewerBotId) : undefined)
+        ?? availableBots.find((b) => writerBot && b.id !== writerBot.id);
+      const useRealBots = Boolean(this.coordinateExecutor && writerBot);
+      const subtasks: Array<{
+        id: string;
+        roleId: string;
+        mode: string;
+        status: string;
+        updatedAt: number;
+        botId?: string;
+        botName?: string;
+        threadId?: string;
+        turnId?: string;
+        requestMessageId?: string;
+        replyMessageId?: string;
+        output?: string;
+        error?: string;
+        worktree?: CoordinateWorktreeInfo;
+      }> = [
+        {
+          id: `${runId}:writer`,
+          roleId: writerBot ? writerBot.id : a.writerRoleId,
+          mode: "write",
+          status: "pending",
+          updatedAt: startedAt,
+          ...(writerBot ? { botId: writerBot.id, botName: writerBot.name } : {}),
+        },
+        {
+          id: `${runId}:review`,
+          roleId: reviewerBot ? reviewerBot.id : "reviewer",
+          mode: "read_only",
+          status: "pending",
+          updatedAt: startedAt,
+          ...(reviewerBot ? { botId: reviewerBot.id, botName: reviewerBot.name } : {}),
+        },
+      ];
+      const record: {
+        ok: true;
+        runId: string;
+        objectId: string;
+        writerRoleId: string;
+        request: string;
+        executionMode: "real_bots" | "local_draft";
+        status: "accepted" | "running" | "completed" | "completed_local_draft" | "failed" | "cancelled";
+        subtasks: typeof subtasks;
+        worktree?: CoordinateWorktreeInfo;
+        summary: string;
+        error?: string;
+        createdAt: number;
+        updatedAt: number;
+        completedAt?: number;
+      } = {
+        ok: true,
+        runId,
+        objectId: a.objectId,
+        writerRoleId: a.writerRoleId,
+        request: normalizedRequest,
+        executionMode: useRealBots ? "real_bots" : "local_draft",
+        status: "accepted",
+        subtasks,
+        summary: [
+          `## 协作运行：${runId}`,
+          `目标对象：${a.objectId} · 执行模式：${useRealBots ? "真实 Bot 协作" : "本地草稿"} · 主执行者：${writerBot?.name ?? a.writerRoleId}`,
+          `任务内容：${normalizedRequest}`,
+          `状态：accepted（已入队等待执行）。`,
+        ].join("\n"),
+        createdAt: startedAt,
+        updatedAt: startedAt,
+      };
+      this.coordinationRuns.set(runId, record);
+      const controller = new AbortController();
+      this.coordinationControllers.set(runId, controller);
+      const timeoutMs = useRealBots ? 120_000 : 15_000;
+      const timer = setTimeout(() => controller.abort(new Error("coordination timed out")), timeoutMs);
+      timer.unref?.();
+      const notesSnapshot = this.data.notes.filter((n) =>
+        normalizedRequest.toLowerCase().split(/\s+/).filter(Boolean).some((t) => n.text.toLowerCase().includes(t)),
+      ).slice(0, 5);
+      const repoCwd = a.repoCwd ?? (writerBot?.cwd ? sharedProjectFolder(writerBot.cwd, join(this.file, "..")) : undefined);
+      setImmediate(() => {
+        void (async () => {
+          try {
+            if (controller.signal.aborted || (record.status as string) === "cancelled") return;
+            const runAt = Date.now();
+            record.status = "running";
+            record.updatedAt = runAt;
+            subtasks[0]!.status = "running";
+            subtasks[0]!.updatedAt = runAt;
+
+            if (useRealBots && this.coordinateExecutor && writerBot) {
+              const writerResult = await this.coordinateExecutor.runSubtask({
+                runId,
+                role: "writer",
+                botId: writerBot.id,
+                prompt: `[协作任务 ${runId} · 目标对象: ${a.objectId} · 角色: 主执行者]\n${normalizedRequest}`,
+                ...(repoCwd ? { repoCwd } : {}),
+                readOnly: false,
+                signal: controller.signal,
+              });
+              const writerAt = Date.now();
+              subtasks[0]!.botId = writerResult.botId;
+              subtasks[0]!.botName = writerResult.botName;
+              subtasks[0]!.threadId = writerResult.threadId;
+              if (writerResult.turnId) subtasks[0]!.turnId = writerResult.turnId;
+              if (writerResult.requestMessageId) subtasks[0]!.requestMessageId = writerResult.requestMessageId;
+              if (writerResult.replyMessageId) subtasks[0]!.replyMessageId = writerResult.replyMessageId;
+              if (writerResult.worktree) {
+                subtasks[0]!.worktree = writerResult.worktree;
+                record.worktree = writerResult.worktree;
+              }
+              subtasks[0]!.updatedAt = writerAt;
+              if (controller.signal.aborted || (record.status as string) === "cancelled") return;
+              if (!writerResult.ok) {
+                subtasks[0]!.status = "failed";
+                subtasks[0]!.error = writerResult.error || "主执行 Bot 回合失败";
+                subtasks[0]!.output = writerResult.output;
+                subtasks[1]!.status = "skipped";
+                subtasks[1]!.updatedAt = writerAt;
+                subtasks[1]!.output = "主执行任务失败，已跳过复核。";
+                record.status = "failed";
+                record.error = subtasks[0]!.error;
+                record.updatedAt = writerAt;
+                record.completedAt = writerAt;
+                record.summary = [
+                  `## 协作运行失败：${runId}`,
+                  `目标对象：${a.objectId} · 执行者：${writerResult.botName}`,
+                  `错误：${record.error}`,
+                  `状态：failed（未生成虚假复核结论，已释放对象写锁）。`,
+                ].join("\n");
+                return;
+              }
+              subtasks[0]!.status = "completed";
+              subtasks[0]!.output = writerResult.output;
+
+              if (reviewerBot) {
+                subtasks[1]!.status = "running";
+                subtasks[1]!.updatedAt = Date.now();
+                const reviewResult = await this.coordinateExecutor.runSubtask({
+                  runId,
+                  role: "reviewer",
+                  botId: reviewerBot.id,
+                  prompt: `[协作复核 ${runId} · 只读 · 目标对象: ${a.objectId}]\n原任务：${normalizedRequest}\n主执行产出（来自 ${writerResult.botName}）：\n${writerResult.output}\n\n请独立进行只读复核并给出结论。`,
+                  ...(repoCwd ? { repoCwd } : {}),
+                  readOnly: true,
+                  signal: controller.signal,
+                });
+                const reviewAt = Date.now();
+                subtasks[1]!.botId = reviewResult.botId;
+                subtasks[1]!.botName = reviewResult.botName;
+                subtasks[1]!.threadId = reviewResult.threadId;
+                if (reviewResult.turnId) subtasks[1]!.turnId = reviewResult.turnId;
+                if (reviewResult.requestMessageId) subtasks[1]!.requestMessageId = reviewResult.requestMessageId;
+                if (reviewResult.replyMessageId) subtasks[1]!.replyMessageId = reviewResult.replyMessageId;
+                subtasks[1]!.updatedAt = reviewAt;
+                if (controller.signal.aborted || (record.status as string) === "cancelled") return;
+                if (!reviewResult.ok) {
+                  subtasks[1]!.status = "failed";
+                  subtasks[1]!.error = reviewResult.error || "复核 Bot 回合失败";
+                  subtasks[1]!.output = reviewResult.output;
+                  record.status = "failed";
+                  record.error = subtasks[1]!.error;
+                  record.updatedAt = reviewAt;
+                  record.completedAt = reviewAt;
+                  record.summary = [
+                    `## 协作复核失败：${runId}`,
+                    `目标对象：${a.objectId} · 执行者：${writerResult.botName} · 复核者：${reviewResult.botName}`,
+                    `主执行产出：${writerResult.output}`,
+                    `复核错误：${record.error}`,
+                    `状态：failed（复核未通过，已释放对象写锁）。`,
+                  ].join("\n");
+                  return;
+                }
+                subtasks[1]!.status = "completed";
+                subtasks[1]!.output = reviewResult.output;
+              } else {
+                subtasks[1]!.status = "skipped";
+                subtasks[1]!.updatedAt = Date.now();
+                subtasks[1]!.output = "未配置第二个独立复核 Bot，已跳过跨 Bot 复核。";
+              }
+              const doneAt = Date.now();
+              record.status = "completed";
+              record.updatedAt = doneAt;
+              record.completedAt = doneAt;
+              record.summary = [
+                `## 协作运行完成：${runId}`,
+                `目标对象：${a.objectId} · 执行者：${writerResult.botName}${reviewerBot ? ` · 复核者：${subtasks[1]!.botName ?? reviewerBot.name}` : ""}`,
+                `任务内容：${normalizedRequest}`,
+                writerResult.output,
+                `复核结论：${subtasks[1]!.output}`,
+                `状态：completed（真实 Bot 执行完成，已释放对象写锁）。`,
+              ].join("\n");
+              return;
+            }
+
+            // Local-only draft fallback (no executor/bots available); never claim full real-bot completion.
+            const matchedNotes = notesSnapshot.map((n) => `- ${clean(n.text).slice(0, 100)}`);
+            const writerOutput = matchedNotes.length
+              ? `基于 ${matchedNotes.length} 条工作区笔记整理本地草稿：\n${matchedNotes.join("\n")}`
+              : `已生成任务「${normalizedRequest.slice(0, 120)}」的本地草稿（未调用真实模型或 Bot）。`;
+            if (controller.signal.aborted || (record.status as string) === "cancelled") return;
+            const doneAt = Date.now();
+            subtasks[0]!.status = "completed_local_draft";
+            subtasks[0]!.output = writerOutput;
+            subtasks[0]!.updatedAt = doneAt;
+            subtasks[1]!.status = "skipped";
+            subtasks[1]!.output = "未配置真实 Bot 执行器，已跳过跨 Bot 复核。";
+            subtasks[1]!.updatedAt = doneAt;
+            record.status = "completed_local_draft";
+            record.updatedAt = doneAt;
+            record.completedAt = doneAt;
+            record.summary = [
+              `## 本地协作草稿：${runId}`,
+              `目标对象：${a.objectId} · 执行者：${a.writerRoleId}`,
+              writerOutput,
+              `状态：completed_local_draft（未调用模型，已释放对象写锁）。`,
+            ].join("\n");
+          } catch (error) {
+            const failAt = Date.now();
+            if ((record.status as string) !== "cancelled") {
+              record.status = controller.signal.aborted ? "cancelled" : "failed";
+            }
+            record.error = error instanceof Error ? error.message : String(error);
+            record.updatedAt = failAt;
+            record.completedAt = failAt;
+            for (const sub of subtasks) {
+              if (sub.status === "pending" || sub.status === "running") {
+                sub.status = record.status;
+                sub.error = record.error;
+                sub.updatedAt = failAt;
+              }
+            }
+          } finally {
+            clearTimeout(timer);
+            this.coordinationControllers.delete(runId);
+            if (this.coordinationLocks.get(a.objectId) === runId) {
+              this.coordinationLocks.delete(a.objectId);
+            }
+          }
+        })();
+      });
+      return record;
+    }
     const bot = store.bots.find((b) => b.id === a.botId && !b.hidden);
     if (!bot) conflict("No such assistant", 404);
     if ("projectId" in a && a.projectId && !store.project(a.botId, a.projectId)) conflict("No such project", 404);
@@ -713,7 +1159,8 @@ export function workbenchRoutes(
     try {
       const readOnlyRetry = body?.action === "retryRun" && body?.mode === "reread";
       if (!readOnlyRetry && !["list", "notes", "detail", "detailEvents", "history", "reviewPulse", "taskPulse", "noteSource"].includes(body?.action)) beforeWrite();
-      return json(res, 200, workbench.run(store, busy, body, draftPeer(auth, req)));
+      const result = await workbench.run(store, busy, body, draftPeer(auth, req));
+      return json(res, 200, result);
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (!status) throw error;

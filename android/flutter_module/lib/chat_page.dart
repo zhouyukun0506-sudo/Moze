@@ -141,6 +141,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
   double _readingFractionOut = 0;
   bool _readingAlignScheduled = false;
   bool _isComposing = false;
+  bool _offlineCachedReadOnly = false;
   String _lastNotifiedInputText = '';
 
   List<Map<String, Object?>>? _filteredSource;
@@ -1385,10 +1386,37 @@ class _FlutterChatPageState extends State<FlutterChatPage>
           _showToolCalls = showTools;
         }
         _error = value['error'] as String?;
+        _offlineCachedReadOnly = false;
         _loading = false;
         _loadedOnce = true;
         _loadRetries = 0;
       });
+      final activeThreadMeta = resolvedThread == null || resolvedThread.isEmpty
+          ? null
+          : _threads.cast<Map<String, Object?>?>().firstWhere(
+                (t) => t?['threadId'] == resolvedThread,
+                orElse: () => null,
+              );
+      final serverIncognito =
+          activeThreadMeta != null && activeThreadMeta['incognito'] != null;
+      if (resolvedThread != null &&
+          resolvedThread.isNotEmpty &&
+          value['error'] == null) {
+        if (serverIncognito) {
+          MozePrivacyExclusions.shared.markPrivate(resolvedThread);
+          unawaited(MozeOfflineThreadCache.shared.evictByThreadId(resolvedThread));
+        } else if (!MozePrivacyExclusions.shared.isPrivateThread(resolvedThread)) {
+          unawaited(MozeOfflineThreadCache.shared.record(
+            workspaceScope: _activeWorkspaceScope,
+            botId: widget.botId,
+            groupId: widget.groupId,
+            threadId: resolvedThread,
+            title: _title,
+            messages: _messages,
+            isIncognito: false,
+          ));
+        }
+      }
       if (_modelId?.trim().isNotEmpty == true) {
         unawaited(_resolveLoadedModelLabel(_draftEpoch));
       }
@@ -1517,8 +1545,27 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         if (!mounted || generation != _loadGeneration) return;
         return _load(silent: silent);
       }
+      final fallbackThread = _threadId ?? '';
+      await MozeOfflineThreadCache.shared.ensureLoaded();
+      final cached = fallbackThread.isEmpty ||
+              MozePrivacyExclusions.shared.isPrivateThread(fallbackThread)
+          ? null
+          : MozeOfflineThreadCache.shared.lookup(
+              workspaceScope: _activeWorkspaceScope,
+              botId: widget.botId,
+              groupId: widget.groupId,
+              threadId: fallbackThread,
+            );
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
-        _error = error.message;
+        if (cached != null && _messages.isEmpty) {
+          _messages = cached.messages;
+          if (cached.title.isNotEmpty) _title = cached.title;
+          _offlineCachedReadOnly = true;
+          _error = null;
+        } else {
+          _error = error.message;
+        }
         _loading = false;
         _loadedOnce = true;
       });
@@ -1703,7 +1750,76 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     });
   }
 
-  Future<void> _newThread() async {
+  Future<Map<String, Object?>?> _pickIncognitoOptions({
+    required String title,
+    required String confirmLabel,
+  }) async {
+    int? ttlMs;
+    var localOnly = false;
+    return showDialog<Map<String, Object?>>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(title),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _text(ctx, 'Auto-destroy timing', '自动销毁期限'),
+                style: Theme.of(ctx).textTheme.labelLarge,
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final option in <(String, int?)>[
+                    (_text(ctx, 'On restart (default)', '重启后销毁（默认）'), null),
+                    (_text(ctx, '5 min', '5 分钟'), 5 * 60 * 1000),
+                    (_text(ctx, '1 hour', '1 小时'), 60 * 60 * 1000),
+                    (_text(ctx, '24 hours', '24 小时'), 24 * 60 * 60 * 1000),
+                  ])
+                    ChoiceChip(
+                      label: Text(option.$1),
+                      selected: ttlMs == option.$2,
+                      onSelected: (_) => setDialogState(() => ttlMs = option.$2),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(_text(ctx, 'Local-only inference', '仅本地推理')),
+                subtitle: Text(_text(
+                  ctx,
+                  'Blocks sending unless a local engine is active.',
+                  '未配置本地引擎时将直接阻止发送，避免离开本机。',
+                )),
+                value: localOnly,
+                onChanged: (v) => setDialogState(() => localOnly = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogCtx),
+              child: Text(_text(ctx, 'Cancel', '取消')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogCtx, <String, Object?>{
+                if (ttlMs != null) 'ttlMs': ttlMs,
+                'localOnly': localOnly,
+              }),
+              child: Text(confirmLabel),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _newThread({Map<String, Object?>? incognito}) async {
     if (_creatingThread) return;
     _creatingThread = true;
     final epoch = _draftEpoch;
@@ -1711,6 +1827,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       final response = await _native.invokeMethod<Object?>('createChatThread', {
         'botId': widget.botId,
         'groupId': widget.groupId,
+        if (incognito != null && widget.groupId.isEmpty) 'incognito': incognito,
       });
       if (!mounted || !_currentDraft(epoch)) return;
       final created = switch (response) {
@@ -1723,6 +1840,10 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         _notice(
             _text(context, 'Could not start a new conversation.', '无法新建会话。'));
         return;
+      }
+      if (incognito != null && widget.groupId.isEmpty) {
+        MozePrivacyExclusions.shared.markPrivate(created);
+        await MozeOfflineThreadCache.shared.evictByThreadId(created);
       }
       await _switchThread(created);
     } on PlatformException catch (error) {
@@ -1777,6 +1898,13 @@ class _FlutterChatPageState extends State<FlutterChatPage>
 
   Future<void> _send({bool skipStatusShortcut = false}) async {
     if (mozeIsComposing(_composer.value)) return;
+    if (_offlineCachedReadOnly) {
+      _deliveryNotice(_text(
+          context,
+          'Offline read-only snapshot. Reconnect before sending; your draft is kept.',
+          '当前为离线只读快照，请恢复连接后再发送；草稿已保留。'));
+      return;
+    }
     final text = _composer.text.trim();
     if (!skipStatusShortcut &&
         _pendingAttachments.isEmpty &&
@@ -2860,6 +2988,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       _recoveryPartial = _turn.text;
     }
     try {
+      validateStopChat(_ids);
       await _native.invokeMethod<void>('stopChat', _ids);
       if (!mounted || !_currentDraft(epoch)) return;
       setState(() => _turn.opening = null);
@@ -3159,14 +3288,19 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       {String? title, bool? pinned, String? threadId}) async {
     final epoch = _draftEpoch;
     try {
-      final result =
-          await _native.invokeMapMethod<String, Object?>('chatThreadAction', {
+      final payload = <String, Object?>{
         ..._ids,
         if (threadId != null) 'threadId': threadId,
         'action': action,
         'title': title ?? _title,
         'pinned': pinned ?? false,
-      });
+        if (action == 'fork') 'latest': true,
+      };
+      if (action == 'fork') {
+        validateChatThreadAction(payload);
+      }
+      final result = await _native.invokeMapMethod<String, Object?>(
+          'chatThreadAction', payload);
       if (!mounted || !_currentDraft(epoch)) return;
       if (action == 'fork') {
         final id = result?['threadId'] as String?;
@@ -5344,17 +5478,72 @@ class _FlutterChatPageState extends State<FlutterChatPage>
   Future<void> _toggleCurrentPrivateSession() async {
     final tid = _threadId;
     if (tid == null || tid.isEmpty) return;
+    if (widget.groupId.isNotEmpty || widget.botId.isEmpty) {
+      if (mounted) {
+        _deliveryNotice(_text(
+          context,
+          'Group conversations do not support incognito mode yet.',
+          '群聊暂不支持无痕私密会话。',
+        ));
+      }
+      return;
+    }
     final ws = _activeWorkspaceScope;
-    if (MozePrivacyExclusions.shared.isPrivateThread(tid)) {
-      MozePrivacyExclusions.shared.unmarkPrivate(tid);
-      await MozePrivacyExclusions.shared.unawaitedSave();
+    final turningOff = MozePrivacyExclusions.shared.isPrivateThread(tid);
+    final turningOn = !turningOff;
+    Map<String, Object?>? incognitoOptions;
+    if (turningOn) {
+      incognitoOptions = await _pickIncognitoOptions(
+        title: _text(context, 'Enable incognito mode', '开启无痕私密会话'),
+        confirmLabel: _text(context, 'Enable', '开启'),
+      );
+      if (incognitoOptions == null || !mounted) return;
+    }
+    try {
+      final rawRes = await mozeFrontendChannel.invokeMethod<Object?>('chatThreadAction', {
+        'action': 'incognito',
+        'botId': widget.botId,
+        'groupId': widget.groupId,
+        'threadId': tid,
+        'incognito': turningOn ? incognitoOptions : null,
+      });
+      if (rawRes is Map) {
+        final returnedInc = rawRes['incognito'];
+        final confirmed = turningOn ? returnedInc != null : returnedInc == null;
+        if (!confirmed) {
+          if (mounted) {
+            _deliveryNotice(_text(
+              context,
+              'Server did not confirm the requested private mode state.',
+              '服务端未确认私密状态变更，请稍后重试。',
+            ));
+          }
+          return;
+        }
+      }
+    } on MissingPluginException {
+      // Pure widget tests without a native host channel continue locally.
+    } catch (e) {
       if (mounted) {
         _deliveryNotice(_text(
             context,
-            'Private mode off for this conversation. New messages can be indexed and remembered again.',
-            '已取消本会话私密标记。新消息恢复普通检索与记忆（此前已清空的摘录不会自动恢复）。'));
+            'Could not update private mode on the server: $e',
+            '无法同步更新服务端私密状态：$e'));
+      }
+      return;
+    }
+    if (turningOff) {
+      MozePrivacyExclusions.shared.unmarkPrivate(tid);
+      await MozePrivacyExclusions.shared.unawaitedSave();
+      if (mounted) {
+        setState(() {});
+        _deliveryNotice(_text(
+            context,
+            'Private mode off for this conversation. Only new messages can be indexed and remembered again.',
+            '已取消本会话私密标记。仅此后新发送的消息恢复普通检索与记忆（原私密消息与已清空的摘录不会恢复检索）。'));
       }
     } else {
+      await MozeOfflineThreadCache.shared.evictByThreadId(tid);
       await mozeRevokeSourceEverywhere(
         privacy: MozePrivacyExclusions.shared,
         folders: MozeContextFolderStore.shared,
@@ -5406,6 +5595,13 @@ class _FlutterChatPageState extends State<FlutterChatPage>
   }
 
   Future<void> _sendPrompt(String prompt, {bool reportToBoard = false}) async {
+    if (_offlineCachedReadOnly) {
+      _deliveryNotice(_text(
+          context,
+          'Offline read-only snapshot. Reconnect before sending.',
+          '当前为离线只读快照，请恢复连接后再发送。'));
+      return;
+    }
     final epoch = _draftEpoch;
     final target = _sendTarget;
     final value = prompt.trim();
@@ -6591,6 +6787,27 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       );
       final floatingOuterH = narrow ? 12.0 : 14.0;
       final topBanners = <Widget>[
+        if (_offlineCachedReadOnly)
+          Material(
+            color: scheme.secondaryContainer,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(children: [
+                AppIcon(Icons.cloud_off_outlined,
+                    size: 16, color: scheme.onSecondaryContainer),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    AppLocalizations.of(context).offlineReadOnlyBanner,
+                    style: Theme.of(context)
+                        .textTheme
+                        .labelMedium
+                        ?.copyWith(color: scheme.onSecondaryContainer),
+                  ),
+                ),
+              ]),
+            ),
+          ),
         ..._buildV060TopBanners(context),
         if (_awaySummary != null && !_awaySummary!.isEmpty)
           AwayChangesBanner(
@@ -8344,7 +8561,20 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         ),
       );
     }
-    if (items.isEmpty) return const SizedBox.shrink();
+    if (items.isEmpty) {
+      if (reasoning.trim().isEmpty) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.only(top: 2, bottom: 6),
+        child: ThoughtCloudCluster(
+          key: key,
+          settled: const <ThoughtCloudItem>[],
+          active: null,
+          converged: true,
+          summaryLabel: zh ? '已完成思考' : 'Finished thinking',
+          maxWidth: maxWidth,
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(top: 2, bottom: 6),
       child: ThoughtCloudCluster(
@@ -8360,6 +8590,11 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     );
   }
 
+  static final RegExp _scaffoldLeakRe = RegExp(
+    r'(?:agents(?:\.md|\s+system)|developer\s+(?:message|instruction)|token\s+budget|skill\.md|tool[_\s]?call|big\s+v\d+\s+answer)',
+    caseSensitive: false,
+  );
+
   static List<String> _splitReasoningThoughts(String raw) {
     final text = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
     if (text.isEmpty) return const <String>[];
@@ -8368,10 +8603,18 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       var line = rawLine.trim();
       if (line.isEmpty || line.startsWith('```')) continue;
       line = line
-          .replaceFirst(RegExp(r'^(?:[#>\-*•]+|\d+[.、)])\s*'), '')
+          .replaceFirst(
+              RegExp(r'^(?:[#>\-*•]+|\(?\d+\)?[.、):：]|step\s*\d+[:.\s]*)\s*',
+                  caseSensitive: false),
+              '')
           .replaceAll('**', '')
           .replaceAll('__', '')
           .trim();
+      if (line.isEmpty) continue;
+      if (_scaffoldLeakRe.hasMatch(line)) continue;
+      final hasCjk = RegExp(r'[\u3400-\u9fff]').hasMatch(line);
+      if (RegExp(r'^\d+$').hasMatch(line)) continue;
+      if (!hasCjk && line.runes.length < 4) continue;
       if (line.runes.length < 2) continue;
       if (RegExp(r'^[\s`{}\[\](),;:.\-–—_/|]+$').hasMatch(line)) continue;
       clean.add(line);
@@ -8385,11 +8628,13 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       pieces = <String>[
         for (final part in rawSentences)
           if (part.trim().runes.length >= 4 &&
+              !_scaffoldLeakRe.hasMatch(part.trim()) &&
+              !RegExp(r'^\d+$').hasMatch(part.trim()) &&
               !RegExp(r'^[\s`{}\[\](),;:.\-–—_/|]+$').hasMatch(part.trim()))
             part.trim(),
       ];
     }
-    const maxSegments = 5;
+    const maxSegments = 4;
     if (pieces.length > maxSegments) {
       final rest = pieces.sublist(maxSegments - 1).join('；');
       pieces = <String>[...pieces.sublist(0, maxSegments - 1), rest];
@@ -8404,6 +8649,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     final seenGists = <String>{};
     for (var i = 0; i < pieces.length; i++) {
       final gist = _reasoningCloudGist(pieces[i], zh: zh);
+      if (gist.isEmpty) continue;
       if (!seenGists.add(gist)) continue;
       out.add(ThoughtCloudItem(
         id: '$prefix-thought-$i',
@@ -8501,7 +8747,8 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     while (s.isNotEmpty && leadJunk.any(s.startsWith)) {
       s = s.substring(1);
     }
-    if (s.isEmpty) return zh ? '继续思考' : 'Thinking';
+    if (s.isEmpty) return '';
+    if (_scaffoldLeakRe.hasMatch(s)) return '';
     final cjkCount = RegExp(r'[\u3400-\u9fff]').allMatches(s).length;
     final latinCount = RegExp(r'[A-Za-z]').allMatches(s).length;
     final useZh = cjkCount > 0 && cjkCount >= latinCount;
@@ -8511,7 +8758,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       s = s.replaceFirst(RegExp(r'[，,。.；;：:、\s"”」]+$'), '');
       const maxLen = 12;
       final chars = s.runes.toList();
-      if (chars.isEmpty) return '继续思考';
+      if (chars.isEmpty || RegExp(r'^\d+$').hasMatch(s)) return '';
       if (chars.length > maxLen) {
         return '${String.fromCharCodes(chars.take(maxLen))}…';
       }
@@ -8520,7 +8767,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     final cut = s.indexOf(RegExp(r'[,.;:!?()\[\]—–]'));
     if (cut >= 3) s = s.substring(0, cut);
     s = s.trim();
-    if (s.isEmpty) return 'Thinking';
+    if (s.isEmpty) return '';
     const stopWords = <String>{
       'a', 'an', 'the', 'this', 'that', 'these', 'those', 'it', 'its', "it's",
       'i', 'me', 'my', 'we', 'our', 'us', 'you', 'your', 'he', 'she', 'they',
@@ -8540,7 +8787,11 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         .map((w) => w.replaceAll(RegExp(r'^[^A-Za-z0-9]+|[^A-Za-z0-9]+$'), ''))
         .where((w) => w.isNotEmpty && !stopWords.contains(w.toLowerCase()))
         .toList();
-    if (words.isEmpty) return 'Thinking';
+    if (words.isEmpty) return '';
+    if (words.length == 1 &&
+        (RegExp(r'^\d+$').hasMatch(words.first) || words.first.length <= 4)) {
+      return '';
+    }
     final picked = <String>[];
     var len = 0;
     for (final w in words) {
@@ -8686,6 +8937,29 @@ class _FlutterChatPageState extends State<FlutterChatPage>
   Widget _liveTail(Map<String, Object?>? current, Map<String, Object?> tail,
       bool hasRunningReview) {
     final tracker = _liveTracker;
+    final lastUserIdx = _messages.lastIndexWhere(
+        (m) => '${m['role'] ?? ''}'.toLowerCase() == 'user');
+    final activeTurnRows = lastUserIdx >= 0
+        ? _messages.sublist(lastUserIdx + 1)
+        : _messages;
+    final hasActiveTurnReasoning = activeTurnRows.any((m) =>
+        '${m['role'] ?? ''}'.toLowerCase() != 'user' &&
+        ('${m['reasoning'] ?? ''}'.trim().isNotEmpty ||
+            m['kind'] == '__thought_clouds__'));
+    bool overlapsActiveAssistant(String candidate) {
+      final norm = candidate.trim();
+      if (norm.isEmpty) return false;
+      final prefixLen = math.min(24, norm.length);
+      final head = norm.substring(0, prefixLen);
+      return activeTurnRows.any((m) {
+        if ('${m['role'] ?? ''}'.toLowerCase() == 'user') return false;
+        final existing = '${m['text'] ?? ''}'.trim();
+        if (existing.isEmpty) return false;
+        return existing == norm ||
+            existing.startsWith(head) ||
+            norm.startsWith(existing.substring(0, math.min(24, existing.length)));
+      });
+    }
     final alreadyShown = <String>{
       for (final m in _messages)
         if ('${m['role'] ?? ''}' != 'user' &&
@@ -8700,7 +8974,9 @@ class _FlutterChatPageState extends State<FlutterChatPage>
               merger.streamingText.isNotEmpty
           ? merger.streamingText
           : '';
-      if (mergedText.isNotEmpty && !alreadyShown.contains(mergedText.trim())) {
+      if (mergedText.isNotEmpty &&
+          !alreadyShown.contains(mergedText.trim()) &&
+          !overlapsActiveAssistant(mergedText)) {
         if (tail['role'] != 'user' && tail['text'] == mergedText) {
           return const SizedBox.shrink();
         }
@@ -8708,13 +8984,15 @@ class _FlutterChatPageState extends State<FlutterChatPage>
           'role': 'bot',
           'kind': 'text',
           'text': mergedText,
-          if (_turn.reasoning.isNotEmpty) 'reasoning': _turn.reasoning,
+          if (!hasActiveTurnReasoning && _turn.reasoning.isNotEmpty)
+            'reasoning': _turn.reasoning,
           if (_turn.reasoningMs != null) 'reasoningMs': _turn.reasoningMs,
           'streaming': true,
         });
       }
       if (_recoveryPartial.isNotEmpty &&
           !alreadyShown.contains(_recoveryPartial.trim()) &&
+          !overlapsActiveAssistant(_recoveryPartial) &&
           !_busy &&
           _recoveryStatus?.state != AnswerRunState.generating) {
         return _message({
@@ -8730,6 +9008,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
     } else if (tracker == null || tracker.items.isEmpty) {
       if (_recoveryPartial.isNotEmpty &&
           !alreadyShown.contains(_recoveryPartial.trim()) &&
+          !overlapsActiveAssistant(_recoveryPartial) &&
           !_busy &&
           _recoveryStatus?.state != AnswerRunState.generating) {
         return _message({
@@ -8741,7 +9020,8 @@ class _FlutterChatPageState extends State<FlutterChatPage>
       }
       final liveText = _turn.text;
       if (liveText.trim().isNotEmpty &&
-          !alreadyShown.contains(liveText.trim())) {
+          !alreadyShown.contains(liveText.trim()) &&
+          !overlapsActiveAssistant(liveText)) {
         if (tail['role'] != 'user' && tail['text'] == liveText) {
           return const SizedBox.shrink();
         }
@@ -8749,7 +9029,8 @@ class _FlutterChatPageState extends State<FlutterChatPage>
           'role': 'bot',
           'kind': 'text',
           'text': liveText,
-          if (_turn.reasoning.isNotEmpty) 'reasoning': _turn.reasoning,
+          if (!hasActiveTurnReasoning && _turn.reasoning.isNotEmpty)
+            'reasoning': _turn.reasoning,
           if (_turn.reasoningMs != null) 'reasoningMs': _turn.reasoningMs,
           'streaming': true,
         });
@@ -8761,7 +9042,9 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         tracker?.busy == true)) {
       return const SizedBox.shrink();
     }
-    if (_hasActiveHeroCloudRow) return const SizedBox.shrink();
+    if (_hasActiveHeroCloudRow || hasActiveTurnReasoning) {
+      return const SizedBox.shrink();
+    }
     final opening = _turn.opening;
     final line = tail['role'] == 'user' && tail['id'] == opening?.messageId
         ? opening?.text
@@ -9822,7 +10105,7 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         _thinkingCloud(
           key: ValueKey('msg-thinking-cloud-$msgId'),
           reasoning: '${item['reasoning']}',
-          running: isStreaming,
+          running: isStreaming && displayedText.trim().isEmpty,
           idPrefix: 'reason-$msgId',
         ),
       if (displayedText.isNotEmpty)
@@ -10467,15 +10750,30 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         Icons.query_stats_outlined,
         _text(context, 'How is that task going?', '问进展：刚才那件事怎么样了？'),
       ));
-      entries.add(_chatMenuEntry(
-        context,
-        'privateSession',
-        isPriv ? Icons.lock_rounded : Icons.lock_open_outlined,
-        isPriv
-            ? _text(context, 'Unmark private conversation', '取消私密会话（恢复普通检索与记忆）')
-            : _text(context, 'Mark as private session', '设为私密会话（不进搜索/记忆/同步）'),
-        selected: isPriv,
-      ));
+      if (widget.groupId.isEmpty && widget.botId.isNotEmpty) {
+        entries.add(_chatMenuEntry(
+          context,
+          'newIncognitoThread',
+          Icons.visibility_off_outlined,
+          _text(context, 'New incognito conversation', '新建无痕私密会话（可选期限/仅本地）'),
+        ));
+        entries.add(_chatMenuEntry(
+          context,
+          'privateSession',
+          isPriv ? Icons.lock_rounded : Icons.lock_open_outlined,
+          isPriv
+              ? _text(context, 'Unmark private conversation', '取消私密会话（仅新消息恢复检索）')
+              : _text(context, 'Mark as private session', '设为私密会话（可选期限/仅本地）'),
+          selected: isPriv,
+        ));
+      } else {
+        entries.add(_chatMenuEntry(
+          context,
+          'privateSessionUnsupported',
+          Icons.lock_outline,
+          _text(context, 'Incognito unavailable in group chat', '群聊暂不支持无痕私密会话'),
+        ));
+      }
     }
     entries.add(const PopupMenuDivider(height: 9));
     entries.add(_chatMenuEntry(
@@ -10535,6 +10833,20 @@ class _FlutterChatPageState extends State<FlutterChatPage>
         _showFindInConversation();
       case 'statusQuery':
         unawaited(_showInChatStatusQuery());
+      case 'newIncognitoThread':
+        unawaited(() async {
+          final opts = await _pickIncognitoOptions(
+            title: _text(context, 'New incognito conversation', '新建无痕私密会话'),
+            confirmLabel: _text(context, 'Create', '创建'),
+          );
+          if (opts != null && mounted) await _newThread(incognito: opts);
+        }());
+      case 'privateSessionUnsupported':
+        _deliveryNotice(_text(
+          context,
+          'Group conversations do not support incognito mode yet.',
+          '群聊暂不支持无痕私密会话。',
+        ));
       case 'privateSession':
         unawaited(_toggleCurrentPrivateSession());
       case 'v070Assistant':

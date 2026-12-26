@@ -42,7 +42,7 @@ import { appsFromCreator } from "./inherited-apps.ts"; import { newBotOwner, sha
 import { ThreadCache, type ThreadState } from "./thread-cache.ts";
 import { lastMessageId, messagesBefore } from "./thread-history.ts";
 import { titleFromMessage, UNTITLED_TASK } from "./thread-title.ts";
-import { buildTask, threadTitleFrom, unreadTargetTask, UNTITLED_THREAD, type NewThreadLevel } from "./task-record.ts";
+import { buildTask, isIncognitoTask, mergeIncognito, threadTitleFrom, unreadTargetTask, UNTITLED_THREAD, type IncognitoInput, type NewThreadLevel } from "./task-record.ts";
 import { repairLegacyWorkThreads } from "./legacy-work-threads.ts";
 import { createBotFork, createGroupFork, forkHistoryStatus } from "./store-forks.ts";
 import { branchLeafFrom } from "../shared/conversation-branch.ts";
@@ -115,6 +115,7 @@ const TASK_PATCH_FIELDS = [
   "fusion", "title", "projectId", "modelSelection", "approvalMode", "autoApprove", "alwaysAllow",
   "unread", "heldUnread", "lastReadMessageId", "rewound", "archivedAt", "pinned", "pinnedMessageId", "resumeCursors", "lastInstanceId", "cwd",
   "routineRunId", "surface", "surfaceSource", "snoozedUntil", "link", "linkAuto", "appliedCompactionId", "contextFloor", "lastContextModel", "usage", "setupRequest", "botApi", "botApiAsOwner", "outside",
+  "incognito",
 ] as const satisfies readonly (keyof TaskRecord)[];
 export type TaskPatch = Partial<Pick<TaskRecord, typeof TASK_PATCH_FIELDS[number]>>;
 
@@ -547,6 +548,11 @@ export class Store {
     if (fillAskedAts) this.fillTaskAskedAts();
     // After the roster loads, so identity resolution sees which opener ids are live.
     this.repairDuplicatePairConversations();
+    for (const bot of this.bots) {
+      for (const task of bot.tasks ?? []) {
+        mdb.setThreadIncognito(task.threadId, isIncognitoTask(task));
+      }
+    }
     this.registeringInitialSections = false;
   }
 
@@ -1157,17 +1163,28 @@ export class Store {
     return null;
   }
 
+  readonly messageDb: {
+    purgeThread(botId: string, threadId: string): number;
+    setThreadIncognito(threadId: string, incognito: boolean): void;
+  } = mdb;
+
+  private threadSkipFts(threadId: string): boolean {
+    const bot = this.botByThread(threadId);
+    return Boolean(bot && isIncognitoTask(this.taskByThread(bot.id, threadId)));
+  }
+
   appendMessage(threadId: string, message: Omit<Message, "id" | "at"> & { at?: number }, command?: Command): Message {
     const t = this.thread(threadId);
     const full: Message = { id: newId(), at: Date.now(), parentId: t.activeLeafId, ...redactBotAuthored(message) };
-    const persist = () => { mdb.appendMessage(threadId, full); return full; };
+    const skipFts = this.threadSkipFts(threadId);
+    const persist = () => { mdb.appendMessage(threadId, full, { skipFts }); return full; };
     const committed = command ? runCommand(command, persist) : persist();
     if (committed.id !== full.id) return committed;
     t.messages.push(full); this.threads.grew(threadId, full);
     t.activeLeafId = full.id;
     if (full.kind === "screen") {
       for (const pruned of this.pruneScreenFrames(t, threadId)) {
-        mdb.updateMessage(threadId, pruned);
+        mdb.updateMessage(threadId, pruned, { skipFts });
         this.emit({ type: "message.patch", threadId, message: pruned });
       }
     }
@@ -1183,11 +1200,12 @@ export class Store {
     if (!anchorExists || t.activeLeafId === anchorId) return this.appendMessage(threadId, message);
     const full: Message = { id: newId(), at: Date.now(), ...redactBotAuthored(message), parentId: anchorId };
     const children = t.messages.filter((m) => m.parentId === anchorId);
+    const skipFts = this.threadSkipFts(threadId);
     t.messages.push(full); this.threads.grew(threadId, full);
-    mdb.insertMessage(threadId, full);
+    mdb.insertMessage(threadId, full, { skipFts });
     if (full.kind === "screen") {
       for (const pruned of this.pruneScreenFrames(t, threadId)) {
-        mdb.updateMessage(threadId, pruned);
+        mdb.updateMessage(threadId, pruned, { skipFts });
         this.emit({ type: "message.patch", threadId, message: pruned });
       }
     }
@@ -1240,7 +1258,7 @@ export class Store {
       ...(dataContext ? { dataContext } : {}), ...from,
     };
     t.messages.push(full); this.threads.grew(threadId, full);
-    t.activeLeafId = full.id; mdb.appendMessage(threadId, full);
+    t.activeLeafId = full.id; mdb.appendMessage(threadId, full, { skipFts: this.threadSkipFts(threadId) });
     this.noteThreadActivity(threadId, full.at, true);
     this.emit({ type: "message", threadId, message: full }); afterNewLine(this, threadId, full);
     // A client adopts a new message as its leaf only when it chains onto its leaf; a sibling needs this pointer.
@@ -1269,7 +1287,7 @@ export class Store {
     const next = { ...t.messages[idx], ...patch, card: patch.card ?? t.messages[idx].card };
     // Persist before memory: a failed write must not mark a card answered that a restart shows pending.
     let applied = false;
-    const persist = () => { mdb.updateMessage(threadId, next); applied = true; return next; };
+    const persist = () => { mdb.updateMessage(threadId, next, { skipFts: this.threadSkipFts(threadId) }); applied = true; return next; };
     const committed = command ? runCommand(command, persist) : persist();
     if (!applied) return committed;
     if (!movesThreadToTop(t.messages[idx]) && movesThreadToTop(next)) this.noteThreadActivity(threadId, next.at, true, next.turnCompletedAt ?? next.at);
@@ -2040,9 +2058,19 @@ export class Store {
     if (!bot || !task) return null;
     if (patch.projectId !== undefined && !this.project(botId, patch.projectId)) return null;
     const revocation = keptRevocation(threadApproval(task, bot), threadApproval({ ...task, ...patch }, bot), patch);
+    const hadIncognito = isIncognitoTask(task);
+    const touchesIncognito = Object.prototype.hasOwnProperty.call(patch, "incognito");
+    const existingIncognito = task.incognito ? structuredClone(task.incognito) : undefined;
     this.commitBotChange(bot, "the thread change", () => {
       for (const key of TASK_PATCH_FIELDS) {
         if (Object.prototype.hasOwnProperty.call(patch, key)) Object.assign(task, { [key]: structuredClone(patch[key]) });
+      }
+      if (touchesIncognito) {
+        if (patch.incognito) {
+          task.incognito = mergeIncognito(existingIncognito, patch.incognito, Date.now());
+        } else {
+          delete task.incognito;
+        }
       }
       if (patch.unread !== undefined && !Object.prototype.hasOwnProperty.call(patch, "heldUnread")) delete task.heldUnread;
       if (task.snoozedUntil === 0 && patch.unread === true) task.snoozedUntil = undefined;
@@ -2052,6 +2080,12 @@ export class Store {
       if (bot.threadId === threadId) this.mirrorActiveTask(bot, task);
       bot.unread = bot.tasks!.some(taskCountsAsBotUnread);
     }, revocation && (() => Object.assign(task, revocation)), touchesPermissions(patch) ? false : deferrablePatch(patch, options.turnEnd) && !(task.snoozedUntil === 0 && patch.unread === true) ? "later" : true);
+    if (touchesIncognito) {
+      const nowIncognito = isIncognitoTask(task);
+      if (nowIncognito || hadIncognito) {
+        mdb.setThreadIncognito(threadId, nowIncognito);
+      }
+    }
     this.emit({ type: "bot", botId, threadId });
     return task;
   }
@@ -2160,15 +2194,18 @@ export class Store {
   }
 
   createTask(botId: string, title?: string, activate = true, projectId?: string, openedBy?: TaskOpenedBy, approvalMode?: NewThreadLevel,
-    modelSelection?: ModelSelection, cwd?: string, beforeShown?: (task: TaskRecord) => void): TaskRecord | null {
+    modelSelection?: ModelSelection, cwd?: string, beforeShown?: (task: TaskRecord) => void,
+    incognitoOrOptions?: IncognitoInput | { incognito: IncognitoInput }): TaskRecord | null {
     const bot = this.own(botId);
     if (!bot) return null;
     if (projectId !== undefined && !this.project(botId, projectId)) return null;
-    const task = buildTask(bot, title, projectId, openedBy, approvalMode, modelSelection, cwd);
+    const incognito = incognitoOrOptions && "incognito" in incognitoOrOptions ? incognitoOrOptions.incognito : incognitoOrOptions;
+    const task = buildTask(bot, title, projectId, openedBy, approvalMode, modelSelection, cwd, incognito);
     this.commitBotChange(bot, "the new thread", () => {
       bot.tasks = [task, ...(bot.tasks ?? [])];
       if (activate) this.mirrorActiveTask(bot, task);
     });
+    if (isIncognitoTask(task)) mdb.setThreadIncognito(task.threadId, true);
     beforeShown?.(task); this.emit({ type: "bot", botId });
     return task;
   }

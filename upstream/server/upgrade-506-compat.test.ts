@@ -1,5 +1,5 @@
 // Upgrade compatibility for synthetic 504 / 505 data samples. No real user data.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -21,7 +21,7 @@ function sample(): { botId: string; threadId: string; userText: string; replyTex
   const bot = store.createBot({ name: "Synthetic legacy bot" });
   const user = store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "draft: keep my 504 note", sendId: "send-504-0001" });
   const reply = store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "504 answer with attachment",
-    attachments: [{ kind: "file", name: "report.txt", mime: "text/plain", path: "/api/attachments/synthetic-504.txt", size: 12 }] });
+    attachments: [{ kind: "file", name: "report.txt", mime: "text/plain", path: "/api/attachments/synthetic-504.txt" }] });
   // Preference-like config sample.
   writeFileSync(join(DATA_DIR, "config.json"), JSON.stringify({ features: { showToolCalls: true }, language: "zh", theme: "dark" }));
   return { botId: bot.id, threadId: bot.threadId, userText: user.text ?? "", replyText: reply.text ?? "" };
@@ -38,7 +38,7 @@ describe("504/505 synthetic data upgrades to 506", () => {
     const configBefore = readFileSync(join(DATA_DIR, "config.json"), "utf8");
 
     closeMessageDb();
-    const upgraded = new Store((i) => menu(i));
+    const upgraded = new Store(() => menu(1));
     expect(upgraded.bot(original.botId)?.name).toBe("Synthetic legacy bot");
     expect(upgraded.bot(original.botId)?.busy).toBe(false);
     const messages = upgraded.messagesFor(original.threadId);

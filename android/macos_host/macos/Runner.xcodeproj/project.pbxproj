@@ -29,6 +29,7 @@
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		C404A01F440000A100404001 /* ChatAttachmentDrop.swift in Sources */ = {isa = PBXBuildFile; fileRef = C404A01F440000A100404002 /* ChatAttachmentDrop.swift */; };
 		A1B2C3D42000A00000000001 /* MozeFrontendBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */; };
+		E08600010000000000000001 /* MozeObjCExceptionCatcher.m in Sources */ = {isa = PBXBuildFile; fileRef = E08600010000000000000002 /* MozeObjCExceptionCatcher.m */; };
 		A1B2C3D42000B00000000001 /* MozeFileReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */; };
 		E080A0800000000000000001 /* MozeFileActionLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = E080A0800000000000000002 /* MozeFileActionLedger.swift */; };
 		A1B2C3D42000C00000000001 /* MozeRemoteEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */; };
@@ -86,6 +87,9 @@
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
 		C404A01F440000A100404002 /* ChatAttachmentDrop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatAttachmentDrop.swift; sourceTree = "<group>"; };
 		A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFrontendBridge.swift; sourceTree = "<group>"; };
+		E08600010000000000000002 /* MozeObjCExceptionCatcher.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MozeObjCExceptionCatcher.m; sourceTree = "<group>"; };
+		E08600010000000000000003 /* MozeObjCExceptionCatcher.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = MozeObjCExceptionCatcher.h; sourceTree = "<group>"; };
+		E08600010000000000000004 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Runner-Bridging-Header.h"; sourceTree = "<group>"; };
 		A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFileReceiver.swift; sourceTree = "<group>"; };
 		E080A0800000000000000002 /* MozeFileActionLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeFileActionLedger.swift; sourceTree = "<group>"; };
 		A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MozeRemoteEditor.swift; sourceTree = "<group>"; };
@@ -196,6 +200,9 @@
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				C404A01F440000A100404002 /* ChatAttachmentDrop.swift */,
 				A1B2C3D42000A00000000002 /* MozeFrontendBridge.swift */,
+				E08600010000000000000003 /* MozeObjCExceptionCatcher.h */,
+				E08600010000000000000002 /* MozeObjCExceptionCatcher.m */,
+				E08600010000000000000004 /* Runner-Bridging-Header.h */,
 				A1B2C3D42000B00000000002 /* MozeFileReceiver.swift */,
 				E080A0800000000000000002 /* MozeFileActionLedger.swift */,
 				A1B2C3D42000C00000000002 /* MozeRemoteEditor.swift */,
@@ -409,6 +416,7 @@
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
 				C404A01F440000A100404001 /* ChatAttachmentDrop.swift in Sources */,
 				A1B2C3D42000A00000000001 /* MozeFrontendBridge.swift in Sources */,
+				E08600010000000000000001 /* MozeObjCExceptionCatcher.m in Sources */,
 				A1B2C3D42000B00000000001 /* MozeFileReceiver.swift in Sources */,
 				E080A0800000000000000001 /* MozeFileActionLedger.swift in Sources */,
 				A1B2C3D42000C00000000001 /* MozeRemoteEditor.swift in Sources */,
@@ -554,6 +562,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -686,6 +695,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -706,6 +716,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",

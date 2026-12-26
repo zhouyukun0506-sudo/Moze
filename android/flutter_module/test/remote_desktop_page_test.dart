@@ -190,14 +190,14 @@ void main() {
     await t.pump();
     final stale=find.byKey(const ValueKey('mac-desktop-stale'));
     final right=find.byKey(const ValueKey('right-click'));
-    for(var seq=1;seq<=80;seq++){
+      for(var seq=1;seq<=80;seq++){
       video.success({'textureId':1,'rendered':1,'seq':seq});
       await t.pump();await t.pump(const Duration(milliseconds:750));
       expect(stale,findsNothing);
     }
     expect(starts,1);
     video.success({'textureId':1,'seq':80,'rendered':1});
-    await t.pump(const Duration(milliseconds:800));
+    await t.pump(const Duration(milliseconds:3600));
     expect(stale,findsOneWidget);
     await t.tap(right);await t.pump();expect(inputs,0);
     await t.pump(const Duration(milliseconds:1100));
@@ -236,7 +236,8 @@ void main() {
     final stale=find.byKey(const ValueKey('mac-desktop-stale'));
     await emit(8999);await emit(9000);
     expect(find.byKey(const ValueKey('mac-desktop-frame')),findsOneWidget);
-    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump(const Duration(seconds: 26));
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);await t.pump();
     await emit(1);await emit(1);expect(stale,findsOneWidget);
     await emit(2);expect(stale,findsNothing);
@@ -267,17 +268,17 @@ void main() {
       await tester.pumpWidget(const MaterialApp(
         home: RemoteDesktopPage(computer: {'id': 'test', 'label': 'Mac'})));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 1500));
+      await tester.pump(const Duration(milliseconds: 2500));
       sink.success({
         'textureId': 12, 'fps': 30, 'outputs': 15, 'rendered': hasFrame ? 15 : 0,
       });
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 1200));
+      await tester.pump(const Duration(milliseconds: 2200));
       expect(stops, hasFrame ? 0 : 1);
       if (hasFrame) {
         sink.success({'textureId': 12, 'fps': 0, 'rendered': 0});
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.pump(const Duration(milliseconds: 2500));
       }
       await tester.pump();
       expect(stops, 1);
@@ -321,7 +322,7 @@ void main() {
     expect(sent, isEmpty);
 
     video.success({'textureId': 7, 'seq': 42, 'rendered': 1,
-      'receivedAt': DateTime.now().millisecondsSinceEpoch - 3000});
+      'receivedAt': DateTime.now().millisecondsSinceEpoch - 4000});
     await tester.pump();
     expect(stale, findsOneWidget);
     // A real first picture may have no rate sample yet.
@@ -346,7 +347,7 @@ void main() {
     await tester.tap(drag);
     await tester.pump();
     expect(sent.last['action'], 'down');
-    await tester.pump(const Duration(milliseconds: 1501));
+    await tester.pump(const Duration(milliseconds: 3501));
     expect(stale, findsOneWidget);
     expect(sent.last['action'], 'up');
     sent.clear();
@@ -415,7 +416,7 @@ void main() {
       fail('A fresh JPEG was not displayed');
     }
     // Stale initial cache, even with a valid image and never-seen sequence.
-    stream.success({'bytes': png, 'sequence': 1, 'hostAgeMs': 3100});
+    stream.success({'bytes': png, 'sequence': 1, 'hostAgeMs': 4100});
     await tester.pump(const Duration(milliseconds: 120));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 60)));
     await tester.pump();
@@ -1304,6 +1305,49 @@ void main() {
     expect(sessions.length, greaterThanOrEqualTo(2));
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('short background switch keeps H.264 stream alive without stopping',
+      (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    late MockStreamHandlerEventSink video;
+    var starts = 0;
+    var stops = 0;
+    messenger.setMockStreamHandler(_desktopVideoEvents,
+        MockStreamHandler.inline(onListen: (_, sink) { video = sink; }));
+    messenger.setMockStreamHandler(streamChannel,
+        MockStreamHandler.inline(onListen: (_, sink) {}));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getComputerDesktopInfo') {
+        return {'running': true, 'screenRecording': true, 'accessibility': true};
+      }
+      if (call.method == 'startDesktopVideo') return {'textureId': ++starts};
+      if (call.method == 'stopDesktopVideo') {
+        stops++;
+        return null;
+      }
+      return null;
+    });
+    await tester.pumpWidget(const MaterialApp(
+        home: RemoteDesktopPage(computer: {'id': 'fixture', 'label': 'Mac'})));
+    await tester.pump();
+    video.success({'textureId': 1, 'rendered': 1, 'width': 1280, 'height': 832, 'seq': 1});
+    await tester.pump();
+    expect(starts, 1);
+    expect(stops, 0);
+
+    // Transient inactive / short background (< 25s) must keep the live stream intact.
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 3));
+    expect(stops, 0);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(stops, 0);
+    expect(starts, 1);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('rotation and device switch release held input and fence the old Mac',

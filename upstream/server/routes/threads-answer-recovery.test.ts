@@ -97,13 +97,13 @@ describe("answer recovery routes (items 20-23)", () => {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sendId, text: "hello" }),
     });
     expect(await sendStatus.json()).toEqual({ verified: true, state: "confirmed", messageId: "user-1" });
-    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?sendId=${sendId}`)).json();
+    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?sendId=${sendId}`)).json() as Record<string, any>;
     expect(status).toMatchObject({
       verified: true, state: "completed", reason: "terminal_ok", runId: "t1", requestMessageId: u1.id,
       replyText: "final answer", capabilities: { version: 1, answerStatus: true, snapshot: true, safeContinue: false, idempotentContinue: false },
     });
     expect(status.replyMessageId).toBeTruthy();
-    const recovery = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-recovery?sendId=${sendId}`)).json();
+    const recovery = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-recovery?sendId=${sendId}`)).json() as Record<string, any>;
     expect(recovery.state).toBe("completed");
     expect(recovery.snapshot.messages.map((m: { text?: string }) => m.text)).toContain("final answer");
     expect(starts).toBe(0);
@@ -122,7 +122,7 @@ describe("answer recovery routes (items 20-23)", () => {
       continueAnswer: async () => { starts += 1; return { turnId: "t2" }; },
       ledger: new ContinueReceiptLedger({ file: tempFile() }),
     });
-    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?messageId=${u1.id}`)).json();
+    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?messageId=${u1.id}`)).json() as Record<string, any>;
     expect(status.state).toBe("generating");
     expect(status.partialText).toBe("streamed so far");
     expect(status.live.toolCards).toHaveLength(1);
@@ -157,7 +157,7 @@ describe("answer recovery routes (items 20-23)", () => {
       continueAnswer: async () => { starts += 1; return { turnId: "t2" }; },
       ledger: new ContinueReceiptLedger(),
     });
-    const status = await (await fetch(`${memoryBase}/api/threads/${bot.threadId}/answer-recovery?messageId=${u1.id}`)).json();
+    const status = await (await fetch(`${memoryBase}/api/threads/${bot.threadId}/answer-recovery?messageId=${u1.id}`)).json() as Record<string, any>;
     expect(status.state).toBe("interrupted");
     expect(status.canContinue).toBe(false);
     expect(status.capabilities).toMatchObject({ safeContinue: false, idempotentContinue: false });
@@ -191,7 +191,7 @@ describe("answer recovery routes (items 20-23)", () => {
     expect(starts).toBe(0);
 
     // Reads never start anything.
-    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?sendId=${sendId}`)).json();
+    const status = await (await fetch(`${base}/api/threads/${bot.threadId}/answer-status?sendId=${sendId}`)).json() as Record<string, any>;
     expect(status).toMatchObject({ state: "interrupted", runId: "t1", canContinue: true, partialText: "partial code" });
     expect(status.capabilities).toMatchObject({ safeContinue: true, idempotentContinue: true });
     expect(starts).toBe(0);
@@ -246,7 +246,7 @@ describe("answer recovery routes (items 20-23)", () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     const second = await post(continueIdB);
     expect(second.status).toBe(409);
-    expect(["continue_in_progress", "already_continued"]).toContain((await second.json()).code);
+    expect(["continue_in_progress", "already_continued"]).toContain(((await second.json()) as Record<string, any>).code);
     expect(starts).toBe(1);
     gate.resolve();
     const firstResponse = await first;
@@ -283,7 +283,7 @@ describe("answer recovery routes (items 20-23)", () => {
       ledger: new ContinueReceiptLedger({ file: tempFile() }),
       continueAnswer: async () => { otherStarts += 1; return { turnId: "t9" }; },
     });
-    const stoppedStatus = await (await fetch(`${stoppedBase}/api/threads/${bot.threadId}/answer-status?messageId=${u1.id}`)).json();
+    const stoppedStatus = await (await fetch(`${stoppedBase}/api/threads/${bot.threadId}/answer-status?messageId=${u1.id}`)).json() as Record<string, any>;
     expect(stoppedStatus.state).toBe("stopped");
     const stoppedPost = await fetch(`${stoppedBase}/api/threads/${bot.threadId}/continue-answer`, {
       method: "POST", headers: { "content-type": "application/json" },

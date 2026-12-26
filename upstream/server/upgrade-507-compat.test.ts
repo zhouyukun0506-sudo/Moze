@@ -21,7 +21,7 @@ function sample(): { botId: string; threadId: string; userText: string; replyTex
   const bot = store.createBot({ name: "Synthetic 506 bot" });
   const user = store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "draft: keep my 506 note", sendId: "send-506-0001" });
   const reply = store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "506 answer with an artifact",
-    attachments: [{ kind: "file", name: "report-506.txt", mime: "text/plain", path: "/api/attachments/synthetic-506.txt", size: 12 }] });
+    attachments: [{ kind: "file", name: "report-506.txt", mime: "text/plain", path: "/api/attachments/synthetic-506.txt" }] });
   writeFileSync(join(DATA_DIR, "config.json"), JSON.stringify({ features: { showToolCalls: false }, language: "zh", theme: "light" }));
   return { botId: bot.id, threadId: bot.threadId, userText: user.text ?? "", replyText: reply.text ?? "" };
 }
@@ -34,7 +34,7 @@ describe("506 synthetic data upgrades to 507", () => {
     closeMessageDb();
 
     expect(() => checkDataFormat(DATA_DIR, "0.5.7")).not.toThrow();
-    const upgraded = new Store((i) => menu(i));
+    const upgraded = new Store(() => menu(1));
     expect(upgraded.bot(original.botId)?.name).toBe("Synthetic 506 bot");
     const messages = upgraded.messagesFor(original.threadId);
     expect(messages.map((m) => m.text)).toContain(original.userText);

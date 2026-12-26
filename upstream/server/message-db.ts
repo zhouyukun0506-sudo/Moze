@@ -57,6 +57,7 @@ function open(): DatabaseSync {
       kind TEXT NOT NULL,
       text TEXT,
       json TEXT NOT NULL,
+      search_excluded INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (thread_id, id)
     );
     CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
@@ -75,6 +76,9 @@ function open(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS thread_state (
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS incognito_threads (
+      thread_id TEXT PRIMARY KEY
     );
     CREATE TABLE IF NOT EXISTS chat_followups (
       id TEXT PRIMARY KEY,
@@ -132,6 +136,10 @@ export function describeMissingFts5(error: unknown): Error | null {
 function ensureRecallIndex(db: DatabaseSync): void {
   try {
     ensureSearchIndex(db, { table: "messages", fts: "messages_fts", view: "messages_search", triggerPrefix: "messages_fts" });
+    const cols = db.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "search_excluded")) {
+      db.exec("ALTER TABLE messages ADD COLUMN search_excluded INTEGER NOT NULL DEFAULT 0");
+    }
   } catch (error) {
     throw describeMissingFts5(error) ?? error;
   }
@@ -139,11 +147,16 @@ function ensureRecallIndex(db: DatabaseSync): void {
 
 // INSERT OR REPLACE skips the delete trigger (SQLite fires it only with recursive triggers on), so upsert to keep FTS in step.
 const UPSERT_MESSAGE =
-  "INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+  "INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text, search_excluded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
   "ON CONFLICT(thread_id, id) DO UPDATE SET at = excluded.at, role = excluded.role, kind = excluded.kind, " +
-  "text = excluded.text, json = excluded.json, search_text = excluded.search_text";
-const messageRow = (threadId: string, message: Message) =>
-  [threadId, message.id, message.at, message.role, message.kind, message.text ?? null, JSON.stringify(message), cjkSearchText(message.text)] as const;
+  "text = excluded.text, json = excluded.json, search_text = excluded.search_text, search_excluded = excluded.search_excluded";
+export interface MessageWriteOptions { skipFts?: boolean }
+
+// skipFts writes an empty search_text (coalesce(search_text, text) picks it over text) and search_excluded = 1, so both
+// FTS and non-CJK substring search permanently ignore messages authored during an incognito period even after turning
+// incognito off for the thread.
+const messageRow = (threadId: string, message: Message, skipFts = false) =>
+  [threadId, message.id, message.at, message.role, message.kind, message.text ?? null, JSON.stringify(message), skipFts ? "" : cjkSearchText(message.text), skipFts ? 1 : 0] as const;
 
 const ACTIVE_LEAF = "SELECT active_leaf_id FROM thread_state WHERE thread_id = ?";
 function db(): DatabaseSync {
@@ -487,21 +500,33 @@ function importLegacy(threadId: string, legacyFile: string): ThreadRows {
   return { messages, activeLeafId };
 }
 
-export function insertMessage(threadId: string, message: Message): void {
-  const row = messageRow(threadId, message); prepared(UPSERT_MESSAGE).run(...row); messageWritten(row[6]);
+export function insertMessage(threadId: string, message: Message, options?: MessageWriteOptions): void {
+  const row = messageRow(threadId, message, options?.skipFts);
+  prepared(UPSERT_MESSAGE).run(...row);
+  messageWritten(row[6]);
 }
 
 /** `relinked`: adds `messages` to a conversation that has rows; each row it names changes only its parentId, and an id it already has fails the whole import. */
-export function importThread(threadId: string, messages: Message[], activeLeafId: string | null, relinked?: ReadonlyArray<{ id: string; parentId: string | null }>): void {
+export function importThread(
+  threadId: string,
+  messages: Message[],
+  activeLeafId: string | null,
+  relinked?: ReadonlyArray<{ id: string; parentId: string | null }>,
+  options?: { skipFts?: boolean; incognito?: boolean },
+): void {
   transaction((database) => {
     if (!relinked && (database.prepare("SELECT 1 FROM messages WHERE thread_id = ? LIMIT 1").get(threadId) ||
         database.prepare("SELECT 1 FROM thread_state WHERE thread_id = ?").get(threadId))) {
       throw new Error("Cannot import over an existing conversation");
     }
-    const insert = relinked && database.prepare("INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    if (options?.incognito) {
+      database.prepare("INSERT OR IGNORE INTO incognito_threads (thread_id) VALUES (?)").run(threadId);
+    }
+    const skipFts = options?.skipFts === true || options?.incognito === true;
+    const insert = relinked && database.prepare("INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text, search_excluded) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     for (const message of messages) {
-      if (insert) { const row = messageRow(threadId, message); insert.run(...row); messageWritten(row[6]); }
-      else insertMessage(threadId, message);
+      if (insert) { const row = messageRow(threadId, message, skipFts); insert.run(...row); messageWritten(row[6]); }
+      else insertMessage(threadId, message, { skipFts });
     }
     const link = database.prepare("UPDATE messages SET json = json_set(json, '$.parentId', ?) WHERE thread_id = ? AND id = ?");
     for (const row of relinked ?? []) { link.run(row.parentId, threadId, row.id); messageWritten(JSON.stringify(row.parentId)); }
@@ -509,15 +534,23 @@ export function importThread(threadId: string, messages: Message[], activeLeafId
   });
 }
 
-export function appendMessage(threadId: string, message: Message): void {
+export function appendMessage(threadId: string, message: Message, options?: MessageWriteOptions): void {
   transaction(() => {
-    insertMessage(threadId, message);
+    insertMessage(threadId, message, options);
     setActiveLeaf(threadId, message.id);
   });
 }
 
-export function updateMessage(threadId: string, message: Message): void {
-  const json = JSON.stringify(message); prepared("UPDATE messages SET at = ?, role = ?, kind = ?, text = ?, json = ?, search_text = ? WHERE thread_id = ? AND id = ?").run(message.at, message.role, message.kind, message.text ?? null, json, cjkSearchText(message.text), threadId, message.id); messageWritten(json);
+export function updateMessage(threadId: string, message: Message, options?: MessageWriteOptions): void {
+  const json = JSON.stringify(message);
+  if (options?.skipFts) {
+    prepared("UPDATE messages SET at = ?, role = ?, kind = ?, text = ?, json = ?, search_text = '', search_excluded = 1 WHERE thread_id = ? AND id = ?")
+      .run(message.at, message.role, message.kind, message.text ?? null, json, threadId, message.id);
+  } else {
+    prepared("UPDATE messages SET at = ?, role = ?, kind = ?, text = ?, json = ?, search_text = ?, search_excluded = CASE WHEN search_excluded = 1 THEN 1 ELSE 0 END WHERE thread_id = ? AND id = ?")
+      .run(message.at, message.role, message.kind, message.text ?? null, json, cjkSearchText(message.text), threadId, message.id);
+  }
+  messageWritten(json);
 }
 
 export function workingGoalRunMessages(): Array<{ threadId: string; message: Message }> {
@@ -701,6 +734,28 @@ export function deleteThread(threadId: string): void {
   deleteThreads([threadId]);
 }
 
+/** Marks or unmarks a thread as incognito in the search DB. Enabling immediately marks all existing rows excluded; disabling leaves prior private rows excluded permanently. */
+export function setThreadIncognito(threadId: string, incognito: boolean): void {
+  transaction((database) => {
+    if (incognito) {
+      database.prepare("INSERT OR IGNORE INTO incognito_threads (thread_id) VALUES (?)").run(threadId);
+      database.prepare("UPDATE messages SET search_text = '', search_excluded = 1 WHERE thread_id = ?").run(threadId);
+    } else {
+      database.prepare("DELETE FROM incognito_threads WHERE thread_id = ?").run(threadId);
+    }
+  });
+}
+
+/** Removes every message row and its FTS index entries for `threadId`, returning the number of rows deleted. */
+export function purgeThread(_botId: string, threadId: string): number {
+  return transaction((database) => {
+    const deleted = database.prepare("DELETE FROM messages WHERE thread_id = ?").run(threadId).changes;
+    database.prepare("DELETE FROM thread_state WHERE thread_id = ?").run(threadId);
+    database.prepare("DELETE FROM incognito_threads WHERE thread_id = ?").run(threadId);
+    return Number(deleted);
+  });
+}
+
 /** One transaction: every listed thread goes, or none does; `beforeCommit` throwing keeps them all. */
 export function deleteThreads(threadIds: readonly string[], beforeCommit?: () => void): void {
   if (threadIds.length === 0 && !beforeCommit) return;
@@ -709,6 +764,7 @@ export function deleteThreads(threadIds: readonly string[], beforeCommit?: () =>
       connection.prepare("DELETE FROM chat_followups WHERE thread_id = ?"),
       connection.prepare("DELETE FROM messages WHERE thread_id = ?"),
       connection.prepare("DELETE FROM thread_state WHERE thread_id = ?"),
+      connection.prepare("DELETE FROM incognito_threads WHERE thread_id = ?"),
       connection.prepare("DELETE FROM notification_log WHERE thread_id = ?"),
     ];
     for (const id of threadIds) for (const statement of statements) statement.run(id);

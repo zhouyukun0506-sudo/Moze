@@ -82,6 +82,7 @@ data class ThreadSummary(
     val heldUnread: Boolean = false,
     val originThreadId: String? = null,
     val originMessageId: String? = null,
+    val incognito: Map<String, Any?>? = null,
 ) {
     val exists: Boolean get() = threadId.isNotBlank()
 }

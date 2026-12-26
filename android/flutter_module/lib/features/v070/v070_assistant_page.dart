@@ -20,6 +20,7 @@ import 'v070_ui_common.dart';
 import 'unified_pending_panel_080.dart';
 import 'personal_tools_page_080.dart';
 import 'v070_watch.dart';
+import '../../app/moze_error_boundary.dart';
 
 class MozeV070AssistantPage extends StatefulWidget {
   const MozeV070AssistantPage({
@@ -527,7 +528,7 @@ class _MozeV070AssistantPageState extends State<MozeV070AssistantPage> {
       callback();
       return;
     }
-    unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeV070SchedulePage(
         workspaceScope: widget.workspaceScope,
       ),
@@ -540,7 +541,7 @@ class _MozeV070AssistantPageState extends State<MozeV070AssistantPage> {
       callback();
       return;
     }
-    unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeV070FollowUpsPage(
         workspaceScope: widget.workspaceScope,
       ),
@@ -553,7 +554,7 @@ class _MozeV070AssistantPageState extends State<MozeV070AssistantPage> {
       callback();
       return;
     }
-    unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeV070PreferencesPage(
         workspaceScope: widget.workspaceScope,
         onOpenSchedule: _openSchedule,
@@ -567,7 +568,7 @@ class _MozeV070AssistantPageState extends State<MozeV070AssistantPage> {
       callback();
       return;
     }
-    unawaited(Navigator.of(context).push<void>(MaterialPageRoute(
+    unawaited(Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeV070DelegationPage(
         workspaceScope: widget.workspaceScope,
       ),
@@ -977,7 +978,7 @@ class _MozeV070AssistantPageState extends State<MozeV070AssistantPage> {
                       ActionChip(
                         label: Text(e.$1),
                         onPressed: () {
-                          Navigator.of(context).push<void>(MaterialPageRoute<void>(
+                          Navigator.of(context).push<void>(MozePageRoute<void>(
                             builder: (_) => MozePersonalToolsPage(
                               workspaceScope: widget.workspaceScope,
                               initialTab: e.$2,

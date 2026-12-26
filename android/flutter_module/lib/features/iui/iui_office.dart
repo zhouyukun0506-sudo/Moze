@@ -2223,10 +2223,14 @@ class _IuiBatchPreviewViewState extends State<IuiBatchPreviewView> {
         unverifiedCount +
         cancelledCount +
         undoneCount;
-    final unexecutedCancelled =
-        (plannedTotal - otherTerminal) > 0 ? (plannedTotal - otherTerminal) : 0;
+    final hasAttempted = otherTerminal > 0;
+    final unexecutedCancelled = hasAttempted && (plannedTotal - otherTerminal) > 0
+        ? (plannedTotal - otherTerminal)
+        : 0;
     final displayCancelled = cancelledCount + unexecutedCancelled;
-    final attemptedTotal = plannedTotal >= otherTerminal ? plannedTotal : otherTerminal;
+    final attemptedTotal = hasAttempted
+        ? (plannedTotal >= otherTerminal ? plannedTotal : otherTerminal)
+        : 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2245,7 +2249,7 @@ class _IuiBatchPreviewViewState extends State<IuiBatchPreviewView> {
             ),
           ],
         ),
-        if (attemptedTotal > 0)
+        if (hasAttempted && attemptedTotal > 0)
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: Column(

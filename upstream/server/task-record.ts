@@ -1,6 +1,6 @@
 import { approvalModeFor, type ApprovalMode } from "../shared/approval-mode.ts";
 import { sameModelSelection } from "../shared/thread-model.ts";
-import type { TaskOpenedBy } from "../shared/wire.ts";
+import type { TaskOpenedBy, ThreadIncognito } from "../shared/wire.ts";
 import { newId, type ModelSelection } from "./contracts.ts";
 import { mainThread } from "./main-thread.ts";
 import type { BotRecord, TaskRecord } from "./store.ts";
@@ -36,8 +36,65 @@ export type NewThreadLevel = "ask" | "full" | { from: ApprovalMode };
 
 const levelFrom = (bot: BotRecord, mode: ApprovalMode) => ({ approvalMode: mode, autoApprove: mode === "auto", alwaysAllow: [...(bot.alwaysAllow ?? [])] });
 
+export type IncognitoInput = Omit<ThreadIncognito, "startedAt"> & { startedAt?: number };
+
+export function normalizeIncognito(input: IncognitoInput, now: number = Date.now()): ThreadIncognito {
+  const startedAt = typeof input.startedAt === "number" && Number.isFinite(input.startedAt) ? input.startedAt : now;
+  const ttlMs = typeof input.ttlMs === "number" && Number.isFinite(input.ttlMs) && input.ttlMs > 0 ? input.ttlMs : undefined;
+  const expiresAt = typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt)
+    ? input.expiresAt
+    : ttlMs !== undefined ? startedAt + ttlMs : undefined;
+  return {
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(input.localOnly !== undefined ? { localOnly: Boolean(input.localOnly) } : {}),
+    startedAt,
+  };
+}
+
+/**
+ * Merges a partial incognito patch onto an existing incognito setting.
+ * Changing `ttlMs` (without an explicit `expiresAt`) resets `startedAt = now`
+ * and recomputes `expiresAt = now + ttlMs` so the new TTL takes effect immediately.
+ */
+export function mergeIncognito(
+  existing: ThreadIncognito | undefined,
+  incoming: IncognitoInput,
+  now: number = Date.now(),
+): ThreadIncognito {
+  const ttlChanged = incoming.ttlMs !== undefined && incoming.ttlMs !== existing?.ttlMs;
+  const hasExplicitExpires = incoming.expiresAt !== undefined;
+  const mergedLocalOnly = incoming.localOnly !== undefined ? Boolean(incoming.localOnly) : existing?.localOnly;
+  const mergedTtl = incoming.ttlMs !== undefined ? incoming.ttlMs : existing?.ttlMs;
+  const startedAt: number = hasExplicitExpires
+    ? (incoming.startedAt ?? existing?.startedAt ?? now)
+    : ttlChanged || !existing
+      ? (incoming.startedAt ?? now)
+      : existing.startedAt ?? now;
+  const expiresAt = hasExplicitExpires
+    ? incoming.expiresAt
+    : ttlChanged
+      ? (typeof mergedTtl === "number" && mergedTtl > 0 ? startedAt + mergedTtl : undefined)
+      : existing?.expiresAt ?? (typeof mergedTtl === "number" && mergedTtl > 0 ? startedAt + mergedTtl : undefined);
+  return normalizeIncognito({
+    ...(mergedTtl !== undefined ? { ttlMs: mergedTtl } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(mergedLocalOnly !== undefined ? { localOnly: mergedLocalOnly } : {}),
+    startedAt,
+  }, now);
+}
+
+export function isIncognitoTask(task: { incognito?: unknown } | null | undefined): boolean {
+  return Boolean(task && task.incognito && typeof task.incognito === "object");
+}
+
+export function isIncognitoExpired(task: { incognito?: { expiresAt?: number } } | null | undefined, now: number = Date.now()): boolean {
+  const expiresAt = task?.incognito?.expiresAt;
+  return isIncognitoTask(task) && typeof expiresAt === "number" && expiresAt <= now;
+}
+
 export function buildTask(bot: BotRecord, title?: string, projectId?: string, openedBy?: TaskOpenedBy,
-  approvalMode?: NewThreadLevel, modelSelection?: ModelSelection, cwd?: string | null): TaskRecord {
+  approvalMode?: NewThreadLevel, modelSelection?: ModelSelection, cwd?: string | null, incognito?: IncognitoInput): TaskRecord {
   const createdAt = Date.now();
   return {
     threadId: newId(),
@@ -48,6 +105,7 @@ export function buildTask(bot: BotRecord, title?: string, projectId?: string, op
     ...(projectId ? { projectId } : {}),
     ...(openedBy ? { openedBy: structuredClone(openedBy) } : {}),
     resumeCursors: {},
+    ...(incognito ? { incognito: normalizeIncognito(incognito, createdAt) } : {}),
     ...(modelSelection && !sameModelSelection(modelSelection, bot.modelSelection) ? { modelSelection: structuredClone(modelSelection) } : {}),
     ...(typeof approvalMode === "string" ? { approvalMode, autoApprove: false, alwaysAllow: [] } : approvalMode ? levelFrom(bot, approvalMode.from) : botLevel(bot)),
     unread: false,

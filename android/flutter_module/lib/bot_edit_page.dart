@@ -13,6 +13,7 @@ import 'bot_avatar_paint.dart';
 import 'design_system/moze_style.dart';
 import 'moze_assets.dart';
 import 'core/moze_diagnostics_log.dart';
+import 'app/moze_error_boundary.dart';
 
 const _native = MethodChannel('com.openmausbot.android/frontend');
 
@@ -1013,7 +1014,7 @@ class _BotEditPageState extends State<BotEditPage> {
         title: Text(label, style: AppTextStyle.subheadline.of(context)),
         trailing: const AppIcon(Icons.chevron_right, size: 18),
         onTap: _saving ? null : () => Navigator.of(context).push<void>(
-          MaterialPageRoute<void>(builder: builder)),
+          MozePageRoute<void>(builder: builder)),
       );
     return _section(context, theme, scheme,
       _t(context,'Workspace tools','工作区工具'),[
@@ -1356,10 +1357,7 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
     try {
       final res = await callback();
       if (!mounted) return;
-      final next = (res['instances'] as List? ?? const [])
-          .whereType<Map>()
-          .map((e) => Map<String, Object?>.from(e))
-          .toList(growable: false);
+      final next = normalizeBotModelInstances(res['instances']);
       setState(() {
         _sheetInstances = next;
         _sheetCatalogError = res['error'] as String?;
@@ -1413,9 +1411,10 @@ class _ModelPickerSheetState extends State<_ModelPickerSheet> {
 
   List<_EffortChoice> _effortsFor(
       Map<String, Object?> instance, Map<String, Object?> model) {
-    final raw = (model['effortLevels'] as List?) ??
-        (instance['effortLevels'] as List?) ??
-        const [];
+    final rawEfforts = model['effortLevels'] ?? instance['effortLevels'];
+    final raw = rawEfforts is List
+        ? rawEfforts
+        : (rawEfforts is Map ? rawEfforts.values.toList(growable: false) : const []);
     return raw
         .map((entry) {
           if (entry is Map) {

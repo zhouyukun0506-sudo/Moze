@@ -21,6 +21,7 @@ import 'remote_desktop_page.dart';
 import 'widgets/moze_connection_preflight.dart';
 import 'widgets/moze_device_contact.dart';
 import 'widgets/moze_remote_theme_guard.dart';
+import 'app/moze_error_boundary.dart';
 
 const _frontend = MethodChannel('com.openmausbot.android/frontend');
 
@@ -337,7 +338,7 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage>
       if (mounted) unawaited(_load());
       return;
     }
-    await Navigator.of(context).push<void>(MaterialPageRoute(
+    await Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => MozeProtectedRemote(child: RemoteDesktopPage(computer: widget.computer)),
     ));
     if (mounted) unawaited(_load());
@@ -357,7 +358,7 @@ class _ComputerWorkspacePageState extends State<ComputerWorkspacePage>
       if (mounted) unawaited(_load());
       return;
     }
-    await Navigator.of(context).push<void>(MaterialPageRoute(
+    await Navigator.of(context).push<void>(MozePageRoute(
       builder: (_) => RemoteMacThreadPage(
         computer: widget.computer,
         botId: botId,
@@ -1262,7 +1263,7 @@ class _RemoteMacThreadPageState extends State<RemoteMacThreadPage> {
             tooltip: _t(context, 'Open Mac desktop', '全屏 Mac 桌面'),
             onPressed: () async {
               if (await openAndroidWindow('remote', {'computer': windowComputer(widget.computer)}) || !context.mounted) return;
-              await Navigator.of(context).push<void>(MaterialPageRoute(
+              await Navigator.of(context).push<void>(MozePageRoute(
                 builder: (_) => MozeProtectedRemote(child: RemoteDesktopPage(computer: widget.computer))));
             },
             icon: const AppIcon(Icons.screen_share_outlined),

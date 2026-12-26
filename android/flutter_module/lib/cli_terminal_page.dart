@@ -10,6 +10,7 @@ import 'app_icon.dart';
 import 'widgets/moze_settings_layout.dart';
 import 'moze_selectable_text.dart';
 import 'core/moze_diagnostics_log.dart';
+import 'app/moze_error_boundary.dart';
 
 /// Dedicated Android-only channel handled by `MozeCliTerminalChannel.kt`.
 ///
@@ -268,7 +269,7 @@ class _TerminalCliPageState extends State<TerminalCliPage> {
     _opening = true;
     final cwd = _cwd;
     try {
-      await Navigator.of(context).push<void>(MaterialPageRoute(
+      await Navigator.of(context).push<void>(MozePageRoute(
           builder: (_) =>
               InteractiveTerminal(cwd: cwd, suggestion: suggestion)));
       if (mounted) await _load();

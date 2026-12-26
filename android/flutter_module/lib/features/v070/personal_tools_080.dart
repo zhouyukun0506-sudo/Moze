@@ -16,6 +16,8 @@ List<String> mozeSelectedPartSteps(
   return steps.sublist(start, end);
 }
 
+enum MozeFsrsGrade { again, hard, good, easy }
+
 class MozeStudyReviewItem {
   MozeStudyReviewItem({
     required this.id,
@@ -29,6 +31,11 @@ class MozeStudyReviewItem {
     required this.nextReviewAtMs,
     required this.createdAtMs,
     this.reviewCount = 0,
+    this.stabilityDays = 1.0,
+    this.difficulty = 5.0,
+    this.lastReviewedAtMs,
+    this.sourcePage,
+    this.cropRegionNote = '',
   });
 
   final String id;
@@ -42,12 +49,22 @@ class MozeStudyReviewItem {
   final int nextReviewAtMs;
   final int createdAtMs;
   final int reviewCount;
+  final double stabilityDays;
+  final double difficulty;
+  final int? lastReviewedAtMs;
+  final int? sourcePage;
+  final String cropRegionNote;
 
   MozeStudyReviewItem copyWith({
     int? currentStepIndex,
     int? stage,
     int? nextReviewAtMs,
     int? reviewCount,
+    double? stabilityDays,
+    double? difficulty,
+    int? lastReviewedAtMs,
+    int? sourcePage,
+    String? cropRegionNote,
   }) =>
       MozeStudyReviewItem(
         id: id,
@@ -61,6 +78,11 @@ class MozeStudyReviewItem {
         nextReviewAtMs: nextReviewAtMs ?? this.nextReviewAtMs,
         createdAtMs: createdAtMs,
         reviewCount: reviewCount ?? this.reviewCount,
+        stabilityDays: stabilityDays ?? this.stabilityDays,
+        difficulty: difficulty ?? this.difficulty,
+        lastReviewedAtMs: lastReviewedAtMs ?? this.lastReviewedAtMs,
+        sourcePage: sourcePage ?? this.sourcePage,
+        cropRegionNote: cropRegionNote ?? this.cropRegionNote,
       );
 
   Map<String, Object?> toJson() => {
@@ -75,6 +97,11 @@ class MozeStudyReviewItem {
         'nextReviewAtMs': nextReviewAtMs,
         'createdAtMs': createdAtMs,
         'reviewCount': reviewCount,
+        'stabilityDays': stabilityDays,
+        'difficulty': difficulty,
+        if (lastReviewedAtMs != null) 'lastReviewedAtMs': lastReviewedAtMs,
+        if (sourcePage != null) 'sourcePage': sourcePage,
+        if (cropRegionNote.isNotEmpty) 'cropRegionNote': cropRegionNote,
       };
 
   static MozeStudyReviewItem? fromJson(Object? raw) {
@@ -91,33 +118,74 @@ class MozeStudyReviewItem {
       nextReviewAtMs: (raw['nextReviewAtMs'] as num?)?.toInt() ?? 0,
       createdAtMs: (raw['createdAtMs'] as num?)?.toInt() ?? 0,
       reviewCount: (raw['reviewCount'] as num?)?.toInt() ?? 0,
+      stabilityDays: (raw['stabilityDays'] as num?)?.toDouble() ?? 1.0,
+      difficulty: (raw['difficulty'] as num?)?.toDouble() ?? 5.0,
+      lastReviewedAtMs: (raw['lastReviewedAtMs'] as num?)?.toInt(),
+      sourcePage: (raw['sourcePage'] as num?)?.toInt(),
+      cropRegionNote: '${raw['cropRegionNote'] ?? ''}',
     );
   }
 }
 
-/// Spaced review: wrong resets stage to 0 (+12h), correct advances stage
-/// through [1,2,4,7,14,30] days while preserving current derivation step.
+/// FSRS-inspired spaced repetition review update.
+MozeStudyReviewItem mozeScheduleFsrsReview(
+  MozeStudyReviewItem item, {
+  required MozeFsrsGrade grade,
+  required int nowMs,
+}) {
+  final curD = item.difficulty.clamp(1.0, 10.0);
+  final curS = item.stabilityDays < 0.2 ? 0.5 : item.stabilityDays;
+  final (nextD, nextS, nextStage, intervalMs) = switch (grade) {
+    MozeFsrsGrade.again => (
+        (curD + 1.2).clamp(1.0, 10.0),
+        (curS * 0.45).clamp(0.25, 365.0),
+        0,
+        12 * 3600000,
+      ),
+    MozeFsrsGrade.hard => (
+        (curD + 0.35).clamp(1.0, 10.0),
+        (curS * 1.25).clamp(0.5, 365.0),
+        item.stage.clamp(0, 5),
+        ((curS * 1.25) * 86400000).round().clamp(12 * 3600000, 180 * 86400000),
+      ),
+    MozeFsrsGrade.good => (
+        (curD - 0.15).clamp(1.0, 10.0),
+        (curS * (1.85 - (curD - 5.0) * 0.08)).clamp(1.0, 365.0),
+        (item.stage + 1).clamp(0, 5),
+        ((curS * (1.85 - (curD - 5.0) * 0.08)) * 86400000)
+            .round()
+            .clamp(86400000, 365 * 86400000),
+      ),
+    MozeFsrsGrade.easy => (
+        (curD - 0.6).clamp(1.0, 10.0),
+        (curS * (2.6 - (curD - 5.0) * 0.1)).clamp(2.0, 365.0),
+        (item.stage + 2).clamp(0, 5),
+        ((curS * (2.6 - (curD - 5.0) * 0.1)) * 86400000)
+            .round()
+            .clamp(2 * 86400000, 365 * 86400000),
+      ),
+  };
+  return item.copyWith(
+    stage: nextStage,
+    stabilityDays: nextS,
+    difficulty: nextD,
+    lastReviewedAtMs: nowMs,
+    nextReviewAtMs: nowMs + intervalMs,
+    reviewCount: item.reviewCount + 1,
+  );
+}
+
+/// Spaced review compatibility helper mapping boolean correctness onto FSRS grades.
 MozeStudyReviewItem mozeRecordReviewResult(
   MozeStudyReviewItem item, {
   required bool correct,
   required int nowMs,
-}) {
-  const daysTable = [1, 2, 4, 7, 14, 30];
-  if (!correct) {
-    return item.copyWith(
-      stage: 0,
-      nextReviewAtMs: nowMs + 12 * 3600000,
-      reviewCount: item.reviewCount + 1,
+}) =>
+    mozeScheduleFsrsReview(
+      item,
+      grade: correct ? MozeFsrsGrade.good : MozeFsrsGrade.again,
+      nowMs: nowMs,
     );
-  }
-  final nextStage = (item.stage + 1).clamp(0, daysTable.length - 1);
-  final days = daysTable[nextStage];
-  return item.copyWith(
-    stage: nextStage,
-    nextReviewAtMs: nowMs + days * 86400000,
-    reviewCount: item.reviewCount + 1,
-  );
-}
 
 // ---------------------------------------------------------------- #40 旅行与生活决策
 class MozeTripInput {

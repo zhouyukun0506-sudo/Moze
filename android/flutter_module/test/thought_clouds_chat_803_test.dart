@@ -415,4 +415,36 @@ void main() {
       reason: 'hasMore=false must not call loadChatMessages for older pages',
     );
   });
+
+  testWidgets(
+      'scaffold leaks and tiny numeric fragments are filtered and cloud converges once reply text starts',
+      (tester) async {
+    const thread = 't-cloud-filter';
+    await mountChat(
+      tester,
+      threadId: thread,
+      messages: () => [
+        {'id': 'u1', 'role': 'user', 'kind': 'text', 'text': '展示所有 iui'},
+        {
+          'id': 'a1',
+          'role': 'bot',
+          'kind': 'text',
+          'turnId': 'turn-f1',
+          'streaming': true,
+          'reasoning': '1.\nUse\nAGENTS system says something internal\nToken budget check\nBig v2 answer\n整理一组交互式组件示例并按用途分组',
+          'text': '给你一套 Intelligence UI 全类型展示，按用途分组。',
+        },
+      ],
+      busy: () => true,
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('AGENTS system say…'), findsNothing);
+    expect(find.text('Token budget…'), findsNothing);
+    expect(find.text('Use…'), findsNothing);
+    expect(find.text('Big v2 answer…'), findsNothing);
+    // Reply text is already streaming, so the cloud must be converged to a single quiet chip.
+    expect(find.byKey(const ValueKey('cluster-quiet-chip')), findsOneWidget);
+    expect(find.byKey(const ValueKey('live-tail-thinking-cloud')), findsNothing);
+    expect(find.textContaining('给你一套 Intelligence UI 全类型展示'), findsOneWidget);
+  });
 }

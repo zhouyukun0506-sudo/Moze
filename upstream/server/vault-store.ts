@@ -184,26 +184,90 @@ function sameAccount(login: StoredLogin, input: NewLogin): boolean {
   return (!login.exactHost && !input.exactHost) || login.hosts.some((host) => input.hosts.includes(host));
 }
 
+export class VaultLockedError extends Error {
+  readonly code = "vault_locked";
+  constructor(message = "Saved logins vault is locked because existing encrypted data could not be decrypted with the current key.") {
+    super(message);
+    this.name = "VaultLockedError";
+  }
+}
+
 export class VaultStore {
   private readonly file: string;
   private readonly memberFile: string;
   private readonly keyFile: string;
   private readonly now: () => number;
   private readonly secretChanged: (id: string) => void;
+  private readonly requireMasterKey: boolean;
+  private masterKeyHex: string | null = null;
+  private malformedMasterKey = false;
   private cache: StoreFile | null = null;
+  private locked = false;
+  private lockReason: string | null = null;
   private unreadableWarned = false;
   version = 0;
 
   /** `secretChanged`: a saved secret's value or who may use it changed, or it is gone. */
-  constructor(options: { dataDir: string; now?: () => number; secretChanged?: (id: string) => void }) {
+  constructor(options: { dataDir: string; now?: () => number; secretChanged?: (id: string) => void; masterKeyHex?: string; requireMasterKey?: boolean }) {
     this.file = join(options.dataDir, LOGINS_FILE);
     this.memberFile = join(options.dataDir, MEMBER_SECRETS_FILE);
     this.keyFile = join(options.dataDir, LOGINS_KEY_FILE);
     this.now = options.now ?? Date.now;
     this.secretChanged = options.secretChanged ?? (() => {});
+    const requireEnv = process.env.OMB_VAULT_REQUIRE_MASTER_KEY?.trim().toLowerCase();
+    this.requireMasterKey = options.requireMasterKey ?? (requireEnv === "1" || requireEnv === "true");
+    const envKey = process.env.OMB_VAULT_KEY_HEX;
+    if (envKey !== undefined) delete process.env.OMB_VAULT_KEY_HEX;
+    const explicit = options.masterKeyHex?.trim();
+    const fromEnv = envKey?.trim();
+    for (const candidate of [explicit, fromEnv]) {
+      if (candidate !== undefined && candidate !== "") {
+        if (/^[0-9a-f]{64}$/iu.test(candidate)) {
+          this.masterKeyHex = candidate.toLowerCase();
+          this.malformedMasterKey = false;
+          break;
+        }
+        this.malformedMasterKey = true;
+      }
+    }
+  }
+
+  isLocked(): boolean {
+    if (this.cache === null) this.read();
+    return this.locked;
+  }
+
+  getLockReason(): string | null {
+    if (this.cache === null) this.read();
+    return this.lockReason;
+  }
+
+  /** Re-attempts decrypting locked vault files after the OS key becomes available again. */
+  unlock(masterKeyHex?: string): boolean {
+    const candidate = masterKeyHex?.trim();
+    if (candidate !== undefined && candidate !== "") {
+      if (/^[0-9a-f]{64}$/iu.test(candidate)) {
+        this.masterKeyHex = candidate.toLowerCase();
+        this.malformedMasterKey = false;
+      } else {
+        this.malformedMasterKey = true;
+        if (this.requireMasterKey && !this.masterKeyHex) {
+          this.locked = true;
+          this.lockReason = "vault master key is malformed; host policy requires a valid 64-hex OS master key";
+          return false;
+        }
+      }
+    }
+    this.cache = null;
+    this.locked = false;
+    this.lockReason = null;
+    this.read();
+    return !this.locked;
   }
 
   private key(create: boolean): string | null {
+    if (this.requireMasterKey) return this.masterKeyHex;
+    if (this.masterKeyHex) return this.masterKeyHex;
     try {
       const existing = readFileSync(this.keyFile, "utf8").trim();
       if (/^[0-9a-f]{64}$/u.test(existing)) return existing;
@@ -216,48 +280,119 @@ export class VaultStore {
     return key;
   }
 
+  private legacyFileKey(): string | null {
+    try {
+      const existing = readFileSync(this.keyFile, "utf8").trim();
+      return /^[0-9a-f]{64}$/iu.test(existing) ? existing.toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+
   private read(): StoreFile {
     if (this.cache) return this.cache;
     let data: StoreFile = EMPTY;
+    let migratedFromLegacy = false;
+    this.locked = false;
+    this.lockReason = null;
+    if (this.requireMasterKey && !this.masterKeyHex) {
+      this.locked = true;
+      this.lockReason = this.malformedMasterKey
+        ? "vault master key is malformed; host policy requires a valid 64-hex OS master key"
+        : "vault master key is required by host policy but unavailable";
+      if (!this.unreadableWarned) console.warn(`saved logins: vault is locked; ${this.lockReason}`);
+      this.unreadableWarned = true;
+      this.cache = EMPTY;
+      this.version++;
+      return EMPTY;
+    }
     if (existsSync(this.file)) {
       const key = this.key(false);
+      const raw = readFileSync(this.file);
       try {
         if (!key) throw new Error("missing key");
-        const disk = fileSchema.parse(JSON.parse(decryptBrowserState(readFileSync(this.file), key)));
+        const disk = fileSchema.parse(JSON.parse(decryptBrowserState(raw, key)));
         data = { ...disk, logins: disk.logins.map(fromDisk) };
       } catch {
-        // Never log an unreadable file's contents.
-        if (!this.unreadableWarned) console.warn("saved logins: the saved logins file could not be opened; it will be replaced on the next save");
-        this.unreadableWarned = true;
-        data = EMPTY;
+        // When an OS Keychain/Keystore master key is introduced over existing
+        // logins-key data, decrypt with the legacy file key and re-encrypt
+        // without ever deleting the legacy logins-key file.
+        const legacyKey = this.masterKeyHex ? this.legacyFileKey() : null;
+        if (legacyKey && legacyKey !== this.masterKeyHex) {
+          try {
+            const disk = fileSchema.parse(JSON.parse(decryptBrowserState(raw, legacyKey)));
+            data = { ...disk, logins: disk.logins.map(fromDisk) };
+            migratedFromLegacy = true;
+          } catch {
+            this.locked = true;
+            this.lockReason = "saved logins could not be decrypted with the provided master key or legacy file key";
+            if (!this.unreadableWarned) console.warn("saved logins: vault is locked; existing encrypted file was preserved");
+            this.unreadableWarned = true;
+            data = EMPTY;
+          }
+        } else {
+          // Never log an unreadable file's contents or overwrite it on subsequent writes.
+          this.locked = true;
+          this.lockReason = key ? "saved logins could not be decrypted with the current key" : "missing vault master key for existing encrypted file";
+          if (!this.unreadableWarned) console.warn("saved logins: vault is locked; existing encrypted file was preserved");
+          this.unreadableWarned = true;
+          data = EMPTY;
+        }
       }
     }
-    const members = this.readMembers();
+    const members = this.readMembers(migratedFromLegacy);
     if (members.length) data = { ...data, secrets: [...data.secrets ?? [], ...members] };
     this.cache = data;
     this.version++;
+    if (migratedFromLegacy && this.masterKeyHex && !this.locked) {
+      try {
+        this.write(data);
+      } catch {
+        // Keep migrated data in memory; leave existing encrypted file intact on failure.
+      }
+    }
     return data;
   }
 
-  private readMembers(): StoredSecret[] {
+  private readMembers(allowLegacyFallback = false): StoredSecret[] {
     if (!existsSync(this.memberFile)) return [];
+    const raw = readFileSync(this.memberFile);
     try {
       const key = this.key(false);
       if (!key) throw new Error("missing key");
-      return memberSecretsSchema.parse(JSON.parse(decryptBrowserState(readFileSync(this.memberFile), key))).secrets;
+      return memberSecretsSchema.parse(JSON.parse(decryptBrowserState(raw, key))).secrets;
     } catch {
-      if (!this.unreadableWarned) console.warn("saved logins: the members' secrets file could not be opened; it will be replaced on the next save");
+      const legacyKey = (allowLegacyFallback || this.masterKeyHex) ? this.legacyFileKey() : null;
+      if (legacyKey && legacyKey !== this.masterKeyHex) {
+        try {
+          return memberSecretsSchema.parse(JSON.parse(decryptBrowserState(raw, legacyKey))).secrets;
+        } catch {
+          // Fall through to lock below.
+        }
+      }
+      this.locked = true;
+      this.lockReason = this.lockReason ?? "members secrets could not be decrypted with the current key";
+      if (!this.unreadableWarned) console.warn("saved logins: members secrets vault is locked; existing encrypted file was preserved");
       this.unreadableWarned = true;
       return [];
     }
   }
 
   private write(data: StoreFile): void {
+    if (this.cache === null) this.read();
+    if (this.locked) {
+      throw new VaultLockedError(this.lockReason ?? undefined);
+    }
     const members = (data.secrets ?? []).filter((secret) => secret.person);
     const team = data.secrets?.filter((secret) => !secret.person);
     const parsed = fileSchema.parse({ ...data, logins: data.logins.map(toDisk), ...(team ? { secrets: team } : {}) });
     const ownParsed = memberSecretsSchema.parse({ version: 1, secrets: members });
-    const key = this.key(true)!;
+    const key = this.key(true);
+    if (!key) {
+      this.locked = true;
+      this.lockReason = this.lockReason ?? "vault master key is required by host policy but unavailable";
+      throw new VaultLockedError(this.lockReason);
+    }
     mkdirSync(join(this.file, ".."), { recursive: true });
     writeFileAtomic(this.file, encryptBrowserState(JSON.stringify(parsed), key), { mode: 0o600 });
     if (members.length || existsSync(this.memberFile)) writeFileAtomic(this.memberFile, encryptBrowserState(JSON.stringify(ownParsed), key), { mode: 0o600 });

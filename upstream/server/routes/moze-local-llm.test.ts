@@ -518,15 +518,16 @@ describe("moze local llm dual-mode", () => {
 
   it.each(["revert", "retry", "edit"])("rejects a late completion after %s", async action => {
     const { store, localLlm } = await createHarness(OWNER, [original]);
-    const late = Promise.withResolvers<Response>();
-    const mock = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(late.promise)
+    let resolveLate!: (value: Response) => void;
+    const latePromise = new Promise<Response>((resolve) => { resolveLate = resolve; });
+    const mock = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(latePromise)
       .mockResolvedValueOnce(sse("最新结果", 'data: {"choices":[{"finish_reason":"stop"}]}\n\n'));
     try {
       const result = localLlm.streamHumanizeMessage({ store, ...target });
       if (action === "retry") await localLlm.streamHumanizeMessage({ store, ...target });
       if (action === "revert") localLlm.cancelHumanize("t", "m");
       if (action === "edit") store.patchMessage("t", "m", { text: "手动编辑" });
-      late.resolve(sse("过期结果", "data: [DONE]\n\n"));
+      resolveLate(sse("过期结果", "data: [DONE]\n\n"));
       await expect(result).rejects.toMatchObject({ status: 409 });
       expect(store.rows[0].text).toBe(action === "retry" ? "最新结果" : action === "edit" ? "手动编辑" : original.text);
     } finally { mock.mockRestore(); }

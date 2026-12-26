@@ -629,6 +629,8 @@ export interface ResolveOptions {
   loopbackTrust?: LoopbackTrust;
   /** Under `service`: a per-launch secret from `openmausbot serve` over stdin (never env, which other children read); it opens only pairing codes. */
   cliOwnerToken?: string;
+  /** Per-launch secret from the Android/macOS app host over stdin (never env); when set, unauthenticated non-browser loopback calls require it. */
+  hostOwnerToken?: string;
   /** resolveLoopbackTrust's `localBrowsers`: a development server lets this machine's browsers use loopback trust. */
   trustLocalBrowser?: boolean;
   /** Why a session made for one task may not make this request (a Team Cloud's sign-in that moves one bot in), else null. */
@@ -639,6 +641,7 @@ export interface ResolveOptions {
 
 const CLI_OWNER_HEADER = "x-openmausbot-cli-owner";
 const CLI_OWNER_ROUTE = /^\/api\/auth\/pairing$/;
+const HOST_OWNER_HEADER = "x-openmausbot-host-owner";
 
 const DESKTOP_OWNER_HEADER = "x-openmausbot-desktop-owner";
 
@@ -737,6 +740,13 @@ export function resolveRequestAuth(req: IncomingMessage, options: ResolveOptions
     }
     const desktopOwner = options.loopbackMutationToken !== undefined &&
       secureTokenMatch(headerValue(req.headers[DESKTOP_OWNER_HEADER]), options.loopbackMutationToken) && fromOwnPage(req);
+    if (options.hostOwnerToken !== undefined) {
+      if (fromBrowser(req)) return deny(401, BROWSER_SIGN_IN);
+      if (!secureTokenMatch(headerValue(req.headers[HOST_OWNER_HEADER]), options.hostOwnerToken)) {
+        return deny(401, "unauthorized: host owner capability or paired session required");
+      }
+      return { auth: { kind: "loopback", scopes: LOOPBACK_SCOPES }, status: 401, error: "" };
+    }
     if (fromBrowser(req) && !desktopOwner && !options.trustLocalBrowser) return deny(401, BROWSER_SIGN_IN);
     if (options.loopbackMutationToken !== undefined && mutatingPublicRoute(method, path) && !desktopOwner) {
       return deny(403, "forbidden: this change must come from the desktop app or a paired device");

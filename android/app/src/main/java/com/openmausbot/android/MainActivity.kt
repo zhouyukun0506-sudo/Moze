@@ -448,33 +448,38 @@ class MainActivity : ComponentActivity() {
         source.getStringExtra(NativeChatEntry.EXTRA_SKIN)?.let {
             target.putExtra(NativeChatEntry.EXTRA_SKIN, it)
         }
-        source.getStringExtra("com.openmausbot.android.extra.OPEN_PAGE")?.let {
-            target.putExtra("com.openmausbot.android.extra.OPEN_PAGE", it)
-        }
-        if (source.getBooleanExtra("com.openmausbot.android.extra.OPEN_MENU", false)) {
-            target.putExtra("com.openmausbot.android.extra.OPEN_MENU", true)
-        }
-        source.getStringExtra("com.openmausbot.android.extra.NEW_BOT_NAME")?.let {
-            target.putExtra("com.openmausbot.android.extra.NEW_BOT_NAME", it)
-        }
-        if (source.getBooleanExtra("com.openmausbot.android.extra.DELETE_BOT", false)) {
-            target.putExtra("com.openmausbot.android.extra.DELETE_BOT", true)
-        }
-        source.getStringExtra("com.openmausbot.android.extra.OPEN_NEW_BOT")?.let {
-            target.putExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", it)
-        }
-        if (source.getBooleanExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", false)) {
-            target.putExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", true)
-        }
-        // Deterministic debug/deep-link routes (see AppShellActivity).
-        source.getStringExtra("com.openmausbot.android.extra.OPEN_SURFACE")?.let {
-            target.putExtra("com.openmausbot.android.extra.OPEN_SURFACE", it)
-        }
-        source.getStringExtra("com.openmausbot.android.extra.OPEN_SETTINGS_PAGE")?.let {
-            target.putExtra("com.openmausbot.android.extra.OPEN_SETTINGS_PAGE", it)
-        }
-        if (source.getBooleanExtra(NativeChatFlags.EXTRA_FORCE_CHAT, false)) {
-            target.putExtra(NativeChatFlags.EXTRA_FORCE_CHAT, true)
+        val internalCaller = callingPackage == packageName ||
+            callingActivity?.packageName == packageName ||
+            (BuildConfig.DEBUG && callingPackage == null && callingActivity == null)
+        if (internalCaller) {
+            source.getStringExtra("com.openmausbot.android.extra.OPEN_PAGE")?.let {
+                target.putExtra("com.openmausbot.android.extra.OPEN_PAGE", it)
+            }
+            if (source.getBooleanExtra("com.openmausbot.android.extra.OPEN_MENU", false)) {
+                target.putExtra("com.openmausbot.android.extra.OPEN_MENU", true)
+            }
+            source.getStringExtra("com.openmausbot.android.extra.NEW_BOT_NAME")?.let {
+                target.putExtra("com.openmausbot.android.extra.NEW_BOT_NAME", it)
+            }
+            if (source.getBooleanExtra("com.openmausbot.android.extra.DELETE_BOT", false)) {
+                target.putExtra("com.openmausbot.android.extra.DELETE_BOT", true)
+            }
+            source.getStringExtra("com.openmausbot.android.extra.OPEN_NEW_BOT")?.let {
+                target.putExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", it)
+            }
+            if (source.getBooleanExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", false)) {
+                target.putExtra("com.openmausbot.android.extra.OPEN_NEW_BOT", true)
+            }
+            // Deterministic debug/deep-link routes (see AppShellActivity).
+            source.getStringExtra("com.openmausbot.android.extra.OPEN_SURFACE")?.let {
+                target.putExtra("com.openmausbot.android.extra.OPEN_SURFACE", it)
+            }
+            source.getStringExtra("com.openmausbot.android.extra.OPEN_SETTINGS_PAGE")?.let {
+                target.putExtra("com.openmausbot.android.extra.OPEN_SETTINGS_PAGE", it)
+            }
+            if (source.getBooleanExtra(NativeChatFlags.EXTRA_FORCE_CHAT, false)) {
+                target.putExtra(NativeChatFlags.EXTRA_FORCE_CHAT, true)
+            }
         }
         // Share/save payloads: the shell forwards these to the WebView fallback.
         source.getStringExtra(Intent.EXTRA_TEXT)?.let { target.putExtra(Intent.EXTRA_TEXT, it) }

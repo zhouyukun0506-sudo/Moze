@@ -471,6 +471,24 @@ describe("resolveRequestAuth", () => {
     ).auth?.kind).toBe("loopback");
   });
 
+  it("requires host owner token on loopback when configured (blocks unauthenticated apps and browser headers)", () => {
+    const options = (path: string, token: string) => ({
+      sessions,
+      cookieName,
+      streamPath: "/api/events",
+      url: new URL(path, "http://127.0.0.1:8801"),
+      hostOwnerToken: token,
+    });
+    expect(resolveRequestAuth(request({ host: "127.0.0.1:8801" }, "POST"), options("/api/auth/pairing", "host-secret")).status).toBe(401);
+    expect(resolveRequestAuth(request({ host: "127.0.0.1:8801", "x-openmausbot-host-owner": "host-secret" }, "POST"), options("/api/auth/pairing", "")).status).toBe(401);
+    expect(resolveRequestAuth(request({ host: "127.0.0.1:8801", "x-openmausbot-host-owner": "host-secret", "sec-fetch-site": "same-origin" }, "POST"), options("/api/auth/pairing", "host-secret")).status).toBe(401);
+    const ok = resolveRequestAuth(request({ host: "127.0.0.1:8801", "x-openmausbot-host-owner": "host-secret" }, "POST"), options("/api/auth/pairing", "host-secret"));
+    expect(ok.auth?.kind).toBe("loopback");
+    const { token: sessToken } = sessions.issue({ label: "Android", scopes: ["admin", "client"] });
+    const withSess = resolveRequestAuth(request({ host: "127.0.0.1:8801", authorization: `Bearer ${sessToken}` }, "GET"), options("/api/bots", "host-secret"));
+    expect(withSess.auth?.kind).toBe("session");
+  });
+
   it("never grants loopback trust to a request that came through a proxy, whatever Host it carries", () => {
     expect(isProxied(request({ host: "localhost", "x-forwarded-for": "203.0.113.9" }))).toBe(true);
     expect(isProxied(request({ host: "localhost", "x-forwarded-proto": "https" }))).toBe(true);

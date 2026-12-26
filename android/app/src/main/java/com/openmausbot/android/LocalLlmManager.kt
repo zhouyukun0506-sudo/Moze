@@ -50,6 +50,7 @@ object LocalLlmManager {
     @Volatile private var lastError: String? = null
     /** Monotonic operation token: only the newest start/stop may mutate process/state. */
     @Volatile private var generation: Long = 0L
+    @Volatile private var thermalRegistered = false
 
     const val BYO_MESSAGE = "公开社区版不内置推理运行时或模型；请在本地模型页连接你自行运行的兼容服务。"
 
@@ -105,6 +106,7 @@ object LocalLlmManager {
     ): Map<String, Any?> {
         if (BuildConfig.BYO_LOCAL_LLM_ONLY) return statusMap(context) + mapOf("lastError" to BYO_MESSAGE)
         val app: Context = context.applicationContext
+        ensureThermalObserver(app)
         val binary = binaryFile(app)
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         var token = 0L
@@ -278,6 +280,41 @@ object LocalLlmManager {
             // "stopped" or kill a process a later start owns.
             generation += 1
             stopLocked()
+        }
+    }
+
+    fun onTrimMemory(context: Context, level: Int) {
+        @Suppress("DEPRECATION")
+        val critical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        if (!critical) return
+        val running = synchronized(lock) { process?.isAlive == true }
+        if (!running) return
+        appendLog("stopping llama-server due to system memory pressure (level=$level)")
+        stop(context, userRequested = false)
+        synchronized(lock) {
+            lastError = "Stopped local model to relieve system memory pressure"
+        }
+    }
+
+    private fun ensureThermalObserver(app: Context) {
+        if (thermalRegistered || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return
+        synchronized<Unit>(lock) {
+            if (thermalRegistered) return
+            val pm = app.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager ?: return
+            thermalRegistered = true
+            pm.addThermalStatusListener(android.os.PowerManager.OnThermalStatusChangedListener { status ->
+                if (status >= android.os.PowerManager.THERMAL_STATUS_SEVERE) {
+                    val alive = synchronized(lock) { process?.isAlive == true }
+                    if (alive) {
+                        appendLog("stopping llama-server due to high device thermal status ($status)")
+                        stop(app, userRequested = false)
+                        synchronized(lock) {
+                            lastError = "Paused local model due to high device temperature"
+                        }
+                    }
+                }
+            })
         }
     }
 

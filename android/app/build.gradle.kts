@@ -14,10 +14,12 @@ android {
     // 36: Notification.ProgressStyle / setShortCriticalText (Live Updates) and
     // the API-36 media permissions; platforms/android-36 is installed locally.
     compileSdk = 36
+    // Pin NDK r28c so :app:stripReleaseDebugSymbols actually strips libflutter.so / libapp.so.
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "app.moze.android"
-        buildConfigField("int", "LOOPBACK_PORT", "8801")
+        applicationId = "app.moze.community.android"
+        buildConfigField("int", "LOOPBACK_PORT", "8802")
         buildConfigField("boolean", "BYO_LOCAL_LLM_ONLY", mozeByoOnly.toString())
         buildConfigField("boolean", "TERMINAL_ONLY_OPTIONAL_CLI", mozeByoOnly.toString())
         val mozeCommitFromGit = runCatching {
@@ -35,8 +37,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // The local server uses this version to invalidate cached model catalogs across APK upgrades.
-        versionCode = 805
-        versionName = "0.8.5"
+        versionCode = 1000
+        versionName = "1.0.0"
 
         // One ABI: every native artifact staged under jniLibs is aarch64.
         ndk {

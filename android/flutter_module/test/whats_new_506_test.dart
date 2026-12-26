@@ -50,8 +50,8 @@ class _Host {
         return args['state'];
       case 'getAboutInfo':
         return {
-          'appVersion': '0.5.6',
-          'versionCode': 506,
+          'appVersion': '1.0.0',
+          'versionCode': 1000,
           'android': '16',
           'sdk': 36,
           'serverVersion': '0.1.184',
@@ -59,8 +59,8 @@ class _Host {
         };
       case 'getDiagnosticsPreview':
         return {
-          'appVersion': '0.5.6',
-          'buildNumber': 506,
+          'appVersion': '1.0.0',
+          'buildNumber': 1000,
           'platform': platform,
           'clientType': community ? 'community' : 'daily',
         };
@@ -160,39 +160,40 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   group('whats new selection (34)', () {
-    test('build 506 selects at most three relevant changes per platform and edition', () {
+    test('build 1000 selects at most three relevant changes per platform and edition', () {
       final androidPaired = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
       );
       expect(androidPaired.map((c) => c.id).toList(),
-          ['attention', 'task-recovery', 'handoff']);
-      expect(androidPaired.every((c) => c.build == 506), isTrue);
+          ['incognito-privacy-1000', 'remote-control-1000', 'coord-guardrails-1000']);
+      expect(androidPaired.every((c) => c.build == 1000), isTrue);
 
-      // Unpaired phone cannot use file handoff yet: only local features.
+      // Unpaired phone cannot use remote handoff yet: only local features.
       final androidUnpaired = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
       );
       expect(androidUnpaired.map((c) => c.id).toList(),
-          ['attention', 'task-recovery']);
+          ['incognito-privacy-1000', 'coord-guardrails-1000']);
 
       // Mac host only lists changes relevant to it.
       final mac = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.macos,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
       );
-      expect(mac.map((c) => c.id).toList(), ['attention', 'task-recovery']);
+      expect(mac.map((c) => c.id).toList(),
+          ['incognito-privacy-1000', 'coord-guardrails-1000']);
 
-      // Older configured build has no 506 highlights.
+      // Older configured build has no 1000 highlights.
       expect(
           mozeSelectWhatsNewChanges(
-            build: 505,
+            build: 999,
             platform: MozeWhatsNewPlatform.android,
             edition: MozeWhatsNewEdition.daily,
             hasPairedDevice: true,
@@ -272,7 +273,7 @@ void main() {
       expect(community.any((c) => c.requiresLocalEngine), isFalse);
       // Real catalog in Community: still capped and no engine item.
       final realCommunity = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.community,
         hasPairedDevice: true,
@@ -280,11 +281,12 @@ void main() {
       expect(realCommunity, hasLength(3));
       expect(realCommunity.any((c) => c.requiresLocalEngine), isFalse);
       final realMac = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.macos,
         edition: MozeWhatsNewEdition.community,
       );
-      expect(realMac.map((c) => c.id).toList(), ['attention', 'task-recovery']);
+      expect(realMac.map((c) => c.id).toList(),
+          ['incognito-privacy-1000', 'coord-guardrails-1000']);
     });
 
     test('context maps read platform and edition with safe fallbacks', () {
@@ -295,7 +297,7 @@ void main() {
       );
       expect(communityMac.platform, MozeWhatsNewPlatform.macos);
       expect(communityMac.edition, MozeWhatsNewEdition.community);
-      expect(communityMac.build, 506);
+      expect(communityMac.build, 1000);
       final fallback = mozeWhatsNewContextFromMaps(
         null,
         null,
@@ -308,30 +310,30 @@ void main() {
     test('auto-show only on upgrade from an older build with usable storage', () {
       const avail = MozeWhatsNewSeen(seenBuild: 0, storageAvailable: true);
       expect(
-          mozeShouldAutoShowWhatsNew(seen: avail, currentBuild: 506), isTrue);
+          mozeShouldAutoShowWhatsNew(seen: avail, currentBuild: 1000), isTrue);
       expect(
           mozeShouldAutoShowWhatsNew(
               seen: const MozeWhatsNewSeen(
-                  seenBuild: 505, storageAvailable: true),
-              currentBuild: 506),
+                  seenBuild: 805, storageAvailable: true),
+              currentBuild: 1000),
           isTrue);
       // Repeated launch after dismissal.
       expect(
           mozeShouldAutoShowWhatsNew(
               seen: const MozeWhatsNewSeen(
-                  seenBuild: 506, storageAvailable: true),
-              currentBuild: 506),
+                  seenBuild: 1000, storageAvailable: true),
+              currentBuild: 1000),
           isFalse);
-      // Version rollback from a newer build never replays 506 highlights.
+      // Version rollback from a newer build never replays 1000 highlights.
       expect(
           mozeShouldAutoShowWhatsNew(
               seen: const MozeWhatsNewSeen(
-                  seenBuild: 507, storageAvailable: true),
-              currentBuild: 506),
+                  seenBuild: 1001, storageAvailable: true),
+              currentBuild: 1000),
           isFalse);
       expect(
           mozeShouldAutoShowWhatsNew(
-              seen: MozeWhatsNewSeen.unavailable, currentBuild: 506),
+              seen: MozeWhatsNewSeen.unavailable, currentBuild: 1000),
           isFalse);
     });
 
@@ -359,15 +361,15 @@ void main() {
       expect(initial.storageAvailable, isTrue);
       expect(initial.seenBuild, 0);
       expect(
-          mozeShouldAutoShowWhatsNew(seen: initial, currentBuild: 506), isTrue);
-      await mozeSaveWhatsNewSeen(channel, build: 506);
+          mozeShouldAutoShowWhatsNew(seen: initial, currentBuild: 1000), isTrue);
+      await mozeSaveWhatsNewSeen(channel, build: 1000);
       final saved = state[mozeWhatsNewStorageKey]!;
-      expect(saved['seenBuild'], 506);
-      expect(saved['seenVersion'], '0.5.6');
+      expect(saved['seenBuild'], 1000);
+      expect(saved['seenVersion'], '1.0.0');
       final loaded = await mozeLoadWhatsNewSeen(channel);
-      expect(loaded.seenBuild, 506);
+      expect(loaded.seenBuild, 1000);
       expect(
-          mozeShouldAutoShowWhatsNew(seen: loaded, currentBuild: 506), isFalse);
+          mozeShouldAutoShowWhatsNew(seen: loaded, currentBuild: 1000), isFalse);
       // A channel without local state is treated as unavailable.
       messenger.setMockMethodCallHandler(channel, (call) async => null);
       expect((await mozeLoadWhatsNewSeen(channel)).storageAvailable, isFalse);
@@ -375,21 +377,21 @@ void main() {
 
     test('full five-proof wording and Chinese names stay readable', () {
       final changes = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
       );
-      expect(changes.first.title(zh: true), '先看需要你处理的事');
-      expect(changes.first.title(zh: false), 'See what needs you first');
-      expect(changes[1].action(zh: true), '打开任务中心');
+      expect(changes.first.title(zh: true), '私密无痕会话与全链路防泄漏');
+      expect(changes.first.title(zh: false), 'Stronger incognito privacy and offline cleanup');
+      expect(changes[2].action(zh: true), '打开任务中心');
     });
   });
 
   group('whats new widgets (34)', () {
     testWidgets('dialog lists at most three changes, is dismissible and returns picked change', (tester) async {
       final changes = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
@@ -414,10 +416,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('open-dialog')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsOneWidget);
-      expect(find.text("What's new in Moze 0.5.6"), findsOneWidget);
-      expect(find.text('See what needs you first'), findsOneWidget);
-      expect(find.text('Find the failed step and recover safely'), findsOneWidget);
-      expect(find.text('Switch workspaces and find file handoffs'), findsOneWidget);
+      expect(find.text("What's new in Moze 1.0.0"), findsOneWidget);
+      expect(find.text('Stronger incognito privacy and offline cleanup'), findsOneWidget);
+      expect(find.text('Smoother remote desktop and resilient uploads'), findsOneWidget);
+      expect(find.text('Multi-bot isolation and live cost guardrails'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('whats-new-dismiss')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
@@ -426,9 +428,9 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('open-dialog')));
       await tester.pumpAndSettle();
       await tester.ensureVisible(
-          find.byKey(const ValueKey('whats-new-open-task-recovery')));
+          find.byKey(const ValueKey('whats-new-open-coord-guardrails-1000')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('whats-new-open-task-recovery')));
+      await tester.tap(find.byKey(const ValueKey('whats-new-open-coord-guardrails-1000')));
       await tester.pumpAndSettle();
       expect(picked?.target, MozeWhatsNewTarget.tasks);
       expect(tester.takeException(), isNull);
@@ -440,7 +442,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
       final changes = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
@@ -452,8 +454,8 @@ void main() {
           child: MozeWhatsNewDialog(changes: changes, text: _zh),
         ),
       ));
-      expect(find.text('Moze 0.5.6 新功能'), findsOneWidget);
-      expect(find.text('先看需要你处理的事'), findsOneWidget);
+      expect(find.text('Moze 1.0.0 新功能'), findsOneWidget);
+      expect(find.text('私密无痕会话与全链路防泄漏'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(MaterialApp(
@@ -463,8 +465,8 @@ void main() {
           child: MozeWhatsNewPage(changes: changes, text: _zh),
         ),
       ));
-      expect(find.text('Moze 0.5.6 新功能'), findsOneWidget);
-      expect(find.byKey(const ValueKey('whats-new-page-open-attention')), findsOneWidget);
+      expect(find.text('Moze 1.0.0 新功能'), findsOneWidget);
+      expect(find.byKey(const ValueKey('whats-new-page-open-incognito-privacy-1000')), findsOneWidget);
       expect(tester.takeException(), isNull);
       // Empty page (e.g. older build) states honestly there is nothing new.
       await tester.pumpWidget(MaterialApp(
@@ -476,7 +478,7 @@ void main() {
 
     testWidgets('page pops the picked real target', (tester) async {
       final changes = mozeSelectWhatsNewChanges(
-        build: 506,
+        build: 1000,
         platform: MozeWhatsNewPlatform.android,
         edition: MozeWhatsNewEdition.daily,
         hasPairedDevice: true,
@@ -500,7 +502,7 @@ void main() {
       ));
       await tester.tap(find.byKey(const ValueKey('open-page')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('whats-new-page-open-handoff')));
+      await tester.tap(find.byKey(const ValueKey('whats-new-page-open-remote-control-1000')));
       await tester.pumpAndSettle();
       expect(picked, MozeWhatsNewTarget.files);
     });
@@ -509,7 +511,7 @@ void main() {
   group('HelpAboutPage re-view (34)', () {
     testWidgets('whats new is re-viewable from Help/About and opens the real page', (tester) async {
       final host = _Host()
-        ..widgetState[mozeWhatsNewStorageKey] = {'v': 1, 'seenBuild': 506};
+        ..widgetState[mozeWhatsNewStorageKey] = {'v': 1, 'seenBuild': 1000};
       messenger.setMockMethodCallHandler(mozeFrontendChannel, host.handle);
       addTearDown(() {
         messenger.setMockMethodCallHandler(mozeFrontendChannel, null);
@@ -539,15 +541,15 @@ void main() {
       ));
       await tester.tap(find.byKey(const ValueKey('open-help')));
       await _flush(tester, frames: 6);
-      final row = find.text('What’s new in Moze 0.5.6');
+      final row = find.text('What’s new in Moze 1.0.0');
       await tester.scrollUntilVisible(row, 200,
           scrollable: find.byType(Scrollable).first);
       await tester.pumpAndSettle();
       expect(row, findsOneWidget);
       await tester.tap(row);
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('whats-new-page-open-attention')), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('whats-new-page-open-attention')));
+      expect(find.byKey(const ValueKey('whats-new-page-open-incognito-privacy-1000')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('whats-new-page-open-incognito-privacy-1000')));
       await tester.pumpAndSettle();
       expect(opened, [MozeWhatsNewTarget.attention]);
       expect(find.byType(HelpAboutPage), findsNothing);
@@ -556,7 +558,7 @@ void main() {
   });
 
   group('HomeShell upgrade flow (34)', () {
-    testWidgets('upgrade from 505 shows relevant 506 dialog once, dismissal persists, and change opens a real page', (tester) async {
+    testWidgets('upgrade from 805 shows relevant 1000 dialog once, dismissal persists, and change opens a real page', (tester) async {
       final host = _Host();
       // Seed an approval so the attention page has real content after the jump.
       host.needsYou = [
@@ -576,15 +578,15 @@ void main() {
       ];
       await _pumpHome(tester, host);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsOneWidget);
-      expect(find.text("What's new in Moze 0.5.6"), findsOneWidget);
-      expect(find.text('Switch workspaces and find file handoffs'), findsOneWidget);
+      expect(find.text("What's new in Moze 1.0.0"), findsOneWidget);
+      expect(find.text('Smoother remote desktop and resilient uploads'), findsOneWidget);
       expect(find.byType(MozeWelcome), findsNothing);
 
       // Dismiss: seen build is stored locally and the dialog closes.
       await tester.tap(find.byKey(const ValueKey('whats-new-dismiss')));
       await _flush(tester, frames: 8);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 506);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1000);
 
       // Repeated launch: no dialog, no welcome.
       await tester.pumpWidget(const SizedBox());
@@ -602,8 +604,8 @@ void main() {
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
       expect(find.byType(MozeWelcome), findsNothing);
 
-      // Simulate a rollback from a newer build: stored seenBuild 507 > 506.
-      host.widgetState[mozeWhatsNewStorageKey] = {'v': 1, 'seenBuild': 507};
+      // Simulate a rollback from a newer build: stored seenBuild 1001 > 1000.
+      host.widgetState[mozeWhatsNewStorageKey] = {'v': 1, 'seenBuild': 1001};
       await tester.pumpWidget(const SizedBox());
       await _flush(tester, frames: 4);
       await tester.pumpWidget(MaterialApp(
@@ -617,7 +619,7 @@ void main() {
       ));
       await _flush(tester);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 507);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1001);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -634,11 +636,11 @@ void main() {
         }
       ];
       await _pumpHome(tester, host);
-      expect(find.byKey(const ValueKey('whats-new-open-attention')), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('whats-new-open-attention')));
+      expect(find.byKey(const ValueKey('whats-new-open-incognito-privacy-1000')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('whats-new-open-incognito-privacy-1000')));
       await _flush(tester, frames: 12);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 506);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1000);
       // The needs me filter of the conversation list is now showing the approval.
       expect(find.text('Approval needed'), findsOneWidget);
       expect(find.textContaining('Requester: Helper'), findsOneWidget);
@@ -650,7 +652,7 @@ void main() {
       final host = _Host();
       await _pumpHome(tester, host);
       final taskButton =
-          find.byKey(const ValueKey('whats-new-open-task-recovery'));
+          find.byKey(const ValueKey('whats-new-open-coord-guardrails-1000'));
       await tester.ensureVisible(taskButton);
       await tester.pumpAndSettle();
       await tester.tap(taskButton);
@@ -663,14 +665,14 @@ void main() {
     testWidgets('tapping handoff change opens the real files page', (tester) async {
       final host = _Host();
       await _pumpHome(tester, host);
-      final button = find.byKey(const ValueKey('whats-new-open-handoff'));
+      final button = find.byKey(const ValueKey('whats-new-open-remote-control-1000'));
       await tester.ensureVisible(button);
       await tester.pumpAndSettle();
       await tester.tap(button);
       await _flush(tester, frames: 12);
       expect(find.byType(FlutterDataPage), findsOneWidget);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 506);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1000);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -684,7 +686,7 @@ void main() {
       expect(find.byType(MozeWelcome), findsNothing);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
       expect(host.welcomeCompleted, 1);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 506);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1000);
 
       // Next launch: welcomePending is false, state already seen -> no dialog.
       await tester.pumpWidget(const SizedBox());
@@ -712,7 +714,7 @@ void main() {
       expect(find.byType(MozeWelcome), findsNothing);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsNothing);
       expect(host.welcomeCompleted, 1);
-      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 506);
+      expect(host.widgetState[mozeWhatsNewStorageKey]?['seenBuild'], 1000);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -720,9 +722,9 @@ void main() {
       final host = _Host()..platform = 'macos';
       await _pumpHome(tester, host);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsOneWidget);
-      expect(find.text('See what needs you first'), findsOneWidget);
-      expect(find.text('Find the failed step and recover safely'), findsOneWidget);
-      expect(find.text('Switch workspaces and find file handoffs'), findsNothing);
+      expect(find.text('Stronger incognito privacy and offline cleanup'), findsOneWidget);
+      expect(find.text('Multi-bot isolation and live cost guardrails'), findsOneWidget);
+      expect(find.text('Smoother remote desktop and resilient uploads'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -730,9 +732,9 @@ void main() {
       final host = _Host()..peers.clear();
       await _pumpHome(tester, host);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsOneWidget);
-      expect(find.text('See what needs you first'), findsOneWidget);
-      expect(find.text('Find the failed step and recover safely'), findsOneWidget);
-      expect(find.text('Switch workspaces and find file handoffs'), findsNothing);
+      expect(find.text('Stronger incognito privacy and offline cleanup'), findsOneWidget);
+      expect(find.text('Multi-bot isolation and live cost guardrails'), findsOneWidget);
+      expect(find.text('Smoother remote desktop and resilient uploads'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -741,7 +743,7 @@ void main() {
       await _pumpHome(tester, host);
       expect(find.byKey(const ValueKey('whats-new-dialog')), findsOneWidget);
       expect(find.textContaining('Local engine'), findsNothing);
-      expect(find.text('See what needs you first'), findsOneWidget);
+      expect(find.text('Stronger incognito privacy and offline cleanup'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
 
       final noStorage = _Host()..storageUnavailable = true;

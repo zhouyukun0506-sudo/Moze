@@ -3,6 +3,8 @@
 // rules (the background review Hermes Agent runs in group threads, MIT).
 import { factIdentity, foldForMatch, isMemoryDate, notebookIdentities } from "./memory-entries.ts";
 
+export { isIncognitoTask } from "./task-record.ts";
+
 export type CandidateKind = "preference" | "fact" | "decision" | "outcome";
 export const CANDIDATE_KINDS: readonly CandidateKind[] = ["preference", "fact", "decision", "outcome"];
 
@@ -255,6 +257,8 @@ interface BufferOptions {
   maxTurns: number;
   /** A flushed chat takes along the bot's other chats that would go quiet within this long. */
   gatherMs?: number;
+  /** Threads that are incognito right now never enter the capture buffer. */
+  isIncognito?: (threadId: string) => boolean;
   onFlush: (batch: CaptureBatch) => void;
 }
 
@@ -267,6 +271,7 @@ export class CaptureBuffer {
   }
 
   add(botId: string, threadId: string, turn: CaptureTurn): void {
+    if (this.opts.isIncognito?.(threadId)) return;
     const key = `${botId}\n${threadId}`;
     const entry = this.pending.get(key) ?? { botId, threadId, turns: [], timer: null, due: 0 };
     entry.turns.push(turn);
@@ -298,7 +303,7 @@ export class CaptureBuffer {
     if (!entry) return;
     if (entry.timer) clearTimeout(entry.timer);
     this.pending.delete(key);
-    if (entry.turns.length) this.opts.onFlush({ botId: entry.botId, threadId: entry.threadId, turns: entry.turns });
+    if (entry.turns.length && !this.opts.isIncognito?.(entry.threadId)) this.opts.onFlush({ botId: entry.botId, threadId: entry.threadId, turns: entry.turns });
   }
 
   flush(threadId: string): void {
@@ -315,12 +320,20 @@ export class CaptureBuffer {
     }
   }
 
+  dropThread(threadId: string): void {
+    for (const [key, entry] of Array.from(this.pending.entries())) {
+      if (entry.threadId !== threadId) continue;
+      if (entry.timer) clearTimeout(entry.timer);
+      this.pending.delete(key);
+    }
+  }
+
   drain(): CaptureBatch[] {
     const batches: CaptureBatch[] = [];
     for (const [key, entry] of Array.from(this.pending.entries())) {
       if (entry.timer) clearTimeout(entry.timer);
       this.pending.delete(key);
-      if (entry.turns.length) batches.push({ botId: entry.botId, threadId: entry.threadId, turns: entry.turns });
+      if (entry.turns.length && !this.opts.isIncognito?.(entry.threadId)) batches.push({ botId: entry.botId, threadId: entry.threadId, turns: entry.turns });
     }
     return batches;
   }

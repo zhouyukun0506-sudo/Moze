@@ -54,26 +54,49 @@ class WebBridgeServer private constructor(internal val context: android.content.
 
     private fun writeDescriptor() {
         val file = File(context.filesDir, WEB_BRIDGE_FILE)
+        var temp: File? = null
         try {
             file.parentFile?.mkdirs()
-            val temp = File(file.parentFile, "${file.name}.tmp")
-            temp.writeText(
+            val staged = File.createTempFile("${file.name}.", ".tmp", file.parentFile)
+            temp = staged
+            // Enforce 0600 BEFORE writing the bearer token to avoid a TOCTOU window.
+            try {
+                android.system.Os.chmod(staged.absolutePath, 0x180)
+            } catch (_: Throwable) {
+                staged.setReadable(false, false)
+                staged.setReadable(true, true)
+                staged.setWritable(false, false)
+                staged.setWritable(true, true)
+            }
+            staged.writeText(
                 JSONObject()
                     .put("port", port)
                     .put("token", token)
                     .put("pid", android.os.Process.myPid())
                     .toString(),
             )
-            // 0600 owner-only, matching device-bridge.json.
-            temp.setReadable(false, false)
-            temp.setReadable(true, true)
-            temp.setWritable(false, false)
-            if (!temp.renameTo(file)) {
-                file.delete()
-                temp.renameTo(file)
+            try {
+                java.nio.file.Files.move(
+                    staged.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(
+                    staged.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
             }
+            temp = null
         } catch (t: Throwable) {
             Log.w(TAG, "cannot write the web bridge descriptor", t)
+        } finally {
+            try {
+                temp?.delete()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -114,7 +137,9 @@ class WebBridgeServer private constructor(internal val context: android.content.
                 respond(connection.getOutputStream(), 404, JSONObject().put("error", "not found").toString())
                 return@use
             }
-            if (authorization != "Bearer $token") {
+            val expected = "Bearer $token".toByteArray(Charsets.UTF_8)
+            val presented = authorization.toByteArray(Charsets.UTF_8)
+            if (!java.security.MessageDigest.isEqual(presented, expected)) {
                 respond(connection.getOutputStream(), 401, JSONObject().put("error", "unauthorized").toString())
                 return@use
             }

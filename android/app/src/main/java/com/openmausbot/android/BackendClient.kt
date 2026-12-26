@@ -42,7 +42,14 @@ object BackendClient {
         // A wiped/reinstalled server gets a new environmentId, and the cookie
         // name embeds it: read it fresh before minting.
         environmentId(context, refresh = true)
-        val opened = request("POST", "/api/auth/pairing", JSONObject().put("label", LABEL).toString(), timeoutMs = 10_000)
+        val ownerToken = hostOwnerToken(context)
+        val opened = request(
+            "POST",
+            "/api/auth/pairing",
+            JSONObject().put("label", LABEL).toString(),
+            hostOwner = ownerToken,
+            timeoutMs = 10_000,
+        )
         if (opened.code !in 200..299) throw IOException("pairing code refused (${opened.code}): ${messageOf(opened.body)}")
         val code = JSONObject(opened.body).optString("code")
         if (code.isBlank()) throw IOException("pairing response carried no code")
@@ -93,9 +100,22 @@ object BackendClient {
         return id
     }
 
+    /** Per-boot loopback host owner token written with 0600 permissions by HarnessService. */
+    fun hostOwnerToken(context: Context?): String? {
+        if (context == null) return null
+        return try {
+            val file = java.io.File(context.filesDir, "host-owner.token")
+            if (!file.isFile) return null
+            file.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /** The authenticated health answer (the public one omits pid/version). */
-    fun health(token: String? = null): JSONObject? = try {
-        val response = request("GET", "/api/health", bearer = token)
+    fun health(token: String? = null, context: Context? = null): JSONObject? = try {
+        val owner = if (token == null) hostOwnerToken(context) else null
+        val response = request("GET", "/api/health", bearer = token, hostOwner = owner)
         if (response.code == 200) JSONObject(response.body) else null
     } catch (_: Throwable) {
         null
@@ -129,6 +149,7 @@ object BackendClient {
         path: String,
         body: String? = null,
         bearer: String? = null,
+        hostOwner: String? = null,
         timeoutMs: Int = 5_000,
     ): Http {
         val connection = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
@@ -139,6 +160,7 @@ object BackendClient {
             useCaches = false
             setRequestProperty("accept", "application/json")
             if (bearer != null) setRequestProperty("authorization", "Bearer $bearer")
+            if (hostOwner != null) setRequestProperty("x-openmausbot-host-owner", hostOwner)
             if (body != null) {
                 doOutput = true
                 setRequestProperty("content-type", "application/json")

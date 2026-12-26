@@ -258,7 +258,7 @@ class AppEnv(private val context: Context) {
         env["OMB_STATIC_DIR"] = distDir.absolutePath
         env["OMB_PORT"] = BackendClient.PORT.toString()
         env["OMB_HOST"] = "127.0.0.1"
-        env["OMB_LOOPBACK_TRUST"] = "owner"
+        env["OMB_LOOPBACK_TRUST"] = "service"
         env["OMB_APP_VERSION"] = BuildConfig.VERSION_NAME
         env["OMB_ANDROID"] = "1"
         env["OMB_ANDROID_APP"] = "1"

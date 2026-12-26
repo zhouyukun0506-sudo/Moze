@@ -116,7 +116,7 @@ struct MozeInstanceScope: Equatable {
       rootLexical = "/private/tmp"
     } else {
       guard let resolvedRoot = lexicalQaPath(rootEnv), resolvedRoot != "/",
-            resolvedRoot.hasPrefix("/Volumes/MozeDev/openmuasbot/builds/") ||
+            (resolvedRoot.hasPrefix("/Volumes/") && resolvedRoot.contains("/builds/")) ||
               resolvedRoot.hasPrefix("/private/tmp/moze-") else {
         throw MozeInstanceScopeError.invalidIsolatedDirectory
       }
@@ -195,7 +195,12 @@ struct MozeInstanceScope: Equatable {
     } else {
       do {
         let base = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        root = base.appendingPathComponent("MozeMac", isDirectory: true)
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        let profile = Bundle.main.object(forInfoDictionaryKey: "MozeRuntimeProfile") as? String ?? ""
+        let dirName = (bundleId == "app.moze.community.macos" || profile == "community-byo")
+          ? "MozeCommunityMac"
+          : "MozeMac"
+        root = base.appendingPathComponent(dirName, isDirectory: true)
       } catch {
         throw MozeInstanceScopeError.directoryUnavailable(error.localizedDescription)
       }
@@ -240,6 +245,8 @@ enum MozeChildEnvironment {
   ) -> [String: String]? {
     guard MozeInstanceScope.isQaIsolated(environment: environment) else {
       var merged = environment
+      // Spawned children must never inherit the LaunchServices relaunch bypass marker.
+      merged.removeValue(forKey: MozeLaunchParentPolicy.relaunchMarker)
       for (key, value) in extras { merged[key] = value }
       if let helperPath, !helperPath.isEmpty,
          FileManager.default.isExecutableFile(atPath: helperPath + "/opencode") {
@@ -924,6 +931,10 @@ final class MozeDefaults {
 /// responsible process is Moze.app itself.
 enum MozeLaunchParentPolicy {
   static let relaunchMarker = "MOZE_LAUNCHD_RELAUNCH"
+
+  static func isLaunchdParent(parentPid: Int32 = getppid()) -> Bool {
+    parentPid == 1
+  }
 
   static func needsLaunchdRelaunch(
     arguments: [String],

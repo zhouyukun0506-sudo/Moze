@@ -2103,6 +2103,10 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
   Map<String, Object?>? _nativePreview;
   bool _loading = true;
   String? _error;
+  bool _checkingUpdate = false;
+  String? _updateStatus;
+  String? _updateDetail;
+  bool _updateHasNewer = false;
 
   // Pinned upstream references, never the distribution URL for Moze itself.
   static const _baseSource =
@@ -2159,6 +2163,81 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
       if (RegExp(r'^[0-9]+(?:\.[0-9]+){1,3}$').hasMatch(name)) name,
       if (RegExp(r'^[0-9]+$').hasMatch(build)) '($build)',
     ].join(' ');
+  }
+
+  String get _clientEditionLabel {
+    final raw = '${_nativePreview?['clientType'] ?? _data['clientType'] ?? ''}'
+        .trim()
+        .toLowerCase();
+    return raw == 'community' ? 'community' : 'daily';
+  }
+
+  Future<void> _checkUpdatesNow() async {
+    if (_checkingUpdate) return;
+    setState(() {
+      _checkingUpdate = true;
+      _updateStatus = null;
+      _updateDetail = null;
+      _updateHasNewer = false;
+    });
+    try {
+      final reply = await _native
+          .invokeMapMethod<String, Object?>('checkAppUpdates', {'fresh': true})
+          .timeout(const Duration(seconds: 15));
+      if (!mounted) return;
+      final latest = '${reply?['latest'] ?? ''}'.trim();
+      final current = '${reply?['current'] ?? _data['serverVersion'] ?? ''}'.trim();
+      final available = reply?['available'] == true;
+      final err = '${reply?['error'] ?? ''}'.trim();
+      setState(() {
+        _checkingUpdate = false;
+        _updateHasNewer = available;
+        if (err.isNotEmpty) {
+          _updateStatus = _text(context, 'Update check failed', '检查更新失败');
+          _updateDetail = err;
+        } else if (available && latest.isNotEmpty) {
+          _updateStatus = _text(
+              context, 'New version available: $latest', '发现新版本：$latest');
+          _updateDetail = _text(
+              context,
+              'Current server: $current · Client: $mozeWhatsNewVersion ($mozeWhatsNewBuild)',
+              '当前服务端：$current · 客户端：$mozeWhatsNewVersion ($mozeWhatsNewBuild)');
+        } else {
+          _updateStatus = _text(context, 'Up to date', '已是最新版本');
+          _updateDetail = _text(
+              context,
+              'Client: $mozeWhatsNewVersion ($mozeWhatsNewBuild)${current.isNotEmpty ? ' · Server: $current' : ''}',
+              '客户端：$mozeWhatsNewVersion ($mozeWhatsNewBuild)${current.isNotEmpty ? ' · 服务端：$current' : ''}');
+        }
+      });
+    } on MissingPluginException {
+      if (!mounted) return;
+      setState(() {
+        _checkingUpdate = false;
+        _updateStatus =
+            _text(context, 'Update channel not bundled', '当前版本未接入远端热更新源');
+        _updateDetail = _text(
+            context,
+            'Current build: $mozeWhatsNewVersion ($mozeWhatsNewBuild). Use local installer or update the server.',
+            '当前版本：$mozeWhatsNewVersion ($mozeWhatsNewBuild)，请使用本地安装包更新。');
+      });
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _checkingUpdate = false;
+        _updateStatus = _text(context, 'Could not check updates', '无法检查更新');
+        _updateDetail = error.message ??
+            _text(context, 'Check network connection and retry.', '请检查网络后重试。');
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _checkingUpdate = false;
+        _updateStatus = _text(context, 'Could not check updates', '无法检查更新');
+        _updateDetail = _text(
+            context, 'Timed out waiting for update metadata.', '获取更新信息超时。');
+      });
+    }
   }
 
   Future<void> _copySummary() async {
@@ -2446,29 +2525,64 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
                             ),
                             const SizedBox(height: MozeStyle.gap),
                             Text(
-                              _text(
-                                context,
-                                'Community candidate. Moze source has not been published.',
-                                '当前为社区版候选。Moze 源码尚未公开。',
-                              ),
+                              _clientEditionLabel == 'community'
+                                  ? _text(
+                                      context,
+                                      'Community edition · $mozeWhatsNewVersion ($mozeWhatsNewBuild)',
+                                      '社区版 · $mozeWhatsNewVersion ($mozeWhatsNewBuild)',
+                                    )
+                                  : _text(
+                                      context,
+                                      'Daily edition · $mozeWhatsNewVersion ($mozeWhatsNewBuild)',
+                                      '日用版 · $mozeWhatsNewVersion ($mozeWhatsNewBuild)',
+                                    ),
                               style: MozeStyle.metadata(context),
                             ),
                           ],
                         ),
                       ),
                     ),
-                    _section(_text(context, 'What’s new', '更新内容')),
+                    _section(_text(context, 'What’s new & updates', '更新内容与热更新')),
                     Card(
-                      child: _entry(
-                        _text(context, 'What’s new in Moze 0.5.6',
-                            'Moze 0.5.6 新功能'),
-                        _text(
-                          context,
-                          'Review the upgrade highlights and open each feature',
-                          '重新查看本次升级亮点并打开对应功能',
-                        ),
-                        Icons.campaign_outlined,
-                        () => unawaited(_openWhatsNew()),
+                      child: Column(
+                        children: [
+                          _entry(
+                            _text(
+                                context,
+                                'What’s new in Moze $mozeWhatsNewVersion',
+                                'Moze $mozeWhatsNewVersion 新功能'),
+                            _text(
+                              context,
+                              'Review the upgrade highlights and open each feature',
+                              '重新查看本次升级亮点并打开对应功能',
+                            ),
+                            Icons.campaign_outlined,
+                            () => unawaited(_openWhatsNew()),
+                          ),
+                          const Divider(height: 1),
+                          _entry(
+                            _updateStatus ??
+                                _text(context, 'Check for updates', '检查版本与热更新'),
+                            _updateDetail ??
+                                _text(
+                                  context,
+                                  'Client $mozeWhatsNewVersion ($mozeWhatsNewBuild)${server.isNotEmpty ? ' · Server $server' : ''}',
+                                  '客户端 $mozeWhatsNewVersion ($mozeWhatsNewBuild)${server.isNotEmpty ? ' · 服务端 $server' : ''}',
+                                ),
+                            _updateHasNewer
+                                ? Icons.system_update_outlined
+                                : Icons.update_outlined,
+                            () => unawaited(_checkUpdatesNow()),
+                            trailing: _checkingUpdate
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : null,
+                          ),
+                        ],
                       ),
                     ),
                     _section(
@@ -2663,8 +2777,9 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
     String title,
     String subtitle,
     IconData icon,
-    VoidCallback action,
-  ) =>
+    VoidCallback action, {
+    Widget? trailing,
+  }) =>
       ListTile(
         contentPadding: _compactAbout(context)
             ? const EdgeInsets.symmetric(horizontal: MozeStyle.gap)
@@ -2672,7 +2787,7 @@ class _HelpAboutPageState extends State<HelpAboutPage> {
         horizontalTitleGap: _compactAbout(context) ? MozeStyle.gap : null,
         title: Text(title),
         subtitle: Text(subtitle),
-        trailing: AppIcon(icon),
+        trailing: trailing ?? AppIcon(icon),
         onTap: action,
         subtitleTextStyle: MozeStyle.metadata(context),
       );
@@ -4617,6 +4732,17 @@ class _MozeQualityControlsPageState extends State<MozeQualityControlsPage> {
     }
   }
 
+  void _openHealthFixEntry(String fixEntry) {
+    if (fixEntry.startsWith('settings/connected-apps/') ||
+        fixEntry.startsWith('settings/email/')) {
+      Navigator.of(context).push<void>(
+        MozePageRoute(builder: (_) => const ConnectedAppsPage()),
+      );
+      return;
+    }
+    Navigator.of(context).maybePop();
+  }
+
   String _fmtBytes(int b) {
     if (b < 1024) return '$b B';
     if (b < 1024 * 1024) return '${(b / 1024).toStringAsFixed(1)} KB';
@@ -4675,11 +4801,17 @@ class _MozeQualityControlsPageState extends State<MozeQualityControlsPage> {
                 decoration: const InputDecoration(labelText: '每日预算（美元）', isDense: true)),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('允许已授权同信任级备用模型重试切换'),
-              subtitle: Text('无论开关如何，收费或外部模型的自动重试切换均被拒绝：${retryDecision.reason}',
+              title: const Text('允许已授权付费或外部备用模型重试切换'),
+              subtitle: Text(retryDecision.reason,
                   style: const TextStyle(fontSize: 12)),
               value: _allowPaidRetry,
-              onChanged: (v) => setState(() => _allowPaidRetry = v),
+              onChanged: (v) async {
+                setState(() => _allowPaidRetry = v);
+                await _store.updateAssistantSettings(
+                  widget.workspaceScope,
+                  {'allowPaidRetrySwitch': v},
+                );
+              },
             ),
             Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               FilledButton.tonal(
@@ -4716,7 +4848,23 @@ class _MozeQualityControlsPageState extends State<MozeQualityControlsPage> {
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text('${h.service} · ${h.authState} · ${h.accountScope}',
                       style: const TextStyle(fontWeight: FontWeight.w600)),
-                  Text('可做：${h.canDo.join('、')} · 修复：${h.fixEntry}', style: const TextStyle(fontSize: 12)),
+                  Wrap(
+                    spacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (h.canDo.isNotEmpty)
+                        Text('可做：${h.canDo.join('、')}', style: const TextStyle(fontSize: 12)),
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => _openHealthFixEntry(h.fixEntry),
+                        child: Text('前往处理：${h.fixEntry}', style: const TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
                   if (h.detail.isNotEmpty) Text(h.detail, style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant)),
                 ]),
               ),

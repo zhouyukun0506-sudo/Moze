@@ -71,17 +71,18 @@ void _checkTarget(String method, Map<String, Object?> args, {bool xor = false}) 
   }
 }
 
-/// Validates `chatThreadAction` (fork, delete, rename, pin, archive, export).
+/// Validates `chatThreadAction` (fork, delete, rename, pin, archive, export, incognito).
 /// Throws [BridgeContractError] instead of forwarding an invalid payload.
 void validateChatThreadAction(Map<String, Object?> args) {
   _checkAllowedKeys('chatThreadAction', args, const <String>{
     'action', 'threadId', 'botId', 'groupId', 'messageId', 'branchLeafId',
-    'latest', 'title', 'pinned', 'clientRequestId',
+    'latest', 'title', 'pinned', 'clientRequestId', 'incognito',
   });
   final action = args['action'];
   if (action is! String ||
       !const <String>{
         'rename', 'pin', 'archive', 'unarchive', 'delete', 'fork', 'export',
+        'incognito',
       }.contains(action)) {
     throw BridgeContractError(
         'invalid_action', 'chatThreadAction.action is unsupported.', field: 'action');
@@ -93,6 +94,34 @@ void validateChatThreadAction(Map<String, Object?> args) {
         field: 'threadId');
   }
   _checkTarget('chatThreadAction', args);
+  if (action == 'incognito') {
+    final group = _nonEmptyString(args['groupId']);
+    if (group != null) {
+      throw BridgeContractError('incognito_group_unsupported',
+          'Group conversations do not support incognito mode.',
+          field: 'groupId');
+    }
+    final inc = args['incognito'];
+    if (inc != null && inc is! bool && inc is! Map) {
+      throw BridgeContractError('invalid_incognito',
+          'chatThreadAction.incognito must be null, a boolean, or an options object.',
+          field: 'incognito');
+    }
+    if (inc is Map) {
+      final ttl = inc['ttlMs'];
+      if (ttl != null && (ttl is! int || ttl <= 0)) {
+        throw BridgeContractError('invalid_incognito_ttl',
+            'chatThreadAction.incognito.ttlMs must be a positive integer.',
+            field: 'incognito.ttlMs');
+      }
+      final localOnly = inc['localOnly'];
+      if (localOnly != null && localOnly is! bool) {
+        throw BridgeContractError('invalid_incognito_local_only',
+            'chatThreadAction.incognito.localOnly must be a boolean.',
+            field: 'incognito.localOnly');
+      }
+    }
+  }
   for (final key in const [
     'messageId', 'branchLeafId', 'title', 'clientRequestId'
   ]) {

@@ -129,6 +129,17 @@ object NotificationHelper {
                 noticeId = noticeId,
                 identityKey = storageTag,
             ))
+        if (!botId.isNullOrBlank() && !threadId.isNullOrBlank() && workspaceId != "mac") {
+            builder.addAction(
+                NotificationReplyReceiver.buildAction(
+                    context = context,
+                    requestCode = requestCode,
+                    botId = botId,
+                    threadId = threadId,
+                    storageTag = storageTag,
+                ),
+            )
+        }
         try {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return false
             manager.notify(storageTag, 1000, builder.build())

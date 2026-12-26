@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { androidTerminalOnlyCli, optionalAndroidCliCommand } from "./android-cli-policy";
-import { augmentedPath, findCliCandidates, resetPathCacheForTests, resolveCliSpawn } from "./env-path";
-import { installNpmEngine, serverInstallFor } from "./engine-install";
-import { installStandaloneEngine } from "./engine-standalone";
+import { androidTerminalOnlyCli, optionalAndroidCliCommand } from "./android-cli-policy.ts";
+import { augmentedPath, findCliCandidates, resetPathCacheForTests, resolveCliSpawn } from "./env-path.ts";
+import { installNpmEngine, serverInstallFor } from "./engine-install.ts";
+import { installStandaloneEngine } from "./engine-standalone.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();

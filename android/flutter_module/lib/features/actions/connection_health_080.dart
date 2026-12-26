@@ -132,14 +132,48 @@ Future<MozeConnectionHealthEntry> runMozeReadOnlyConnectionCheck(
     );
   }
 
-  final rows = data['accounts'] is List ? data['accounts'] as List : (data['services'] is List ? data['services'] as List : const []);
+  final rows = <Map<Object?, Object?>>[];
+  var serviceConnected = false;
+  if (data['accounts'] is List) {
+    for (final row in (data['accounts'] as List)) {
+      if (row is Map) rows.add(row);
+    }
+  } else if (data['services'] is Map) {
+    final servicesMap = data['services'] as Map;
+    final entry = servicesMap[service] ??
+        (servicesMap.length == 1 ? servicesMap.values.first : null);
+    if (entry is Map) {
+      final status = '${entry['status'] ?? ''}'.toUpperCase();
+      serviceConnected = entry['connected'] == true || status == 'ACTIVE';
+      final nested = entry['accounts'];
+      if (nested is List) {
+        for (final row in nested) {
+          if (row is Map) rows.add(row);
+        }
+      }
+    }
+  } else if (data['services'] is List) {
+    for (final row in (data['services'] as List)) {
+      if (row is Map) rows.add(row);
+    }
+  }
+  final authorized = rows.isNotEmpty || serviceConnected || data['connected'] == true;
+  final labels = [
+    for (final r in rows)
+      '${r['alias'] ?? r['email'] ?? r['name'] ?? r['id'] ?? ''}'.trim(),
+  ].where((s) => s.isNotEmpty).toList(growable: false);
+  final scopeLabel = !authorized
+      ? '已读取服务状态（0 个连接账号）'
+      : (labels.isNotEmpty
+          ? '${rows.length} 个已连接账号（${labels.join('、')}）'
+          : (rows.isNotEmpty ? '${rows.length} 个连接账号范围已读取' : '服务已连接（活跃状态）'));
   return MozeConnectionHealthEntry(
     service: service,
-    accountScope: rows.isEmpty ? '已读取服务状态（0 个连接账号）' : '${rows.length} 个连接账号范围已读取',
-    authState: rows.isEmpty ? 'signed-out' : 'authorized',
-    lastSuccessAtMs: rows.isEmpty ? null : checkedAt,
+    accountScope: scopeLabel,
+    authState: authorized ? 'authorized' : 'signed-out',
+    lastSuccessAtMs: authorized ? checkedAt : null,
     readOnlyCheckedAtMs: checkedAt,
-    canDo: rows.isEmpty ? const [] : ['读取服务内授权工具清单'],
+    canDo: authorized ? const ['读取服务内授权工具清单'] : const [],
     fixEntry: 'settings/connected-apps/$service',
     detail: '只读自检完成，未消耗模型额度或发送测试消息',
   );

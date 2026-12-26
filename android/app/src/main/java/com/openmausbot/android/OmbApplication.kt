@@ -53,9 +53,15 @@ class OmbApplication : Application() {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
         })
-        // Pre-warm the shim on a worker thread so MainActivity.onCreate never
-        // blocks on an assets read.
-        preloadShim()
+        // Do not unconditionally preload 285 KB ogb-shim.js on every cold boot:
+        // readShimSync() loads it lazily on demand if the legacy WebView opens.
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!isHarnessProcess()) {
+            LocalLlmManager.onTrimMemory(this, level)
+        }
     }
 
     private fun isHarnessProcess(): Boolean {

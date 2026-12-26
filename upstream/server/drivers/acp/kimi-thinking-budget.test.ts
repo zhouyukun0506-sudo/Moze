@@ -27,6 +27,6 @@ describe("Kimi thinking budget and context variants", () => {
 
   it("keeps model selection on the model config option", () => {
     expect(kimiAcpSupport.selectModel?.configId).toBe("model");
-    expect(kimiAcpSupport.resolveTurnModel?.("kimi-code/k3-256k", {})).toBe("kimi-code/k3-256k");
+    expect(kimiAcpSupport.resolveTurnModel?.("kimi-code/k3-256k", {}, { default: "kimi-code/k3-256k", options: [] })).toBe("kimi-code/k3-256k");
   });
 });
