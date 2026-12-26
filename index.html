@@ -16,8 +16,8 @@
 <link rel="icon" href="assets/moze.svg" type="image/svg+xml">
 <link rel="preload" href="assets/fonts/space-grotesk-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="assets/fonts/inter-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" as="image" href="assets/screenshots/iui-hero-radar.webp" fetchpriority="high" type="image/webp">
-<link rel="stylesheet" href="style.css">
+<link rel="preload" as="image" href="assets/screenshots/iui-hero-radar.webp?v=2" fetchpriority="high" type="image/webp">
+<link rel="stylesheet" href="style.css?v=2">
 <script>
   (function(){try{var s=localStorage.getItem('moze-theme');var m=document.querySelector('meta[name="color-scheme"]');var tc=document.querySelector('meta[name="theme-color"]');var sys=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';var resolved=(s==='light'||s==='dark')?s:sys;if(m)m.content=(s==='light'||s==='dark')?s:'light dark';document.documentElement.dataset.theme=resolved;if(tc)tc.content=resolved==='light'?'#f4f7fc':'#070c14';}catch(e){}})();
 </script>
@@ -111,13 +111,13 @@
       </div>
       <div class="fan-stage">
         <button class="fan-phone fan-left" type="button" data-goto-iui="recipe" data-zh-aria="查看配方换算 Intelligence UI 卡片" data-en-aria="View adjustable recipe Intelligence UI card" aria-label="查看配方换算 Intelligence UI 卡片">
-          <span class="device"><img src="assets/screenshots/iui-hero-recipe.webp" data-zh-src="assets/screenshots/iui-hero-recipe.webp" data-en-src="assets/screenshots/en/iui-hero-recipe.webp" data-zh-alt="Moze Intelligence UI 配方换算卡片实拍" data-en-alt="Moze Intelligence UI recipe scaler card capture" alt="Moze Intelligence UI 配方换算卡片实拍" width="720" height="1600" decoding="async"></span>
+          <span class="device"><img src="assets/screenshots/iui-hero-recipe.webp?v=2" data-zh-src="assets/screenshots/iui-hero-recipe.webp?v=2" data-en-src="assets/screenshots/en/iui-hero-recipe.webp?v=2" data-zh-alt="Moze Intelligence UI 配方换算卡片实拍" data-en-alt="Moze Intelligence UI recipe scaler card capture" alt="Moze Intelligence UI 配方换算卡片实拍" width="720" height="1600" decoding="async"></span>
         </button>
         <button class="fan-phone fan-center" type="button" data-goto-iui="radar" data-zh-aria="查看雷达图对比 Intelligence UI 卡片" data-en-aria="View radar comparison Intelligence UI card" aria-label="查看雷达图对比 Intelligence UI 卡片">
-          <span class="device"><img src="assets/screenshots/iui-hero-radar.webp" data-zh-src="assets/screenshots/iui-hero-radar.webp" data-en-src="assets/screenshots/en/iui-hero-radar.webp" data-zh-alt="Moze Intelligence UI 雷达图与热力图卡片实拍" data-en-alt="Moze Intelligence UI radar chart and heatmap capture" alt="Moze Intelligence UI 雷达图与热力图卡片实拍" width="720" height="1600" fetchpriority="high"></span>
+          <span class="device"><img src="assets/screenshots/iui-hero-radar.webp?v=2" data-zh-src="assets/screenshots/iui-hero-radar.webp?v=2" data-en-src="assets/screenshots/en/iui-hero-radar.webp?v=2" data-zh-alt="Moze Intelligence UI 雷达图与热力图卡片实拍" data-en-alt="Moze Intelligence UI radar chart and heatmap capture" alt="Moze Intelligence UI 雷达图与热力图卡片实拍" width="720" height="1600" fetchpriority="high"></span>
         </button>
         <button class="fan-phone fan-right" type="button" data-goto-iui="doc-review" data-zh-aria="查看文档改稿 Intelligence UI 卡片" data-en-aria="View document edit review Intelligence UI card" aria-label="查看文档改稿 Intelligence UI 卡片">
-          <span class="device"><img src="assets/screenshots/iui-hero-office.webp" data-zh-src="assets/screenshots/iui-hero-office.webp" data-en-src="assets/screenshots/en/iui-hero-office.webp" data-zh-alt="Moze Intelligence UI 段落改稿卡片实拍" data-en-alt="Moze Intelligence UI document edit review card capture" alt="Moze Intelligence UI 段落改稿卡片实拍" width="720" height="1600" decoding="async"></span>
+          <span class="device"><img src="assets/screenshots/iui-hero-office.webp?v=2" data-zh-src="assets/screenshots/iui-hero-office.webp?v=2" data-en-src="assets/screenshots/en/iui-hero-office.webp?v=2" data-zh-alt="Moze Intelligence UI 段落改稿卡片实拍" data-en-alt="Moze Intelligence UI document edit review card capture" alt="Moze Intelligence UI 段落改稿卡片实拍" width="720" height="1600" decoding="async"></span>
         </button>
       </div>
     </div>
@@ -286,7 +286,7 @@
           <span class="live-tag"><span class="mini-dot"></span><span data-zh="Android 实拍" data-en="Android capture">Android 实拍</span></span>
         </div>
         <button id="zoom-btn" class="device device-btn stage-phone" type="button" data-zh-aria="放大当前截图" data-en-aria="Enlarge current screenshot" aria-label="Enlarge current screenshot">
-          <img id="tour-img" src="assets/screenshots/iui-tour-radar.webp" alt="Moze Intelligence UI radar chart comparison" width="720" height="1600">
+          <img id="tour-img" src="assets/screenshots/iui-tour-radar.webp?v=2" alt="Moze Intelligence UI radar chart comparison" width="720" height="1600">
           <span class="zoom-hint">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/></svg>
             <span data-zh="点击放大" data-en="Click to enlarge">点击放大</span>
@@ -325,15 +325,15 @@
 
     <div class="filmstrip">
       <button class="film-card active" type="button" data-film="0" data-zh-aria="查看截图 1" data-en-aria="Select screenshot 1" aria-label="Select screenshot 1">
-        <span class="film-thumb"><img src="assets/screenshots/iui-tour-radar.webp" data-zh-src="assets/screenshots/iui-tour-radar.webp" data-en-src="assets/screenshots/en/iui-tour-radar.webp" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-radar.webp?v=2" data-zh-src="assets/screenshots/iui-tour-radar.webp?v=2" data-en-src="assets/screenshots/en/iui-tour-radar.webp?v=2" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
         <span class="film-cap"><span>01</span><span data-zh="多维评分雷达" data-en="Radar compare">多维评分雷达</span></span>
       </button>
       <button class="film-card" type="button" data-film="1" data-zh-aria="查看截图 2" data-en-aria="Select screenshot 2" aria-label="Select screenshot 2">
-        <span class="film-thumb"><img src="assets/screenshots/iui-tour-recipe.webp" data-zh-src="assets/screenshots/iui-tour-recipe.webp" data-en-src="assets/screenshots/en/iui-tour-recipe.webp" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-recipe.webp?v=2" data-zh-src="assets/screenshots/iui-tour-recipe.webp?v=2" data-en-src="assets/screenshots/en/iui-tour-recipe.webp?v=2" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
         <span class="film-cap"><span>02</span><span data-zh="配方换算" data-en="Recipe scale">配方换算</span></span>
       </button>
       <button class="film-card" type="button" data-film="2" data-zh-aria="查看截图 3" data-en-aria="Select screenshot 3" aria-label="Select screenshot 3">
-        <span class="film-thumb"><img src="assets/screenshots/iui-tour-office.webp" data-zh-src="assets/screenshots/iui-tour-office.webp" data-en-src="assets/screenshots/en/iui-tour-office.webp" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
+        <span class="film-thumb"><img src="assets/screenshots/iui-tour-office.webp?v=2" data-zh-src="assets/screenshots/iui-tour-office.webp?v=2" data-en-src="assets/screenshots/en/iui-tour-office.webp?v=2" alt="" width="720" height="1600" loading="lazy" decoding="async"></span>
         <span class="film-cap"><span>03</span><span data-zh="改稿采纳" data-en="Doc review">改稿采纳</span></span>
       </button>
       <button class="film-card" type="button" data-film="3" aria-label="Select screenshot 4">
@@ -681,6 +681,6 @@
   </div>
 </dialog>
 
-<script src="site.js" defer></script>
+<script src="site.js?v=2" defer></script>
 </body>
 </html>

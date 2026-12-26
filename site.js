@@ -38,8 +38,8 @@
 
   const shots = [
     {
-      src: 'assets/screenshots/iui-tour-radar.webp',
-      srcEn: 'assets/screenshots/en/iui-tour-radar.webp',
+      src: 'assets/screenshots/iui-tour-radar.webp?v=2',
+      srcEn: 'assets/screenshots/en/iui-tour-radar.webp?v=2',
       alt: 'Moze Intelligence UI radar chart comparing two products across five dimensions',
       tag: { zh: 'Intelligence UI · 多维比选', en: 'Intelligence UI · Compare' },
       kicker: { zh: 'SCENE 01 · INTELLIGENCE UI RADAR', en: 'SCENE 01 · INTELLIGENCE UI RADAR' },
@@ -54,8 +54,8 @@
       }
     },
     {
-      src: 'assets/screenshots/iui-tour-recipe.webp',
-      srcEn: 'assets/screenshots/en/iui-tour-recipe.webp',
+      src: 'assets/screenshots/iui-tour-recipe.webp?v=2',
+      srcEn: 'assets/screenshots/en/iui-tour-recipe.webp?v=2',
       alt: 'Moze Intelligence UI adjustable recipe card with servings slider and checklist',
       tag: { zh: 'Intelligence UI · 交互换算', en: 'Intelligence UI · Live scaling' },
       kicker: { zh: 'SCENE 02 · INTELLIGENCE UI RECIPE', en: 'SCENE 02 · INTELLIGENCE UI RECIPE' },
@@ -70,8 +70,8 @@
       }
     },
     {
-      src: 'assets/screenshots/iui-tour-office.webp',
-      srcEn: 'assets/screenshots/en/iui-tour-office.webp',
+      src: 'assets/screenshots/iui-tour-office.webp?v=2',
+      srcEn: 'assets/screenshots/en/iui-tour-office.webp?v=2',
       alt: 'Moze Intelligence UI document paragraph review with accept and keep-original controls',
       tag: { zh: 'Intelligence UI · 段落改稿', en: 'Intelligence UI · Review' },
       kicker: { zh: 'SCENE 03 · INTELLIGENCE UI REVIEW', en: 'SCENE 03 · INTELLIGENCE UI REVIEW' },
