@@ -810,11 +810,11 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text('审阅源文件', style: IuiTokens.metaStyle(context)),
+              Text(mozeT(context, 'Source file', '审阅源文件'), style: IuiTokens.metaStyle(context)),
               DropdownButton<String>(
                 isDense: true,
                 value: _sourcePath != null && _env.findFile(_sourcePath) != null ? _sourcePath : null,
-                hint: Text('选择工作区文件', style: IuiTokens.metaStyle(context)),
+                hint: Text(mozeT(context, 'Select workspace file', '选择工作区文件'), style: IuiTokens.metaStyle(context)),
                 onChanged: _sourceLoading ? null : (v) => _bindSource(v),
                 items: [
                   for (final f in _env.files)
@@ -836,7 +836,7 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
                         setState(() => _env = env);
                         await _bindSource(_sourcePath);
                       },
-                child: Text('刷新版本'),
+                child: Text(mozeT(context, 'Refresh', '刷新版本')),
               ),
               if (_sourcePath != null)
                 TextButton(
@@ -911,7 +911,7 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
             children: [
               FilledButton.tonal(
                 onPressed: _savingCopy || _sourceLoading || (_live && !_env.supported) ? null : _saveReviewedCopy,
-                child: Text(_savingCopy ? '另存与回读中…' : '另存采纳副本'),
+                child: Text(_savingCopy ? mozeT(context, 'Saving…', '另存与回读中…') : mozeT(context, 'Save accepted copy', '另存采纳副本')),
               ),
               if (_copyReceipt != null) ...[
                 IuiMetaTag(

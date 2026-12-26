@@ -204,6 +204,7 @@ class _RadarPainter extends CustomPainter {
           text: labels[i],
           style: TextStyle(
             fontFamily: fontFamily,
+            fontFamilyFallback: const ['NotoSansSC', 'PingFang SC'],
             fontSize: 11.5,
             fontWeight: i == activeAxis ? FontWeight.w700 : FontWeight.w500,
             color: i == activeAxis ? palette.first : textColor,
