@@ -476,6 +476,7 @@ class IuiQuietChip extends StatelessWidget {
     this.dotColor,
     this.leading,
     this.dense = false,
+    this.strikeWhenUnselected = true,
     super.key,
   });
 
@@ -485,6 +486,7 @@ class IuiQuietChip extends StatelessWidget {
   final Color? dotColor;
   final Widget? leading;
   final bool dense;
+  final bool strikeWhenUnselected;
 
   @override
   Widget build(BuildContext context) {
@@ -548,7 +550,9 @@ class IuiQuietChip extends StatelessWidget {
                               : fg.withValues(alpha: onTap == null ? 0.55 : 0.78),
                           fontWeight:
                               selected ? FontWeight.w600 : FontWeight.w500,
-                          decoration: !selected && dotColor != null
+                          decoration: !selected &&
+                                  dotColor != null &&
+                                  strikeWhenUnselected
                               ? TextDecoration.lineThrough
                               : null,
                         ),

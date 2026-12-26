@@ -110,6 +110,9 @@ class _IuiRadarChartState extends State<IuiRadarChart> {
                     palette: palette,
                     gridColor: IuiTokens.hairline(scheme),
                     textColor: scheme.onSurfaceVariant,
+                    fontFamily:
+                        DefaultTextStyle.of(context).style.fontFamily ??
+                            'GoogleSans',
                   ),
                 ),
               );
@@ -148,6 +151,7 @@ class _RadarPainter extends CustomPainter {
     required this.palette,
     required this.gridColor,
     required this.textColor,
+    this.fontFamily,
   });
 
   final List<String> labels;
@@ -158,6 +162,7 @@ class _RadarPainter extends CustomPainter {
   final List<Color> palette;
   final Color gridColor;
   final Color textColor;
+  final String? fontFamily;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -198,6 +203,7 @@ class _RadarPainter extends CustomPainter {
         text: TextSpan(
           text: labels[i],
           style: TextStyle(
+            fontFamily: fontFamily,
             fontSize: 11.5,
             fontWeight: i == activeAxis ? FontWeight.w700 : FontWeight.w500,
             color: i == activeAxis ? palette.first : textColor,

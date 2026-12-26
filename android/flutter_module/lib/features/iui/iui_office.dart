@@ -883,6 +883,7 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
                       IuiQuietChip(
                         dense: true,
                         dotColor: ok,
+                        strikeWhenUnselected: false,
                         label: mozeT(context, 'Accept', '采纳'),
                         selected: decision == true,
                         onTap: () => setState(() => _decisions[i] = true),
@@ -890,6 +891,7 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
                       IuiQuietChip(
                         dense: true,
                         dotColor: err,
+                        strikeWhenUnselected: false,
                         label: mozeT(context, 'Keep original', '保留原文'),
                         selected: decision == false,
                         onTap: () => setState(() => _decisions[i] = false),

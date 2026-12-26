@@ -82,25 +82,38 @@ class IuiRevision extends StatelessWidget {
       t('Original', '原文'),
       t('Changes', '改动')
     ];
+    final runs = revisionRuns(before, after);
+    final hasCjk = RegExp(r'[\u3000-\u9fff]').hasMatch(before + after);
+    final spans = <TextSpan>[];
+    for (var i = 0; i < runs.length; i++) {
+      final (op, part) = runs[i];
+      if (i > 0 && !hasCjk) {
+        final (prevOp, prevPart) = runs[i - 1];
+        if (prevOp != 0 &&
+            op != 0 &&
+            prevOp != op &&
+            !prevPart.endsWith(' ') &&
+            !part.startsWith(' ')) {
+          spans.add(const TextSpan(text: ' '));
+        }
+      }
+      spans.add(TextSpan(
+          text: part,
+          semanticsLabel: op == 0
+              ? null
+              : '${op < 0 ? t("Removed", "删除") : t("Added", "新增")} $part',
+          style: op == 0
+              ? null
+              : TextStyle(
+                  color: op < 0 ? c.error : c.primary,
+                  decoration: op < 0
+                      ? TextDecoration.lineThrough
+                      : TextDecoration.underline,
+                  decorationColor: op < 0 ? c.error : c.primary)));
+    }
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (mode == 2)
-        SelectableText.rich(
-            TextSpan(children: [
-              for (final (op, part) in revisionRuns(before, after))
-                TextSpan(
-                    text: part,
-                    semanticsLabel: op == 0
-                        ? null
-                        : '${op < 0 ? t("Removed", "删除") : t("Added", "新增")} $part',
-                    style: op == 0
-                        ? null
-                        : TextStyle(
-                            color: op < 0 ? c.error : c.primary,
-                            decoration: op < 0
-                                ? TextDecoration.lineThrough
-                                : TextDecoration.underline,
-                            decorationColor: op < 0 ? c.error : c.primary))
-            ]),
+        SelectableText.rich(TextSpan(children: spans),
             style: theme.textTheme.bodyLarge?.copyWith(height: 1.55))
       else
         SelectableText(mode == 1 ? before : after,
