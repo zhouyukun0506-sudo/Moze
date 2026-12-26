@@ -308,7 +308,9 @@ class _IuiParametricPlotState extends State<IuiParametricPlot> {
             children: [
               FilledButton.tonal(
                 onPressed: _savingScenario ? null : () => _confirmSaveScenario(scope),
-                child: Text(_savingScenario ? '保存核对中…' : '保存为方案'),
+                child: Text(_savingScenario
+                    ? mozeT(context, 'Saving…', '保存核对中…')
+                    : mozeT(context, 'Save scenario', '保存为方案')),
               ),
               if (_params.isNotEmpty || _cursorT != 0.0)
                 TextButton(
@@ -316,7 +318,7 @@ class _IuiParametricPlotState extends State<IuiParametricPlot> {
                     _params.clear();
                     _cursorT = 0.0;
                   }),
-                  child: const Text('恢复当时原值'),
+                  child: Text(mozeT(context, 'Reset defaults', '恢复当时原值')),
                 ),
             ],
           ),

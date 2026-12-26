@@ -5,7 +5,15 @@ import 'iui_tokens.dart';
 /// Grapheme boundaries keep composed accents and family emoji intact.
 /// Bound the diff matrix. Very long passages use common ends only.
 List<(int, String)> revisionRuns(String before, String after) {
-  final a = before.characters.toList(), b = after.characters.toList();
+  final hasCjk = RegExp(r'[\u3000-\u9fff]').hasMatch(before + after);
+  final useWords =
+      !hasCjk && (before.contains(RegExp(r'\s')) || after.contains(RegExp(r'\s')));
+  final a = useWords
+      ? RegExp(r'\S+|\s+').allMatches(before).map((m) => m.group(0)!).toList()
+      : before.characters.toList();
+  final b = useWords
+      ? RegExp(r'\S+|\s+').allMatches(after).map((m) => m.group(0)!).toList()
+      : after.characters.toList();
   int start = 0, x = a.length, y = b.length;
   while (start < x && start < y && a[start] == b[start]) {
     start++;

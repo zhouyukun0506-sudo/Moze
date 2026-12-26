@@ -801,8 +801,8 @@ class _IuiDocReviewViewState extends State<IuiDocReviewView> {
         IuiProvenanceCaption(
           mode: _live && _sourceSha != null ? 'real' : 'preview',
           extra: _live && _sourceSha != null
-              ? '已核实源文件 · 已采纳 $accepted/${edits.length}'
-              : '已采纳 $accepted/${edits.length}（试算预览）',
+              ? mozeT(context, 'Verified source · Accepted $accepted/${edits.length}', '已核实源文件 · 已采纳 $accepted/${edits.length}')
+              : mozeT(context, 'Accepted $accepted/${edits.length} (preview)', '已采纳 $accepted/${edits.length}（试算预览）'),
         ),
         if (_live) ...[
           Wrap(
@@ -1274,7 +1274,7 @@ class _IuiSpreadsheetViewState extends State<IuiSpreadsheetView> {
       children: [
         IuiProvenanceCaption(
           mode: 'preview',
-          extra: '显示 ${visibleRows.length}/${_rows.length} 行 · 已选 ${visibleCols.length}/${_cols.length} 列',
+          extra: mozeT(context, 'Showing ${visibleRows.length}/${_rows.length} rows · ${visibleCols.length}/${_cols.length} cols', '显示 ${visibleRows.length}/${_rows.length} 行 · 已选 ${visibleCols.length}/${_cols.length} 列'),
         ),
         Wrap(
           spacing: 6,
@@ -1313,17 +1313,17 @@ class _IuiSpreadsheetViewState extends State<IuiSpreadsheetView> {
                   child: TextField(
                     controller: _filterCtrl,
                     style: IuiTokens.metaStyle(context),
-                    decoration: const InputDecoration(labelText: '筛选行…', isDense: true),
+                    decoration: InputDecoration(labelText: mozeT(context, 'Filter rows…', '筛选行…'), isDense: true),
                     onChanged: (_) => setState(() {}),
                   ),
                 ),
                 TextButton(
                   onPressed: _cleanSelectedColumns,
-                  child: const Text('清洗所选列'),
+                  child: Text(mozeT(context, 'Clean selected', '清洗所选列')),
                 ),
                 TextButton(
                   onPressed: () => setState(() => _showChart = !_showChart),
-                  child: Text(_showChart ? '收起图表' : '图表预览'),
+                  child: Text(_showChart ? mozeT(context, 'Hide chart', '收起图表') : mozeT(context, 'Chart preview', '图表预览')),
                 ),
               ],
             ),
@@ -1394,7 +1394,7 @@ class _IuiSpreadsheetViewState extends State<IuiSpreadsheetView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('图表预览：${_cols[chartCol]}', style: IuiTokens.metaStyle(context)),
+                Text(mozeT(context, 'Chart preview: ${_cols[chartCol]}', '图表预览：${_cols[chartCol]}'), style: IuiTokens.metaStyle(context)),
                 for (var i = 0; i < visibleRows.length && i < 12; i++)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 2),
@@ -2584,7 +2584,7 @@ class _IuiBatchPreviewViewState extends State<IuiBatchPreviewView> {
           runSpacing: 6,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            const IuiMetaTag('试算预览 · 未执行文件修改', tone: 'neutral'),
+            IuiMetaTag(mozeT(context, 'Preview · no files modified', '试算预览 · 未执行文件修改'), tone: 'neutral'),
             if (!widget.readOnly)
               TextButton(
                 onPressed: () {
