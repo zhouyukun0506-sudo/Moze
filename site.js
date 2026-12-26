@@ -22,12 +22,24 @@
     return (t === 'light' || t === 'dark') ? t : null;
   };
 
-  let lang = read('lang') || (navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
+  const urlLang = (() => {
+    try {
+      const q = new URLSearchParams(location.search).get('lang');
+      return (q === 'en' || q === 'zh') ? q : null;
+    } catch { return null; }
+  })();
+  let lang = urlLang || read('lang') || (navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
+  if (urlLang) write('lang', urlLang);
   let themeOverride = getStoredTheme();
+
+  const kindLabel = (c) => (typeof c.kind === 'string' ? c.kind : c.kind[lang]);
+  const cardSrc = (c) => (lang === 'en' ? c.src.replace('assets/screenshots/', 'assets/screenshots/en/') : c.src);
+  const shotSrc = (s) => (lang === 'en' && s.srcEn ? s.srcEn : s.src);
 
   const shots = [
     {
       src: 'assets/screenshots/iui-tour-radar.webp',
+      srcEn: 'assets/screenshots/en/iui-tour-radar.webp',
       alt: 'Moze Intelligence UI radar chart comparing two products across five dimensions',
       tag: { zh: 'Intelligence UI · 多维比选', en: 'Intelligence UI · Compare' },
       kicker: { zh: 'SCENE 01 · INTELLIGENCE UI RADAR', en: 'SCENE 01 · INTELLIGENCE UI RADAR' },
@@ -43,6 +55,7 @@
     },
     {
       src: 'assets/screenshots/iui-tour-recipe.webp',
+      srcEn: 'assets/screenshots/en/iui-tour-recipe.webp',
       alt: 'Moze Intelligence UI adjustable recipe card with servings slider and checklist',
       tag: { zh: 'Intelligence UI · 交互换算', en: 'Intelligence UI · Live scaling' },
       kicker: { zh: 'SCENE 02 · INTELLIGENCE UI RECIPE', en: 'SCENE 02 · INTELLIGENCE UI RECIPE' },
@@ -58,6 +71,7 @@
     },
     {
       src: 'assets/screenshots/iui-tour-office.webp',
+      srcEn: 'assets/screenshots/en/iui-tour-office.webp',
       alt: 'Moze Intelligence UI document paragraph review with accept and keep-original controls',
       tag: { zh: 'Intelligence UI · 段落改稿', en: 'Intelligence UI · Review' },
       kicker: { zh: 'SCENE 03 · INTELLIGENCE UI REVIEW', en: 'SCENE 03 · INTELLIGENCE UI REVIEW' },
@@ -156,7 +170,10 @@
     "src": "assets/screenshots/iui-cards/radar.webp",
     "tab": "charts",
     "group": "pro-charts",
-    "kind": "radar · 雷达图",
+    "kind": {
+      "zh": "radar · 雷达图",
+      "en": "radar · Radar chart"
+    },
     "title": {
       "zh": "两款耳机多维评分",
       "en": "Multi-dimensional product radar"
@@ -199,7 +216,10 @@
     "src": "assets/screenshots/iui-cards/heatmap.webp",
     "tab": "charts",
     "group": "pro-charts",
-    "kind": "heatmap · 热力图",
+    "kind": {
+      "zh": "heatmap · 热力图",
+      "en": "heatmap · Heatmap"
+    },
     "title": {
       "zh": "一周专注时段热力图",
       "en": "Weekly focus heatmap"
@@ -242,7 +262,10 @@
     "src": "assets/screenshots/iui-cards/bridge.webp",
     "tab": "charts",
     "group": "pro-charts",
-    "kind": "waterfall · 瀑布桥图",
+    "kind": {
+      "zh": "waterfall · 瀑布桥图",
+      "en": "waterfall · Waterfall chart"
+    },
     "title": {
       "zh": "月度预算结余桥图",
       "en": "Monthly cashflow bridge"
@@ -285,7 +308,10 @@
     "src": "assets/screenshots/iui-cards/bar-expenses.webp",
     "tab": "charts",
     "group": "charts-basic",
-    "kind": "chart · 柱状图",
+    "kind": {
+      "zh": "chart · 柱状图",
+      "en": "chart · Bar chart"
+    },
     "title": {
       "zh": "各项开销",
       "en": "Expense bar chart"
@@ -328,7 +354,10 @@
     "src": "assets/screenshots/iui-cards/recipe.webp",
     "tab": "life",
     "group": "life",
-    "kind": "recipe · 滑块换算",
+    "kind": {
+      "zh": "recipe · 滑块换算",
+      "en": "recipe · Live scaler"
+    },
     "title": {
       "zh": "番茄炖牛腩（按人数换算）",
       "en": "Scalable braised beef recipe"
@@ -371,7 +400,10 @@
     "src": "assets/screenshots/iui-cards/transit.webp",
     "tab": "life",
     "group": "life",
-    "kind": "booking · 交通比选",
+    "kind": {
+      "zh": "booking · 交通比选",
+      "en": "booking · Transit compare"
+    },
     "title": {
       "zh": "往返航班与高铁对比",
       "en": "Flight vs rail comparison"
@@ -414,7 +446,10 @@
     "src": "assets/screenshots/iui-cards/schedule.webp",
     "tab": "life",
     "group": "life",
-    "kind": "week-plan · 周视图",
+    "kind": {
+      "zh": "week-plan · 周视图",
+      "en": "week-plan · Week view"
+    },
     "title": {
       "zh": "本周日程与冲突标记",
       "en": "Weekly plan with conflicts"
@@ -457,7 +492,10 @@
     "src": "assets/screenshots/iui-cards/itinerary.webp",
     "tab": "life",
     "group": "travel",
-    "kind": "itinerary · 分段行程",
+    "kind": {
+      "zh": "itinerary · 分段行程",
+      "en": "itinerary · Day itinerary"
+    },
     "title": {
       "zh": "周末半日游",
       "en": "Weekend half-day itinerary"
@@ -500,7 +538,10 @@
     "src": "assets/screenshots/iui-cards/doc-review.webp",
     "tab": "office",
     "group": "office",
-    "kind": "doc-review · 段落审阅",
+    "kind": {
+      "zh": "doc-review · 段落审阅",
+      "en": "doc-review · Paragraph diff"
+    },
     "title": {
       "zh": "文档段落修改与逐项采纳",
       "en": "Paragraph-level revision review"
@@ -543,7 +584,10 @@
     "src": "assets/screenshots/iui-cards/fact-check.webp",
     "tab": "reading",
     "group": "reading-basic",
-    "kind": "source-matrix · 核对矩阵",
+    "kind": {
+      "zh": "source-matrix · 核对矩阵",
+      "en": "source-matrix · Fact matrix"
+    },
     "title": {
       "zh": "多来源事实交叉核对",
       "en": "Cross-source fact check"
@@ -586,7 +630,10 @@
     "src": "assets/screenshots/iui-cards/formula-sheet.webp",
     "tab": "office",
     "group": "office",
-    "kind": "spreadsheet · 公式表",
+    "kind": {
+      "zh": "spreadsheet · 公式表",
+      "en": "spreadsheet · Formula sheet"
+    },
     "title": {
       "zh": "季度费用可编辑公式表",
       "en": "Live formula spreadsheet"
@@ -629,7 +676,10 @@
     "src": "assets/screenshots/iui-cards/file-diff.webp",
     "tab": "office",
     "group": "office",
-    "kind": "file-diff · 差异审阅",
+    "kind": {
+      "zh": "file-diff · 差异审阅",
+      "en": "file-diff · File diff"
+    },
     "title": {
       "zh": "多文件代码差异审阅",
       "en": "Multi-file diff review"
@@ -672,7 +722,10 @@
     "src": "assets/screenshots/iui-cards/reply-draft.webp",
     "tab": "office",
     "group": "writing",
-    "kind": "writing · 文稿起草",
+    "kind": {
+      "zh": "writing · 文稿起草",
+      "en": "writing · Draft composer"
+    },
     "title": {
       "zh": "给供应商的回信",
       "en": "Supplier reply draft"
@@ -715,7 +768,10 @@
     "src": "assets/screenshots/iui-cards/surface-3d.webp",
     "tab": "science",
     "group": "science",
-    "kind": "surface-3d · 三维曲面",
+    "kind": {
+      "zh": "surface-3d · 三维曲面",
+      "en": "surface-3d · 3D surface"
+    },
     "title": {
       "zh": "三维波纹曲面（可拖动旋转）",
       "en": "Interactive 3D wave surface"
@@ -758,7 +814,10 @@
     "src": "assets/screenshots/iui-cards/circuit.webp",
     "tab": "science",
     "group": "science",
-    "kind": "schematic · 电路原理图",
+    "kind": {
+      "zh": "schematic · 电路原理图",
+      "en": "schematic · Circuit lab"
+    },
     "title": {
       "zh": "欧姆定律可调电路",
       "en": "Interactive Ohm’s law circuit"
@@ -801,7 +860,10 @@
     "src": "assets/screenshots/iui-cards/projectile.webp",
     "tab": "science",
     "group": "science",
-    "kind": "schematic · 力学轨迹",
+    "kind": {
+      "zh": "schematic · 力学轨迹",
+      "en": "schematic · Projectile sim"
+    },
     "title": {
       "zh": "斜抛运动轨迹模拟",
       "en": "Projectile trajectory simulation"
@@ -844,7 +906,10 @@
     "src": "assets/screenshots/iui-cards/quadratic.webp",
     "tab": "study",
     "group": "study",
-    "kind": "function · 函数探索",
+    "kind": {
+      "zh": "function · 函数探索",
+      "en": "function · Function plot"
+    },
     "title": {
       "zh": "二次函数参数探索",
       "en": "Quadratic parameter explorer"
@@ -887,7 +952,10 @@
     "src": "assets/screenshots/iui-cards/flashcards.webp",
     "tab": "study",
     "group": "learning",
-    "kind": "flashcards · 闪卡",
+    "kind": {
+      "zh": "flashcards · 闪卡",
+      "en": "flashcards · Flashcards"
+    },
     "title": {
       "zh": "专业术语闪卡（干净版式）",
       "en": "Focused term flashcard"
@@ -930,7 +998,10 @@
     "src": "assets/screenshots/iui-cards/mindmap.webp",
     "tab": "study",
     "group": "learning",
-    "kind": "mind-map · 思维导图",
+    "kind": {
+      "zh": "mind-map · 思维导图",
+      "en": "mind-map · Mind map"
+    },
     "title": {
       "zh": "微积分知识结构导图",
       "en": "Calculus concept map"
@@ -973,7 +1044,10 @@
     "src": "assets/screenshots/iui-cards/code-tabs.webp",
     "tab": "dev",
     "group": "dev",
-    "kind": "code-tabs · 多文件代码",
+    "kind": {
+      "zh": "code-tabs · 多文件代码",
+      "en": "code-tabs · Multi-file code"
+    },
     "title": {
       "zh": "多文件代码查看与语法高亮",
       "en": "Multi-file syntax viewer"
@@ -1016,7 +1090,10 @@
     "src": "assets/screenshots/iui-cards/handoff.webp",
     "tab": "dev",
     "group": "dev",
-    "kind": "handoff · 跨设备交接",
+    "kind": {
+      "zh": "handoff · 跨设备交接",
+      "en": "handoff · Device handoff"
+    },
     "title": {
       "zh": "手机与 Mac 文件交接队列",
       "en": "Phone to Mac file handoff queue"
@@ -1059,7 +1136,10 @@
     "src": "assets/screenshots/iui-cards/coffee.webp",
     "tab": "tools",
     "group": "micro",
-    "kind": "timer · 分段计时",
+    "kind": {
+      "zh": "timer · 分段计时",
+      "en": "timer · Step timer"
+    },
     "title": {
       "zh": "手冲咖啡分段计时",
       "en": "Pour-over coffee timer"
@@ -1102,7 +1182,10 @@
     "src": "assets/screenshots/iui-cards/mortgage.webp",
     "tab": "tools",
     "group": "micro",
-    "kind": "calculator · 试算器",
+    "kind": {
+      "zh": "calculator · 试算器",
+      "en": "calculator · Estimator"
+    },
     "title": {
       "zh": "房贷月供试算（本地估算）",
       "en": "Local mortgage payment estimator"
@@ -1145,7 +1228,10 @@
     "src": "assets/screenshots/iui-cards/timezones.webp",
     "tab": "tools",
     "group": "micro",
-    "kind": "timezone · 时区对照",
+    "kind": {
+      "zh": "timezone · 时区对照",
+      "en": "timezone · World clocks"
+    },
     "title": {
       "zh": "跨国会议多时区对照",
       "en": "Global timezone overlap"
@@ -1188,7 +1274,10 @@
     "src": "assets/screenshots/iui-cards/split-bill.webp",
     "tab": "tools",
     "group": "practice",
-    "kind": "calculator · 分摊计算",
+    "kind": {
+      "zh": "calculator · 分摊计算",
+      "en": "calculator · Bill split"
+    },
     "title": {
       "zh": "聚餐分摊",
       "en": "Split the bill calculator"
@@ -1231,7 +1320,10 @@
     "src": "assets/screenshots/iui-cards/bagel.webp",
     "tab": "reading",
     "group": "editorial",
-    "kind": "answer · 行内变量",
+    "kind": {
+      "zh": "answer · 行内变量",
+      "en": "answer · Inline variable"
+    },
     "title": {
       "zh": "行内可调数值（贝果配方）",
       "en": "Inline bagel scaler"
@@ -1274,7 +1366,10 @@
     "src": "assets/screenshots/iui-cards/weather.webp",
     "tab": "reading",
     "group": "facts",
-    "kind": "weather · 天气卡",
+    "kind": {
+      "zh": "weather · 天气卡",
+      "en": "weather · Weather card"
+    },
     "title": {
       "zh": "今日天气参考",
       "en": "Weather snapshot card"
@@ -1317,7 +1412,10 @@
     "src": "assets/screenshots/iui-cards/device-status.webp",
     "tab": "tools",
     "group": "devices",
-    "kind": "status · 设备状态",
+    "kind": {
+      "zh": "status · 设备状态",
+      "en": "status · Device status"
+    },
     "title": {
       "zh": "设备连接",
       "en": "Device connection status"
@@ -1360,7 +1458,10 @@
     "src": "assets/screenshots/iui-cards/meeting-form.webp",
     "tab": "reading",
     "group": "inputs",
-    "kind": "form · 表单填写",
+    "kind": {
+      "zh": "form · 表单填写",
+      "en": "form · Action form"
+    },
     "title": {
       "zh": "会议准备",
       "en": "Meeting preparation form"
@@ -1403,7 +1504,10 @@
     "src": "assets/screenshots/iui-cards/trip-composite.webp",
     "tab": "plan",
     "group": "composite",
-    "kind": "answer · 复合组合",
+    "kind": {
+      "zh": "answer · 复合组合",
+      "en": "answer · Composite card"
+    },
     "title": {
       "zh": "旅行规划综合回答",
       "en": "Composite trip plan answer"
@@ -1446,7 +1550,10 @@
     "src": "assets/screenshots/iui-cards/budget.webp",
     "tab": "plan",
     "group": "assistant",
-    "kind": "budget · 预算规划",
+    "kind": {
+      "zh": "budget · 预算规划",
+      "en": "budget · Budget tracker"
+    },
     "title": {
       "zh": "本月差旅预算示例",
       "en": "Trip budget planner"
@@ -1489,7 +1596,10 @@
     "src": "assets/screenshots/iui-cards/wizard.webp",
     "tab": "plan",
     "group": "micro",
-    "kind": "dynamic-form · 条件表单",
+    "kind": {
+      "zh": "dynamic-form · 条件表单",
+      "en": "dynamic-form · Conditional form"
+    },
     "title": {
       "zh": "条件联动差旅申请表",
       "en": "Conditional travel form"
@@ -1563,14 +1673,14 @@
       const c = list[iuiCardIndex] || list[0];
       if (!c) return;
       lightboxCard.classList.add('wide');
-      lightboxImg.src = c.src;
+      lightboxImg.src = cardSrc(c);
       lightboxImg.alt = c.title[lang];
       lightboxTitle.textContent = `${c.title[lang]} · ${groupLabel(c.group)}`;
       if (lbCounter) lbCounter.textContent = `${iuiCardIndex + 1} / ${list.length}`;
     } else {
       const s = shots[activeShot];
       lightboxCard.classList.remove('wide');
-      lightboxImg.src = s.src;
+      lightboxImg.src = shotSrc(s);
       lightboxImg.alt = s.alt;
       lightboxTitle.textContent = s.title[lang];
       if (lbCounter) lbCounter.textContent = `${activeShot + 1} / ${shots.length}`;
@@ -1586,7 +1696,7 @@
   function setShot(index) {
     activeShot = (index + shots.length) % shots.length;
     const s = shots[activeShot];
-    tourImg.src = s.src;
+    tourImg.src = shotSrc(s);
     tourImg.alt = s.alt;
     modelEl.textContent = s.tag[lang];
     counter.textContent = `${activeShot + 1} / ${shots.length}`;
@@ -1658,8 +1768,10 @@
 
   function matchesIuiQuery(c, q) {
     const g = groupMap[c.group];
+    const kindZh = typeof c.kind === 'string' ? c.kind : c.kind.zh;
+    const kindEn = typeof c.kind === 'string' ? c.kind : c.kind.en;
     const hay = [
-      c.slug, c.kind,
+      c.slug, kindZh, kindEn,
       c.title.zh, c.title.en,
       c.desc.zh, c.desc.en,
       c.prompt.zh, c.prompt.en,
@@ -1734,13 +1846,13 @@
       b.setAttribute('aria-pressed', String(iuiGroupFilter === g.key));
       const main = document.createElement('span');
       main.className = 'iui-gc-main';
-      const zh = document.createElement('span');
-      zh.className = 'iui-gc-zh';
-      zh.textContent = g.zh;
-      const en = document.createElement('span');
-      en.className = 'iui-gc-en';
-      en.textContent = g.en;
-      main.append(zh, en);
+      const primary = document.createElement('span');
+      primary.className = 'iui-gc-zh';
+      primary.textContent = lang === 'zh' ? g.zh : g.en;
+      const secondary = document.createElement('span');
+      secondary.className = 'iui-gc-en';
+      secondary.textContent = lang === 'zh' ? g.en : g.key;
+      main.append(primary, secondary);
       const badge = document.createElement('span');
       badge.className = 'iui-gc-count';
       badge.textContent = count > 0
@@ -1789,7 +1901,7 @@
       const th = document.createElement('span');
       th.className = 'iui-sub-thumb';
       const im = document.createElement('img');
-      im.src = c.src;
+      im.src = cardSrc(c);
       im.alt = '';
       im.loading = 'lazy';
       im.decoding = 'async';
@@ -1801,7 +1913,7 @@
       st.textContent = c.title[lang];
       const sk = document.createElement('span');
       sk.className = 'iui-sub-kind';
-      sk.textContent = `${groupLabel(c.group)} · ${c.kind}`;
+      sk.textContent = `${groupLabel(c.group)} · ${kindLabel(c)}`;
       meta.append(st, sk);
       b.append(th, meta);
       b.addEventListener('click', () => {
@@ -1818,9 +1930,9 @@
     if (!c) return;
     iuiGroupBadge.textContent = groupLabel(c.group);
     iuiCounter.textContent = `${iuiCardIndex + 1} / ${list.length}`;
-    iuiMainImg.src = c.src;
+    iuiMainImg.src = cardSrc(c);
     iuiMainImg.alt = c.title[lang];
-    iuiKind.textContent = c.kind;
+    iuiKind.textContent = kindLabel(c);
     iuiKicker.textContent = `${groupMap[c.group].en.toUpperCase()} · ${c.slug.toUpperCase()}`;
     iuiTitle.textContent = c.title[lang];
     iuiDesc.textContent = c.desc[lang];
@@ -2024,7 +2136,9 @@
     const filtered = ALL_IUI_CARDS.filter((c) => {
       if (wallGroup && c.group !== wallGroup) return false;
       if (!q) return true;
-      const hay = [c.title.zh, c.title.en, c.kind, c.desc.zh, c.desc.en, groupLabel(c.group), groupMap[c.group].zh, groupMap[c.group].en, ...c.controls.zh, ...c.controls.en].join(' ').toLowerCase();
+      const kZh = typeof c.kind === 'string' ? c.kind : c.kind.zh;
+      const kEn = typeof c.kind === 'string' ? c.kind : c.kind.en;
+      const hay = [c.title.zh, c.title.en, kZh, kEn, c.desc.zh, c.desc.en, groupLabel(c.group), groupMap[c.group].zh, groupMap[c.group].en, ...c.controls.zh, ...c.controls.en].join(' ').toLowerCase();
       return hay.includes(q);
     });
 
@@ -2064,7 +2178,7 @@
       media.className = 'iui-wall-media';
       media.setAttribute('aria-label', (lang === 'zh' ? '放大 ' : 'Enlarge ') + c.title[lang]);
       const img = document.createElement('img');
-      img.src = c.src;
+      img.src = cardSrc(c);
       img.alt = c.title[lang];
       img.loading = 'lazy';
       img.decoding = 'async';
@@ -2083,7 +2197,7 @@
       gb.textContent = groupLabel(c.group);
       const kb = document.createElement('span');
       kb.className = 'iui-wall-kind';
-      kb.textContent = c.kind;
+      kb.textContent = kindLabel(c);
       badges.append(gb, kb);
 
       const h4 = document.createElement('h4');
@@ -2350,18 +2464,35 @@
     for (const inp of document.querySelectorAll('[data-zh-placeholder][data-en-placeholder]')) {
       inp.placeholder = lang === 'zh' ? inp.dataset.zhPlaceholder : inp.dataset.enPlaceholder;
     }
+    for (const el of document.querySelectorAll('[data-zh-src][data-en-src]')) {
+      el.setAttribute('src', lang === 'zh' ? el.dataset.zhSrc : el.dataset.enSrc);
+    }
+    for (const el of document.querySelectorAll('[data-zh-alt][data-en-alt]')) {
+      el.setAttribute('alt', lang === 'zh' ? el.dataset.zhAlt : el.dataset.enAlt);
+    }
+    for (const el of document.querySelectorAll('[data-zh-aria][data-en-aria]')) {
+      el.setAttribute('aria-label', lang === 'zh' ? el.dataset.zhAria : el.dataset.enAria);
+    }
     langBtn.textContent = lang === 'zh' ? 'EN' : '中文';
     langBtn.setAttribute('aria-label', lang === 'zh' ? 'Switch to English' : '切换至中文');
     if (backTopBtn) backTopBtn.setAttribute('aria-label', lang === 'zh' ? '返回顶部' : 'Back to top');
     if (navToggle && mobileNav) {
       setMobileNav(!mobileNav.hidden);
     }
-    document.title = lang === 'zh' ? 'Moze — 你的个人全能助理。' : 'Moze — Your personal all-in-one AI.';
+    const pageTitle = lang === 'zh' ? 'Moze — 你的个人全能助理。' : 'Moze — Your personal all-in-one AI.';
+    document.title = pageTitle;
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.content = pageTitle;
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) metaDesc.content = lang === 'zh'
       ? 'Moze Community — 面向 Android 与 macOS 的开源个人全能助理。Intelligence UI 智能回答、多助手与任务自动化、手机与 Mac 跨端协同，模型由你自选。'
       : 'Moze Community — Open-source personal all-in-one AI assistant for Android and macOS. Intelligence UI, multi-assistant tasks, phone-to-Mac handoff, and models you choose.';
+    const ogDesc = document.querySelector('meta[property="og:description"]');
+    if (ogDesc) ogDesc.content = lang === 'zh'
+      ? '面向 Android 与 macOS 的开源个人全能助理。Intelligence UI 智能回答、跨端协同，模型由你自选。'
+      : 'Open-source personal AI assistant for Android and macOS. Intelligence UI, multi-device collaboration, and models you choose.';
     sublistSignature = '';
+    applyTheme();
     setShot(activeShot);
     renderIui(true);
     renderWall();
